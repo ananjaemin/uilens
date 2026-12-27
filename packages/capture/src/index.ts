@@ -5,4 +5,6 @@ export { captureStudio } from "./capture-studio.js";
 export { captureGeneric } from "./capture-generic.js";
 export { captureAndroid } from "./capture-android.js";
 export { parseAndroidHierarchy, type AndroidControl, type AndroidScreen } from "./android-xml.js";
+export { captureIos } from "./capture-ios.js";
+export { isSafeToOpenIos, parseIosSnapshot, type IosControl, type IosScreen } from "./ios-tree.js";
 export { labelPage } from "./label-page.js";

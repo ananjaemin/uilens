@@ -1,0 +1,194 @@
+import { describe, expect, it } from "vitest";
+import { isSafeToOpenIos, parseIosSnapshot, type IosNode, type IosScreen } from "../ios-tree.js";
+
+/** iPhone 17 Pro: 402x874 points at 3x. */
+const SIZE = { width: 1206, height: 2622 };
+const BUNDLE = "com.apple.Preferences";
+
+type Rect = [x: number, y: number, width: number, height: number];
+interface Tree {
+  node: Partial<IosNode> & Record<string, unknown>;
+  children: Tree[];
+}
+
+const node = (type: string, [x, y, width, height]: Rect, attrs: Tree["node"] = {}, ...children: Tree[]): Tree => ({
+  node: { type, kind: type.toLowerCase(), rect: { x, y, width, height }, enabled: true, hittable: true, ...attrs },
+  children,
+});
+
+/** Flatten to the shape of `agent-device snapshot -i --json`, below a root application node. */
+function snapshot(children: Tree[], data: Record<string, unknown> = {}) {
+  const nodes: unknown[] = [];
+  const add = (tree: Tree, depth: number, parentIndex?: number) => {
+    const index = nodes.length;
+    nodes.push({ index, ...(parentIndex !== undefined && { parentIndex }), depth, ref: `e${index + 1}`, ...tree.node });
+    for (const child of tree.children) add(child, depth + 1, index);
+  };
+  add(node("Other", [0, 0, 402, 874], { subrole: "UIApplication", label: "설정", hittable: false }, ...children), 0);
+  return { success: true, data: { nodes, appBundleId: BUNDLE, viewport: { width: 402, height: 874 }, presentedSurface: "absent", truncated: false, ...data } };
+}
+
+const parse = (children: Tree[], data?: Record<string, unknown>) => parseIosSnapshot(snapshot(children, data), SIZE);
+const brief = ({ elements }: IosScreen) => elements.map(({ role, text, states }) => [role, text, ...states]);
+const list = (...rows: Tree[]) => node("CollectionView", [0, 0, 402, 874], {}, ...rows);
+const cell = (y: number, label: string, attrs: Tree["node"] = {}, ...children: Tree[]) => node("Cell", [16, y, 370, 52], { label, ...attrs }, ...children);
+const navigation = (identifier: string, ...children: Tree[]) => node("NavigationBar", [0, 62, 402, 106], { kind: "navigation-bar", identifier }, ...children);
+
+describe("parseIosSnapshot", () => {
+  it("scales points to pixels and clips to the screen", () => {
+    const rows = [list(
+      node("Cell", [16, 293.3333333333333, 370, 52.333333333333314], { label: "일반" }),
+      node("Cell", [16, 834.3333333333334, 500, 90], { label: "Bottom" }),
+    )];
+    const expected = [[48, 880, 1158, 1037], [48, 2503, 1206, 2622]];
+    const screen = parse(rows);
+    expect(screen.scale).toEqual({ x: 3, y: 3 });
+    expect(screen.elements.map(({ bbox }) => bbox)).toEqual(expected);
+    expect(screen.package).toBe(BUNDLE);
+    expect(screen.scrollArea).toEqual([0, 0, 1206, 2622]);
+    // Without a viewport the application node gives the same scale.
+    expect(parse(rows, { viewport: undefined }).elements.map(({ bbox }) => bbox)).toEqual(expected);
+    const bare = { nodes: [{ index: 0, type: "Button", label: "Go", rect: { x: 10, y: 100, width: 100, height: 40 } }] };
+    expect(parseIosSnapshot(bare, SIZE).elements[0]!.bbox).toEqual([10, 100, 110, 140]);
+  });
+
+  it("maps native controls to dataset roles", () => {
+    const screen = parse([
+      navigation("Example", node("Button", [16, 66, 44, 44], { label: "Back", identifier: "BackButton" }), node("Button", [300, 66, 90, 44], { label: "Edit list" })),
+      node("Other", [0, 170, 402, 600], {},
+        node("Cell", [16, 180, 370, 52], { label: "General" }),
+        node("Cell", [16, 240, 370, 91], { label: "Profile" }),
+        node("Switch", [320, 340, 51, 31], { label: "Alerts", value: "1" }),
+        node("Link", [16, 390, 120, 24], { label: "Learn more" }),
+        node("ActivityIndicator", [190, 430, 20, 20]),
+        node("ProgressIndicator", [16, 460, 370, 10]),
+        node("Button", [16, 480, 370, 50], { label: "Continue" }),
+        node("SecureTextField", [16, 540, 370, 40], { label: "Code", value: "hunter2" }),
+        node("TextView", [16, 590, 370, 40], { label: "Read only", editable: false })),
+      node("Toolbar", [0, 700, 402, 86], {}, node("SearchField", [33, 720, 336, 38], { kind: "search", label: "검색", value: "검색" },
+        node("Button", [335, 728, 18, 22], { label: "받아쓰기" }), node("Button", [335, 728, 18, 22], { label: "받아쓰기" }))),
+      node("TabBar", [0, 790, 402, 84], {}, node("Button", [0, 790, 200, 50], { label: "Home", selected: true }), node("Tab", [200, 790, 200, 50], { label: "Browse" })),
+    ]);
+    expect(brief(screen)).toEqual([
+      ["icon_button", "Back"], ["button", "Edit list"], ["menu_item", "General"], ["card", "Profile"], ["checkbox_toggle", "Alerts", "active_selected"],
+      ["link", "Learn more"], ["spinner", ""], ["button", "Continue"], ["text_input", ""], ["text_input", "검색"], ["icon_button", "받아쓰기"],
+      ["tab", "Home", "active_selected"], ["tab", "Browse"],
+    ]);
+    expect(screen.title).toBe("Example");
+    expect(JSON.stringify(screen)).not.toContain("hunter2");
+  });
+
+  it("marks toggles and disabled controls", () => {
+    const toggle = (y: number, attrs: Tree["node"]) => node("Switch", [320, y, 51, 31], attrs);
+    expect(brief(parse([
+      toggle(200, { value: "0" }), toggle(240, { value: "On" }), toggle(280, { checked: true }), toggle(320, { selected: true }), toggle(360, { value: "1", enabled: false }),
+      node("Button", [16, 400, 370, 50], { label: "Next", enabled: false }),
+      node("Button", [16, 460, 370, 50], { label: "Saving" }, node("ActivityIndicator", [30, 475, 20, 20])),
+    ])).map(([, , ...states]) => states)).toEqual([
+      [], ["active_selected"], ["active_selected"], ["active_selected"], ["disabled", "active_selected"], ["disabled"], ["loading_inline"], [],
+    ]);
+  });
+
+  it("knows which rows change something when tapped", () => {
+    const screen = parse([list(
+      cell(200, "Bold Text", {}, node("Switch", [320, 210, 51, 31], { value: "0" })),
+      // SwiftUI reports the switch with the size of its row.
+      cell(260, "Reduce Motion", {}, node("Switch", [16, 260, 370, 52], { label: "Reduce Motion", value: "0" })),
+      cell(320, "Brightness", {}, node("Slider", [30, 330, 340, 30])),
+      cell(380, "Spacing"),
+    )]);
+    expect(brief(screen).map(([role]) => role)).toEqual(["menu_item", "checkbox_toggle", "checkbox_toggle", "menu_item", "menu_item"]);
+    expect(screen.controls.map(({ toggles }) => toggles)).toEqual([true, true, true, true, false]);
+    expect(screen.controls.map((control) => isSafeToOpenIos(control, { root: true }))).toEqual([false, false, false, false, true]);
+
+    const picker = parse([list(cell(200, "Large", { selected: true }), cell(260, "Small"))]);
+    expect(isSafeToOpenIos(picker.controls[1]!, { root: false })).toBe(false);
+  });
+
+  it("keeps one box for a row and the button that fills it", () => {
+    const screen = parse([list(cell(200, "Apple 계정", {}, node("Button", [16, 200, 370, 52], { label: "로그인하십시오.", identifier: "primaryAppleAccount" })))]);
+    expect(brief(screen)).toEqual([["menu_item", "Apple 계정"]]);
+    expect(screen.controls[0]!.labels).toContain("Apple Account");
+  });
+
+  it("drops covered nodes, overlays, scroll bars, the status bar and tiny or off-screen boxes", () => {
+    const covered = { interactionBlocked: "covered", hittable: false };
+    expect(brief(parse([
+      node("StatusBar", [0, 0, 402, 62], {}, node("Button", [300, 20, 60, 60], { label: "Battery" })),
+      node("Button", [20, 10, 60, 30], { label: "Clock" }),
+      list(
+        node("Button", [0, 738, 402, 136], { identifier: "AdditionalDimmingOverlay" }),
+        cell(200, "Visible"), cell(820, "암호", covered),
+        node("Button", [369, 116, 30, 600], { role: "_UIScrollViewScrollIndicator" }),
+        node("Button", [369, 116, 30, 600], { label: "수직 스크롤 막대, 2페이지" }),
+        node("Button", [369, 116, 30, 600], { label: "Vertical scroll bar, 2 pages" }),
+        node("Button", [100, 300, 2, 40], { label: "Thin" }), node("Button", [500, 300, 50, 40], { label: "Off screen" }),
+      ),
+    ]))).toEqual([["menu_item", "Visible"]]);
+  });
+
+  it("tags what is behind an alert and leaves out what it covers", () => {
+    const page = list(cell(200, "Behind"), cell(400, "Covered"));
+    const buttons = [node("Button", [76, 480, 120, 44], { label: "취소" }), node("Button", [206, 480, 120, 44], { label: "OK" })];
+    const screen = parse([page, node("Alert", [66, 340, 270, 200], { label: "Rename?" }, ...buttons)]);
+    expect(screen.screen_states).toEqual(["modal_dimmed"]);
+    expect(screen.dialog).toEqual([198, 1020, 1008, 1620]);
+    expect(brief(screen)).toEqual([["menu_item", "Behind", "occluded_behind_modal"], ["modal_close", "취소"], ["button", "OK"]]);
+
+    // The same button outside an alert is a normal one.
+    expect(brief(parse(buttons))).toEqual([["button", "취소"], ["button", "OK"]]);
+  });
+
+  it("finds a presented sheet without a container, unless it fills the screen", () => {
+    const close = node("Button", [340, 520, 44, 44], { label: "Close" });
+    const half = parse([node("Other", [0, 500, 402, 374], {}, close)], { presentedSurface: "presented" });
+    expect(half.dialog).toEqual([0, 1500, 1206, 2622]);
+    expect(brief(half)).toEqual([["modal_close", "Close"]]);
+    expect(parse([node("Other", [0, 62, 402, 812], {}, close)], { presentedSurface: "presented" }).screen_states).toEqual([]);
+  });
+
+  it("reads the title from the navigation bar", () => {
+    expect(parse([navigation("설정")]).title).toBe("설정");
+    expect(parse([navigation("MyApp.DetailView", node("Button", [16, 66, 90, 44], { label: "Back" }, node("StaticText", [20, 70, 60, 20], { label: "Back" })),
+      node("StaticText", [150, 70, 100, 20], { label: "Details" }))]).title).toBe("Details");
+    expect(parse([navigation("MyApp.DetailView")]).title).toBe("");
+  });
+
+  it("rejects output that is not a snapshot", () => {
+    expect(() => parseIosSnapshot({ success: false, error: { message: "no session" } }, SIZE)).toThrow(/no nodes/);
+  });
+});
+
+describe("isSafeToOpenIos", () => {
+  const row = (label: string, attrs: Tree["node"] = {}) => parse([list(cell(200, label, attrs))]).controls[0]!;
+
+  it("opens navigation rows", () => {
+    for (const title of ["General", "Accessibility", "Camera", "Clock", "Information", "iPhone Storage", "일반", "손쉬운 사용", "카메라", "스탠바이", "홈 화면 및 앱 보관함", "스크린 타임"]) {
+      expect(isSafeToOpenIos(row(title), { root: true }), title).toBe(true);
+    }
+  });
+
+  it("never opens account, connectivity, reset, sign-in, language or password rows", () => {
+    for (const title of [
+      "Apple Account", "Apple ID", "iCloud", "Sign in to your iPhone", "Sign-In & Security", "Transfer or Reset iPhone", "Erase All Content and Settings", "Delete App",
+      "Airplane Mode", "Wi-Fi", "Wi\u2011Fi", "Bluetooth", "Cellular", "Personal Hotspot", "VPN & Device Management", "Face ID & Passcode", "Touch ID & Passcode",
+      "Passwords", "Language & Region", "Date & Time", "Software Update", "Shut Down", "Emergency SOS", "Wallet & Apple Pay",
+      "Apple 계정", "로그인", "로그아웃", "전송 또는 iPhone 재설정", "모든 콘텐츠 및 설정 지우기", "앱 삭제", "에어플레인 모드", "블루투스", "셀룰러", "개인용 핫스팟",
+      "Face ID 및 암호", "암호", "비밀번호", "언어 및 지역", "날짜 및 시간", "소프트웨어 업데이트", "시스템 종료", "긴급 구조 요청", "자동 잠금",
+    ]) {
+      expect(isSafeToOpenIos(row(title), { root: true }), title).toBe(false);
+      expect(isSafeToOpenIos(row(title.normalize("NFD")), { root: false }), title).toBe(false);
+    }
+    expect(isSafeToOpenIos(row("???", { identifier: "com.apple.settings.passcodeAndBiometrics" }), { root: true })).toBe(false);
+    expect(isSafeToOpenIos(row("???", { identifier: "primaryAppleAccount" }), { root: true })).toBe(false);
+  });
+
+  it("never presses buttons, unnamed or disabled rows, and only starts from tabs", () => {
+    const button = parse([node("Button", [16, 200, 370, 50], { label: "Continue" })]).controls[0]!;
+    const tab = parse([node("Tab", [0, 790, 200, 50], { label: "Browse" })]).controls[0]!;
+    expect(isSafeToOpenIos(button, { root: true })).toBe(false);
+    expect(isSafeToOpenIos(row(""), { root: true })).toBe(false);
+    expect(isSafeToOpenIos(row("General", { enabled: false }), { root: true })).toBe(false);
+    expect([true, false].map((root) => isSafeToOpenIos(tab, { root }))).toEqual([true, false]);
+  });
+});

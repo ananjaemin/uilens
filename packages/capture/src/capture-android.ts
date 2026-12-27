@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { AndroidDevice, execAdb, pngSize, selectDevice, type Adb } from "./android-device.js";
 import { occludeBehind, parseAndroidHierarchy, type AndroidControl, type AndroidScreen } from "./android-xml.js";
+import { BLOCKED_ENGLISH } from "./blocklist.js";
 import { DatasetWriter } from "./dataset.js";
 import { splitForSeed } from "./random.js";
 import { WEBAPP_ROLES, type AndroidCaptureOptions, type CaptureSummary, type Split } from "./types.js";
@@ -13,35 +14,14 @@ const SETTINGS_COMPANIONS = [
 ];
 const SEARCH_WORDS = ["display", "sound", "storage"];
 
-const HOME = "home";
+const BLOCKED = new RegExp(BLOCKED_ENGLISH, "i");
+
+export const HOME = "home";
 const MAX_DEPTH = 3;
 const MAX_HOME_STOPS = 8;
 const MAX_PAGE_STOPS = 5;
 /** Later rounds go deeper into branches that earlier rounds left unfinished. */
 const MAX_ROUNDS = 3;
-
-/**
- * Labels that are never tapped. Words match from their start, so "format" does
- * not block "Information" and "lock" does not block "Clock".
- */
-const BLOCKED = new RegExp(
-  "\\b(?:" + [
-    // Data loss and power
-    "reset", "eras", "delet", "format", "wip(?:e|ing)\\b", "factory", "clear", "remov", "forget", "uninstall", "power", "restart", "reboot",
-    "shut ?down", "force stop", "stop\\b", "disabl", "enabl", "turn (?:on|off)", "update", "install", "developer", "build number",
-    // Connectivity: losing it can cut off adb or a phone call
-    "airplane", "flight mode", "wi[\\s\\-\\u2010\\u2011]?fi", "bluetooth", "mobile (?:network|data)", "internet$", "hotspot", "tether", "vpn",
-    "sims?\\b", "e-?sim", "pair", "disconnect", "cast\\b",
-    // Locks and credentials
-    "(?:un)?lock", "pins?\\b", "pass(?:word|code|key)", "biometric", "finger", "face\\b", "credential", "certificat", "encrypt",
-    // Language, region and clock, which would change every later label
-    "language", "region", "locale", "date\\b", "time zone",
-    // Accounts, money and anything that reaches another person
-    "account", "sign (?:in|out)", "log ?(?:in|out)", "emergency", "sos\\b", "call\\b", "dial", "send", "share", "post\\b", "publish", "submit",
-    "pay", "buy", "purchas", "order", "checkout", "subscri", "donat", "imei",
-  ].join("|") + ")",
-  "i",
-);
 
 /** Whether the explorer may tap a control. Only navigation is allowed: no buttons and nothing that toggles. */
 export function isSafeToOpen({ element, title, toggles }: AndroidControl, level: { root: boolean; settings: boolean }): boolean {
@@ -52,7 +32,7 @@ export function isSafeToOpen({ element, title, toggles }: AndroidControl, level:
   return opens && !BLOCKED.test(level.root && level.settings ? title.replace(/internet$/i, "") : element.text);
 }
 
-const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+export const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 /**
  * 80/10/10 split by hash of the screen group, so no group is in two splits.
@@ -74,7 +54,7 @@ export function splitGroups(groups: Iterable<string>, guarantee: boolean): Map<s
   return splits;
 }
 
-interface View {
+export interface View {
   screen: AndroidScreen;
   activity: string;
   /** Equal for two views that show the same controls in the same places. */
@@ -87,7 +67,7 @@ interface Snapshot extends View {
   height: number;
 }
 
-interface Budget {
+export interface Budget {
   /** Frames the branch may still add. */
   frames: number;
   /** Taps it may still make, so repeats of known screens cannot run on. */
@@ -95,12 +75,12 @@ interface Budget {
 }
 
 /** The explorer could not get back to the page it came from. The branch ends and the app is started again. */
-class LostScreen extends Error {}
+export class LostScreen extends Error {}
 
 const labels = ({ screen }: View) => new Set(screen.elements.map(({ role, text }) => `${role}|${text}`));
 
 /** Whether two views show the same page, possibly scrolled or with a section opened. */
-function samePage(a: View, b: View): boolean {
+export function samePage(a: View, b: View): boolean {
   if (a.signature === b.signature) return true;
   if (a.activity !== b.activity || a.screen.package !== b.screen.package || a.screen.dialog || b.screen.dialog) return false;
   if (a.screen.title || b.screen.title) return a.screen.title === b.screen.title;
@@ -109,7 +89,7 @@ function samePage(a: View, b: View): boolean {
   return shared >= 0.6 * Math.max(1, Math.min(left.size, right.size));
 }
 
-const groupName = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "untitled";
+export const groupName = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "untitled";
 
 class Explorer {
   private readonly seen = new Set<string>();

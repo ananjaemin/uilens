@@ -8,6 +8,7 @@
  *   labeling       docs/assets/labeling-pipeline.png
  *   android        docs/assets/android-lens-demo.png
  *   hero           docs/assets/readme-hero-dark.png and readme-hero-light.png (1200×280 README banners)
+ *   social         docs/assets/social-preview.png (1280×640 GitHub social preview)
  *
  * Measured numbers are read from runs/, except CAPTURE below. A missing file or field fails the run.
  * The architecture card also runs runs/webapp-lens on one unseen test frame and draws what it returns.
@@ -17,7 +18,7 @@
  * Every card is layout-checked in the page first. Clipped, overlapping or too small text, or text
  * that touches a rule, a screenshot or the loupe, fails the run and leaves the existing PNG untouched.
  *
- * Usage: node benchmarks/render-assets.mjs --card <architecture|benchmark|labeling|android|hero> | --all
+ * Usage: node benchmarks/render-assets.mjs --card <architecture|benchmark|labeling|android|hero|social> | --all
  *          [--runs-dir runs] [--out-dir docs/assets]
  */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -52,6 +53,7 @@ const MIN_FONT_PX = 16; // smaller text is lost once a timeline shrinks the card
 const AMBER = "#F59E0B"; // uilens output only
 const AMBER_HI = "#FBBF24";
 const [INK, INK2, QUIET, BASE] = ["#F4F4F0", "#A1A1AA", "#787880", "#52525B"];
+const SURFACES = "Web · Canvas · iOS · Android"; // what capture supports, not what was benchmarked
 const HAIR = "rgba(255,255,255,.09)";
 const MONO = "'JetBrainsMono Nerd Font','JetBrainsMono NF','SF Mono',monospace";
 const EDGE = { left: 100, right: 1500, top: 140, bottom: 816 }; // the live area inside the viewfinder
@@ -332,11 +334,11 @@ function architectureCard(m) {
   const y2 = tops[1];
   const stack = block(x, y2, w, heights[1], "#111113") + block(x, y2, 4, heights[1], AMBER)
     + [0, 1, 2, 3].map((i) => hr(x, tops[i], w)).join("") + hr(x, EDGE.bottom, w)
-    + layer(0, "DOM Fast Path", [dots(["Playwright", "Maestro", "agent-device"])], `~${count(m.domMs)}`, "ms", "0 tok")
+    + layer(0, "DOM / A11y Fast Path", [dots(["Playwright", "Maestro", "agent-device"])], `~${count(m.domMs)}`, "ms", "0 tok")
     + at(x + 24, y2 + 37, "m a", "02", "left", "font-size:20px;font-weight:700")
     + at(x + 74, y2 + 30, "h", "uilens Product Lens", "left", "font-size:34px;font-weight:700")
-    + at(x + 74, y2 + 96, "m", "Modals, toasts, spinners,") + at(x + 74, y2 + 123, "m", "&lt;canvas&gt;, native mobile")
-    + at(x + 74, y2 + 150, "m", "via MCP") + at(x + 74, y2 + 200, "m a", `${m.sizeMb} MB CPU ONNX`)
+    + at(x + 74, y2 + 96, "m", SURFACES) + at(x + 74, y2 + 123, "m", "Modals, toasts, spinners")
+    + at(x + 74, y2 + 150, "m", "adb / simctl · MCP + SDK") + at(x + 74, y2 + 200, "m a", `${m.sizeMb} MB CPU ONNX`)
     + at(x + w - 20, y2 + 84, "num", `${m.nodeMs.toFixed(1)}<span class="a">ms</span>`, "right", "font-size:104px")
     + at(x + w - 20, y2 + 200, "m q", "median per frame", "right")
     + layer(2, "Frontier LLM / VLM", ["Planning &amp; fallback only", dots(m.vlms.map((vlm) => escapeHtml(vlm.model)))], range(Math.min(...steps).toFixed(1), Math.max(...steps).toFixed(1)), "s", "per step")
@@ -453,7 +455,7 @@ function labelingCard(m) {
       + at(x + 50, y + 64, "tag a", command) + at(x + 50, y + 98, "m s", note);
   };
   const stages = stage(0, "Web App / Storybook", "uilens-capture generic", dots(["DOM + Shadow DOM + ARIA", "25-point hit-test"]))
-    + stage(1, "&lt;canvas&gt; &amp; Native Android", "uilens-capture android", dots(["adb uiautomator", "&lt;canvas&gt;: one dev-only hook"]))
+    + stage(1, "&lt;canvas&gt;, iOS &amp; Android", "uilens-capture ios | android", dots(["adb / simctl", "&lt;canvas&gt;: one dev-only hook"]))
     + stage(2, "Rare States &amp; Flywheel", "--rare-aug --resume", dots(["Synthetic modals, toasts, spinners", "warm-start"])) + hr(x, EDGE.bottom, w);
 
   // Every box below is a stored dataset.jsonl label, not a model prediction.
@@ -494,7 +496,7 @@ function labelingCard(m) {
     + snippet.map((text, i) => at(746, 716 + i * 26, "m q", text, "left", "white-space:pre")).join("");
   return viewfinder({
     title: "COMPILE-TIME AUTO-LABELING · UI TO DATASET", focus: [L.x, L.y], blades: 286, art, body,
-    telemetry: [`${CAPTURE.frames} FRAMES IN ~${CAPTURE.seconds} S`, `${m.sizeMb} MB ONNX IN ~${m.trainMinutes.toFixed(1)} MIN (MPS)`, "DOM + CANVAS + ADB"],
+    telemetry: [`${CAPTURE.frames} FRAMES IN ~${CAPTURE.seconds} S`, `${m.sizeMb} MB ONNX IN ~${m.trainMinutes.toFixed(1)} MIN (MPS)`, SURFACES],
   });
 }
 
@@ -636,7 +638,7 @@ function heroBanner(m, { paper, ink, soft, line: stroke, rule, amber }) {
     <i style="left:40px;top:16px;width:${w - 80}px;height:1px;background:${rule}"></i><i style="left:40px;top:${h - 17}px;width:${w - 80}px;height:1px;background:${rule}"></i>
     <div class="t" style="left:519px;top:46px;font-size:104px;font-weight:700;letter-spacing:-.055em">uilens</div>
     <div class="t c" style="top:167px;font-size:25px;font-weight:500;letter-spacing:-.015em">Compile your app's UI into a ${m.sizeMb} MB CPU-only ONNX lens.</div>
-    <div class="t c m" style="top:213px;letter-spacing:.09em;color:${soft}">${["WEB", "&lt;CANVAS&gt;", "NATIVE ANDROID", `<span style="color:${amber};font-weight:700">0 TOKENS</span>`].join(dot)}</div>
+    <div class="t c m" style="top:213px;letter-spacing:.09em;color:${soft}">${["WEB", "CANVAS", "iOS", "ANDROID", `<span style="color:${amber};font-weight:700">0 TOKENS</span>`].join(dot)}</div>
   </main></body></html>`;
 }
 
@@ -669,7 +671,7 @@ function socialPreviewCard(m) {
   const cols = [
     { val: `${ownS} s`, badge: `${ratio}× faster`, sub: `vs ${opusS} s Claude Opus 5.6`, meta: "Wayfare Clean &lt;canvas&gt; · 0 hints" },
     { val: `${modalOwn}`, badge: `${modalRatio}× smaller`, sub: `vs ${modalMcp} ARIA AI tokens`, meta: "Playwright MCP modals · 0/141 leaked" },
-    { val: `${m.sizeMb} MB`, badge: "0 LLM tokens", sub: "CPU-only ONNX · Apache-2.0", meta: "Web · &lt;canvas&gt; · Native Android" },
+    { val: `${m.sizeMb} MB`, badge: "0 LLM tokens", sub: "CPU-only ONNX · Apache-2.0", meta: SURFACES },
   ];
   const stripTop = 414;
   const strip = cols.map((c, i) => {

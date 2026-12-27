@@ -11,6 +11,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [`OpticFlow` and `NodeTrail`](#opticflow) | Canvas speed against frontier VLMs |
 | [`PulseBoard`](#pulseboard) | Web accuracy, context size, the 4-layer QA loop, and when plain Playwright wins |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
+| [Native iOS](#native-ios) | What is supported, and how to measure it yourself |
 | [Decision matrix](#decision-matrix) | Which approach for which job |
 | [Capture and output formats](#formats) | Label rules, `dataset.jsonl`, and the text an agent receives |
 | [Reproduce](#reproduce) | Every command, and the repo layout |
@@ -335,6 +336,21 @@ The lens trained on 43 of 60 captured frames for 1,000 steps in **3.3 min** (App
 
 Custom-drawn, WebView, Flutter and game screens stay readable as pixels where `uiautomator` stalls or returns no useful tree, but they need labels from the [`<canvas>` path](../README.md#zero-hand-labeling).
 
+<a id="native-ios"></a>
+
+## Native iOS (Simulator)
+
+> [!IMPORTANT]
+> **There are no published iOS numbers yet.** Every mobile number on this page was measured on an Android emulator (Android 16, or Android 15 for the `Pixel 9` tables) or in Chromium. Do not read them as iOS results.
+
+The tooling is in the repo:
+
+- **`capture ios`** pairs `xcrun simctl io screenshot` with the accessibility JSON from `agent-device`, and writes the same `dataset.jsonl` as every other surface.
+- **[`bench-ios-stack.mjs`](../benchmarks/bench-ios-stack.mjs)** times `agent-device`, `uilens` and optionally `Maestro` on five live Settings screens, and counts their tokens.
+- **[`bench-ios-wayfare-live.mjs`](../benchmarks/bench-ios-wayfare-live.mjs)** plays guided `Wayfare` in Safari on the simulator: `uilens` reads each screenshot and `agent-device` taps.
+
+[Run them on your own Xcode host](#reproduce-ios).
+
 ## Decision matrix
 
 | Approach | Step latency | LLM tokens | `<canvas>` | Modals, toasts, spinners | Best for |
@@ -357,10 +373,11 @@ The [architecture image](./assets/architecture-hybrid-stack.png) shows live lens
 > [!NOTE]
 > `generic` captures one URL, scrolls it across 3 viewports and 2 themes, and skips duplicates. A page that does not scroll gives only a few frames, and it does not open your modals. For a production lens, script your own states the way [`capture-webapp.ts`](../packages/capture/src/capture-webapp.ts) does.
 
-Labels for web pages come from the DOM, open Shadow DOM and ARIA roles, with a 25-point `elementsFromPoint()` visibility test. `<canvas>` labels come from a dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass over recorded frames. Android labels come from `adb screencap` paired with `adb uiautomator dump`.
+Labels for web pages come from the DOM, open Shadow DOM and ARIA roles, with a 25-point `elementsFromPoint()` visibility test. `<canvas>` labels come from a dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass over recorded frames. Android labels come from `adb screencap` paired with `adb uiautomator dump`. iOS labels come from `xcrun simctl io screenshot` paired with `agent-device snapshot -i --json`.
 
 - **Web** covers `1280×720`, `1024×640` and `390×844` in light and dark. Controls outside an open dialog are tagged `occluded_behind_modal`, next to `disabled`, `active_selected` and screen states such as `modal_dimmed` and `toast_visible`. See `packages/capture/src/label-page.ts`.
 - **Android** explores in light and dark, then restores your theme. It opens navigation rows only: no buttons or toggles, and risky labels are blocked. It needs an English-language device unless you pass `--no-explore`, and it refuses physical devices unless you pass `--serial`.
+- **iOS** runs on a booted simulator only, never on a physical device. It explores in light and dark the same careful way, then restores your appearance setting. It needs a simulator set to English or Korean unless you pass `--no-explore`.
 - **Fallback frames** are saved to `runs/hard-negatives/` by the [reference QA loop](../examples/hybrid-qa-loop/run.mjs).
 
 Every path writes the same `dataset.jsonl`, one line per screenshot. An excerpt from the real `webapp_00179` record:
@@ -481,13 +498,34 @@ node benchmarks/record-phone-races.mjs --mode wayfare-standard-vs-custom   # or 
 node benchmarks/render-assets.mjs --all
 ```
 
+<a id="reproduce-ios"></a>
+
+### Measure iOS on your own Xcode host
+
+The mobile tables above come from Android and Chromium, so these commands produce new results rather than reproduce published ones. You need macOS with Xcode, a booted iOS Simulator and `agent-device 0.22.0`. No other `agent-device` session may be using that simulator.
+
+```bash
+# Capture stock Settings and compile an iOS lens
+node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --count 60 --out data/ios
+(cd trainer && uv run uilens-train --dataset ../data/ios --out ../runs/ios-lens --name uilens-ios --preset webapp --steps 1000 --lr 8e-4 --no-rare-aug)
+
+# Five live Settings screens. Writes runs/bench-ios-stack.json. Add --maestro to time Maestro too.
+node benchmarks/bench-ios-stack.mjs --lens runs/ios-lens
+
+# Guided Wayfare in Safari. Needs runs/map-booking-lens from the guided Wayfare step above.
+node demos/map-booking/server.mjs &              # serves the map page on port 4177
+node benchmarks/bench-ios-wayfare-live.mjs       # writes runs/bench-ios-wayfare-live.json
+```
+
+Both scripts use the first booted simulator. Pass `--udid` to pick another.
+
 ### Repository layout
 
 ```text
 packages/
   runtime/            CPU inference, NMS, modal suppression, sub-lens routing, CLI
   mcp/                stdio MCP server: observe_screen, list_lenses
-  capture/            Playwright and adb capture, automatic labels
+  capture/            Playwright, adb and simctl capture, automatic labels
 trainer/              PyTorch trainer, rare-state augmentation, ONNX export, evaluation
 demos/
   webapp-target/      PulseBoard: SaaS app with modals, toasts, spinners, embedded canvas

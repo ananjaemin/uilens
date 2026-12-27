@@ -89,6 +89,19 @@ export interface AndroidCaptureOptions extends CaptureOptions {
   log?: (message: string) => void;
 }
 
+export interface IosCaptureOptions extends CaptureOptions {
+  /** Simulator UDID. Without it the first booted iOS simulator is used. Physical devices are not supported. */
+  udid?: string;
+  /** App to capture. Default `com.apple.Preferences`. */
+  bundle?: string;
+  /** Open rows and sub-screens. When false, only the current screen is captured and scrolled. Default true. */
+  explore?: boolean;
+  /** Path of the `agent-device` binary. Default `UILENS_AGENT_DEVICE`, then PATH, then the npx cache, then npx. */
+  agentDevice?: string;
+  /** Receives progress messages. */
+  log?: (message: string) => void;
+}
+
 export interface CaptureSummary {
   out: string;
   frames: number;

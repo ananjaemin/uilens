@@ -3,13 +3,13 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme-hero-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme-hero-light.png">
-  <img alt="uilens: compile your app's UI into a 6.46 MB CPU-only ONNX lens. Web, canvas, native Android." src="./docs/assets/readme-hero-dark.png" width="100%">
+  <img alt="uilens: compile your app's UI into a 6.46 MB CPU-only ONNX lens. Web, canvas, iOS & Android." src="./docs/assets/readme-hero-dark.png" width="100%">
 </picture>
 
 <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#architecture"><img alt="Model: 6.46 MB ONNX" src="https://img.shields.io/badge/Model-6.46%20MB%20ONNX-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#live-benchmarks"><img alt="Runtime: CPU-only" src="https://img.shields.io/badge/Runtime-CPU--only-F59E0B?style=flat-square&labelColor=18181B"></a>
-<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, iOS, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20iOS%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
 
 [Quickstart](#quickstart) · [Benchmarks](#live-benchmarks) · [Zero-Hand-Labeling](#zero-hand-labeling) · [Mobile](#mobile) · [Architecture](#architecture) · [Full Benchmarks](./docs/BENCHMARKS.md) · [한국어](./README.ko.md)
@@ -18,19 +18,15 @@
 
 **Stop paying a 100B+ VLM, or dumping 2,000-token accessibility trees, just to check your own app.**
 
-`uilens` compiles one app, yours, into a small local model that reads its roles, states, modals, toasts and `<canvas>` views from a screenshot. It plugs into Claude Code, Codex, Cursor, Playwright, Maestro or `agent-device` over MCP or an SDK.
+`uilens` compiles one app, yours, into a small local model that reads roles, states, modals and toasts from a screenshot. It works on web apps, `<canvas>` views and native iOS and Android apps, and plugs into Claude Code, Codex, Cursor, Playwright, Maestro or `agent-device` over MCP or an SDK.
 
-```text
-  ● DOM fast path        Playwright · Maestro · agent-device      ~45 ms ·     0 tok
-  │                      a stable selector exists? use it
-  │  no selector, or "what is really visible?"
-  ▼
-  ◉ uilens               screenshot → 6.46 MB ONNX on CPU         ~25 ms · 0 VLM tok
-  │                      roles · states · modals · toasts · <canvas>
-  │  needsFallback: true
-  ▼
-  ○ Frontier VLM         planning, judgment, real exceptions     0.9–3.0 s per step
-```
+| Layer | Stack | Handles | Typical cost |
+|---|---|---|---|
+| **1. DOM / A11y fast path** | Playwright · Maestro · `agent-device` | Stable selectors and readable labels on web, iOS and Android | `~45 ms` web click · `~280 ms` mobile snapshot<br>`0–234` tok |
+| **2. `uilens`, the local eye** | `6.46 MB` ONNX on CPU | Missing selectors, modal occlusion, `<canvas>`, custom views | `~25 ms` · `0` VLM tok<br>`0` tok via SDK · `154–625` via MCP |
+| **3. Frontier VLM** | Claude · GPT · Gemini | Planning, judgment, `needsFallback: true` exceptions | `~1.7–3.4 s` per step |
+
+<sub>Medians from the benchmarks below: web on Chromium, mobile on Android 16. iOS is supported but not measured yet.</sub>
 
 > [!TIP]
 > **Inspired by [AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0). Use **AetherUI** for zero-shot detection on apps you have never seen, across operating systems. Use **`uilens`** to compile the roles, states, modal occlusion and `<canvas>` controls of your own app. Or pair both.
@@ -109,6 +105,7 @@ On standard screens the accessibility tree has what you need. Tokens diverge onc
 > - **Settings** ran on an Android 16 emulator, and its screens may overlap with training pages. `18.4 ms` reads a frame already decoded in memory. Confirming a new state after a tap took `274–440 ms`.
 > - **`Wayfare`** times and tokens come from `Wayfare Clean` in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
 > - **MCP text** counts only the tool result (`boxes: false`, `o200k_base`), not the agent's own turn. VLM totals are full input and output. [Method](./docs/BENCHMARKS.md#mcp-text-tokens).
+> - **iOS** has no published numbers yet. The repo includes Simulator capture (`capture ios`) and two live scripts, [`bench-ios-stack.mjs`](./benchmarks/bench-ios-stack.mjs) and [`bench-ios-wayfare-live.mjs`](./benchmarks/bench-ios-wayfare-live.mjs), to [measure it on your own Xcode host](./docs/BENCHMARKS.md#reproduce-ios).
 
 ---
 
@@ -147,12 +144,13 @@ Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex 
 node packages/capture/dist/cli.js generic --url http://localhost:3000 --out data/my-app --count 120       # web
 node packages/capture/dist/cli.js studio --out data/my-app --count 540                                    # <canvas> demo
 node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60          # Android
+node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --out data/my-app --count 60         # iOS Simulator
 
-# Compile on MPS, CUDA or CPU. Add --no-rare-aug for <canvas> and Android.
+# Compile on MPS, CUDA or CPU. Add --no-rare-aug for <canvas>, Android and iOS.
 uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
 ```
 
-`generic` scrolls one URL and does not open your modals. For a production lens, script your own states the way [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts) does.
+`ios` needs Xcode, a booted simulator and `agent-device`. `generic` scrolls one URL and does not open your modals. For a production lens, script your own states the way [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts) does.
 
 ### 3. Use it in your loop
 
@@ -200,13 +198,14 @@ elements:
 
 *"Do I have to draw boxes on 400 screenshots?"* **No.** At dev time your app already knows where its controls are. `uilens` turns that into labels, then reads only pixels at runtime.
 
-![Zero-hand-labeling pipeline: DOM, canvas hook and adb become dataset.jsonl](./docs/assets/labeling-pipeline.png)
+![Zero-hand-labeling pipeline: DOM, canvas hook, adb and simctl become dataset.jsonl](./docs/assets/labeling-pipeline.png)
 
 | Surface | Where labels come from | Change to your app |
 |---|---|---|
 | **Web app, Storybook** | DOM and ARIA roles, with a 25-point visibility test | None |
 | **`<canvas>`, custom UI** | A dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
 | **Native Android** | `adb screencap` paired with `adb uiautomator dump` | None, no SDK |
+| **Native iOS (Simulator)** | `xcrun simctl io screenshot` paired with `agent-device` accessibility JSON | None, no SDK |
 
 Rare states such as toasts and error banners are synthesized. When the lens meets a new edge case, save the frame, verify its labels and warm-start with `--resume` in about 3 minutes. [Capture rules and dataset format](./docs/BENCHMARKS.md#formats).
 
@@ -218,7 +217,7 @@ Rare states such as toasts and error banners are synthesized. When the lens meet
 
 ![Architecture: DOM fast path, uilens product lens, frontier LLM, self-improving flywheel](./docs/assets/architecture-hybrid-stack.png)
 
-- **Eye:** `uilens` turns a screenshot into roles, states and coordinates, and drops what a modal hides.
+- **Eye:** `uilens` turns a web, `<canvas>`, iOS or Android screenshot into roles, states and coordinates, and drops what a modal hides.
 - **Hands:** Playwright, Maestro, `agent-device` or your own rules click, type and assert.
 - **Brain:** a frontier model plans, judges and handles frames marked `needsFallback: true`.
 

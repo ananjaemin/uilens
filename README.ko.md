@@ -3,13 +3,13 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme-hero-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme-hero-light.png">
-  <img alt="uilens: 내 앱의 UI를 6.46 MB CPU 전용 ONNX 렌즈로 컴파일. 웹, 캔버스, 네이티브 Android." src="./docs/assets/readme-hero-dark.png" width="100%">
+  <img alt="uilens: 내 앱의 UI를 6.46 MB CPU 전용 ONNX 렌즈로 컴파일. 웹, 캔버스, iOS & Android." src="./docs/assets/readme-hero-dark.png" width="100%">
 </picture>
 
 <a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#architecture"><img alt="Model: 6.46 MB ONNX" src="https://img.shields.io/badge/Model-6.46%20MB%20ONNX-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#live-benchmarks"><img alt="Runtime: CPU-only" src="https://img.shields.io/badge/Runtime-CPU--only-F59E0B?style=flat-square&labelColor=18181B"></a>
-<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, iOS, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20iOS%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
 
 [빠른 시작](#quickstart) · [벤치마크](#live-benchmarks) · [수동 라벨링 0건](#zero-hand-labeling) · [모바일](#mobile) · [아키텍처](#architecture) · [전체 벤치마크](./docs/BENCHMARKS.md) · [English](./README.md)
@@ -18,19 +18,15 @@
 
 **내 앱 화면 하나 확인하려고 100B+ VLM을 부르거나 2,000토큰짜리 접근성 트리를 덤프하지 마세요.**
 
-`uilens`는 내 앱 하나를 작은 로컬 모델로 컴파일합니다. 이 모델은 스크린샷만 보고 역할, 상태, 모달, 토스트, `<canvas>` 화면을 읽으며, MCP나 SDK로 Claude Code, Codex, Cursor, Playwright, Maestro, `agent-device`에 연결됩니다.
+`uilens`는 내 앱 하나를 작은 로컬 모델로 컴파일합니다. 이 모델은 스크린샷만 보고 역할, 상태, 모달, 토스트를 읽습니다. 웹앱과 `<canvas>` 화면은 물론 네이티브 iOS·Android 앱에서도 쓸 수 있고, MCP나 SDK로 Claude Code, Codex, Cursor, Playwright, Maestro, `agent-device`에 연결됩니다.
 
-```text
-  ● DOM fast path        Playwright · Maestro · agent-device      ~45 ms ·     0 tok
-  │                      a stable selector exists? use it
-  │  no selector, or "what is really visible?"
-  ▼
-  ◉ uilens               screenshot → 6.46 MB ONNX on CPU         ~25 ms · 0 VLM tok
-  │                      roles · states · modals · toasts · <canvas>
-  │  needsFallback: true
-  ▼
-  ○ Frontier VLM         planning, judgment, real exceptions     0.9–3.0 s per step
-```
+| 레이어 | 도구 | 맡는 일 | 일반적인 비용 |
+|---|---|---|---|
+| **1. DOM / 접근성 우선** | Playwright · Maestro · `agent-device` | 안정적인 셀렉터와 읽을 수 있는 라벨 (웹, iOS, Android) | 웹 클릭 `~45 ms` · 모바일 스냅샷 `~280 ms`<br>`0–234`토큰 |
+| **2. 로컬 눈, `uilens`** | CPU에서 도는 `6.46 MB` ONNX | 셀렉터가 없는 화면, 모달 뒤 가림, `<canvas>`, 커스텀 뷰 | `~25 ms` · VLM 토큰 `0`<br>SDK `0`토큰 · MCP `154–625`토큰 |
+| **3. Frontier VLM** | Claude · GPT · Gemini | 계획, 판단, `needsFallback: true` 예외 | 스텝당 `~1.7–3.4초` |
+
+<sub>아래 벤치마크의 중앙값입니다. 웹은 Chromium, 모바일은 Android 16에서 측정했습니다. iOS는 지원하지만 아직 측정하지 않았습니다.</sub>
 
 > [!TIP]
 > **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)**([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0)에서 영감을 받았습니다. 처음 보는 앱을 OS에 상관없이 제로샷으로 감지하려면 **AetherUI**를 쓰세요. 내 앱 전용 역할, 상태, 모달 뒤 가림, `<canvas>` 컨트롤을 컴파일하려면 **uilens**를 쓰세요. 둘을 함께 써도 됩니다.
@@ -111,6 +107,7 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 > - **설정 앱**은 Android 16 에뮬레이터에서 측정했고, 일부 화면은 학습 화면과 겹칠 수 있습니다. `18.4 ms`는 메모리에 이미 디코딩된 프레임을 읽는 시간입니다. 탭한 뒤 새 상태를 확인하기까지는 `274–440 ms`가 걸렸습니다.
 > - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 `Wayfare Clean` 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
 > - **MCP 텍스트**는 도구 결과만 센 값이고(`boxes: false`, `o200k_base`) 에이전트 자신의 턴은 빠져 있습니다. VLM 토큰은 입력과 출력 전체입니다. [측정 방법](./docs/BENCHMARKS.md#mcp-text-tokens)
+> - **iOS** 수치는 아직 공개하지 않았습니다. 저장소에 시뮬레이터 캡처(`capture ios`)와 라이브 스크립트 [`bench-ios-stack.mjs`](./benchmarks/bench-ios-stack.mjs), [`bench-ios-wayfare-live.mjs`](./benchmarks/bench-ios-wayfare-live.mjs)가 있으니 [Xcode가 설치된 Mac에서 직접 측정](./docs/BENCHMARKS.md#reproduce-ios)할 수 있습니다.
 
 ---
 
@@ -150,12 +147,13 @@ uv sync --project trainer --python 3.12
 node packages/capture/dist/cli.js generic --url http://localhost:3000 --out data/my-app --count 120       # 웹
 node packages/capture/dist/cli.js studio --out data/my-app --count 540                                    # <canvas> 데모
 node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60          # Android
+node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --out data/my-app --count 60         # iOS Simulator
 
-# MPS, CUDA, CPU 중 하나로 컴파일. <canvas>와 Android에는 --no-rare-aug를 추가하세요.
+# MPS, CUDA, CPU 중 하나로 컴파일. <canvas>, Android, iOS에는 --no-rare-aug를 추가하세요.
 uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
 ```
 
-`generic`은 URL 하나를 스크롤하며 캡처하고 모달은 열지 않습니다. 실사용 렌즈라면 [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts)처럼 앱 상태를 스크립트로 만들어 캡처하세요.
+`ios`에는 Xcode, 부팅된 시뮬레이터, `agent-device`가 필요합니다. `generic`은 URL 하나를 스크롤하며 캡처하고 모달은 열지 않습니다. 실사용 렌즈라면 [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts)처럼 앱 상태를 스크립트로 만들어 캡처하세요.
 
 ### 3. 내 루프에서 사용
 
@@ -205,13 +203,14 @@ elements:
 
 *"스크린샷 400장에 직접 박스를 그려야 하나요?"* **아닙니다.** 개발 환경의 앱은 컨트롤 위치를 이미 알고 있습니다. `uilens`는 그 정보를 라벨로 바꾸고, 실행할 때는 픽셀만 읽습니다.
 
-![자동 라벨링 파이프라인: DOM, 캔버스 훅, adb에서 dataset.jsonl 생성](./docs/assets/labeling-pipeline.png)
+![자동 라벨링 파이프라인: DOM, 캔버스 훅, adb, simctl에서 dataset.jsonl 생성](./docs/assets/labeling-pipeline.png)
 
 | 화면 | 라벨 출처 | 앱 수정 |
 |---|---|---|
 | **웹앱, Storybook** | DOM과 ARIA 역할 + 25포인트 가시성 판정 | 없음 |
 | **`<canvas>`, 커스텀 UI** | 개발용 훅 `window.__UILENS_CANVAS_GT__()` 또는 VLM Teacher 1회 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
 | **네이티브 Android** | `adb screencap` + `adb uiautomator dump` | 없음, SDK 불필요 |
+| **네이티브 iOS (시뮬레이터)** | `xcrun simctl io screenshot` + `agent-device` 접근성 JSON | 없음, SDK 불필요 |
 
 토스트나 에러 배너 같은 희귀 상태는 합성해서 채웁니다. 렌즈가 새로운 예외 화면을 만나면 그 화면을 저장하고 라벨을 확인한 뒤 `--resume`으로 증분 학습하세요. 약 3분 걸립니다. [캡처 규칙과 데이터셋 형식](./docs/BENCHMARKS.md#formats)
 
@@ -224,7 +223,7 @@ elements:
 
 ![아키텍처: DOM 패스트패스, uilens 렌즈, 프론티어 LLM, 자기 개선 플라이휠](./docs/assets/architecture-hybrid-stack.png)
 
-- **눈:** `uilens`가 스크린샷을 역할, 상태, 좌표로 바꾸고 모달에 가린 것은 뺍니다.
+- **눈:** `uilens`가 웹, `<canvas>`, iOS, Android 스크린샷을 역할, 상태, 좌표로 바꾸고 모달에 가린 것은 뺍니다.
 - **손:** Playwright, Maestro, `agent-device`나 직접 만든 규칙이 클릭, 입력, 검증을 합니다.
 - **두뇌:** 프론티어 모델이 계획과 판정을 맡고 `needsFallback: true` 화면을 처리합니다.
 

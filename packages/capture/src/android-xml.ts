@@ -47,7 +47,7 @@ export interface AndroidScreen extends PageGroundTruth {
   scrollArea: BBox | null;
 }
 
-const MIN_SIZE = 8;
+export const MIN_SIZE = 8;
 const MAX_TEXT = 80;
 /** An element with less than this share left in view behind a dialog is not labelled. */
 const MIN_VISIBLE = 0.4;
@@ -55,13 +55,13 @@ const MIN_VISIBLE = 0.4;
 const LIST = /(RecyclerView|ListView|GridView)$/;
 const SYSTEM_UI = "com.android.systemui";
 
-const width = (b: BBox) => Math.max(0, b[2] - b[0]);
-const height = (b: BBox) => Math.max(0, b[3] - b[1]);
-const area = (b: BBox) => width(b) * height(b);
-const clip = (a: BBox, b: BBox): BBox => [
+export const width = (b: BBox) => Math.max(0, b[2] - b[0]);
+export const height = (b: BBox) => Math.max(0, b[3] - b[1]);
+export const area = (b: BBox) => width(b) * height(b);
+export const clip = (a: BBox, b: BBox): BBox => [
   Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.min(a[2], b[2]), Math.min(a[3], b[3]),
 ];
-const overlap = (a: BBox, b: BBox) => {
+export const overlap = (a: BBox, b: BBox) => {
   const shared = area(clip(a, b));
   return shared / (area(a) + area(b) - shared || 1);
 };
@@ -174,7 +174,7 @@ function findTitle(roots: AndroidNode[]): string {
   return title;
 }
 
-function clean(text: string): string {
+export function clean(text: string): string {
   // Cut by code point, so an emoji at the limit is not split in half.
   return [...text.replace(/\s+/g, " ").trim()].slice(0, MAX_TEXT).join("").trim();
 }
