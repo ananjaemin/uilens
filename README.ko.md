@@ -1,0 +1,252 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme-hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme-hero-light.png">
+  <img alt="uilens: 내 앱의 UI를 6.46 MB CPU 전용 ONNX 렌즈로 컴파일. 웹, 캔버스, 네이티브 Android." src="./docs/assets/readme-hero-dark.png" width="100%">
+</picture>
+
+<a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#architecture"><img alt="Model: 6.46 MB ONNX" src="https://img.shields.io/badge/Model-6.46%20MB%20ONNX-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#live-benchmarks"><img alt="Runtime: CPU-only" src="https://img.shields.io/badge/Runtime-CPU--only-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
+
+[빠른 시작](#quickstart) · [벤치마크](#live-benchmarks) · [수동 라벨링 0건](#zero-hand-labeling) · [모바일](#mobile) · [아키텍처](#architecture) · [전체 벤치마크](./docs/BENCHMARKS.md) · [English](./README.md)
+
+</div>
+
+**내 앱 화면 하나 확인하려고 100B+ VLM을 부르거나 2,000토큰짜리 접근성 트리를 덤프하지 마세요.**
+
+`uilens`는 내 앱 하나를 작은 로컬 모델로 컴파일합니다. 이 모델은 스크린샷만 보고 역할, 상태, 모달, 토스트, `<canvas>` 화면을 읽으며, MCP나 SDK로 Claude Code, Codex, Cursor, Playwright, Maestro, `agent-device`에 연결됩니다.
+
+```text
+  ● DOM fast path        Playwright · Maestro · agent-device      ~45 ms ·     0 tok
+  │                      a stable selector exists? use it
+  │  no selector, or "what is really visible?"
+  ▼
+  ◉ uilens               screenshot → 6.46 MB ONNX on CPU         ~25 ms · 0 VLM tok
+  │                      roles · states · modals · toasts · <canvas>
+  │  needsFallback: true
+  ▼
+  ○ Frontier VLM         planning, judgment, real exceptions     0.9–3.0 s per step
+```
+
+> [!TIP]
+> **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)**([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0)에서 영감을 받았습니다. 처음 보는 앱을 OS에 상관없이 제로샷으로 감지하려면 **AetherUI**를 쓰세요. 내 앱 전용 역할, 상태, 모달 뒤 가림, `<canvas>` 컨트롤을 컴파일하려면 **uilens**를 쓰세요. 둘을 함께 써도 됩니다.
+
+---
+
+<a id="live-benchmarks"></a>
+<a id="라이브-벤치마크"></a>
+
+## 벤치마크
+
+웹과 캔버스는 모두 Apple Silicon CPU 4스레드에서, 렌즈가 학습하지 않은 시드로 측정했습니다.
+
+> [!IMPORTANT]
+> **렌즈는 테스트하는 앱의 다른 시드로 학습했고, VLM은 그 앱을 처음 봅니다.** `uilens`가 선택한 트레이드오프이며 VLM의 결함이 아닙니다. VLM 시간에는 네트워크와 별도 API 엔드포인트가 포함됩니다.
+
+<a id="wayfare-clean"></a>
+
+### 다음 컨트롤을 알려주는 표시가 없는 `<canvas>`
+
+`Wayfare Clean`은 `<canvas>` 하나에 그린 차량 호출 지도입니다. 예약까지 7번 탭합니다. 차량과 경유 핀은 서로 비슷하게 생겼고, 카드와 칩의 순서는 시드마다 섞입니다. 시드 `50000–50002`, 보드 3개의 결과입니다.
+
+| 플레이어 | 완주 | 통과 스텝 | 잘못된 탭 | 시드 `50001` | 보드당 토큰 |
+|---|---:|---:|---:|---:|---:|
+| 색상 필터 (`#F59E0B` 중심점) | `0/3` | `0/21` | `0` | 진행 불가 | `0` |
+| 접근성 트리 (`ariaSnapshot`) | `0/3` | `0/21` | – | 진행 불가, 컨트롤 `0`개 | – |
+| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84초` (`31.2×`) / `22.47초` (`33.6×`) | `4,023–4,163` |
+| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10초` (`18.1×`) / `12.23초` (`18.3×`) | `4,913` |
+| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67초`** | **`0`** |
+
+색상 필터는 대조군입니다. 다음 컨트롤이 호박색인 가이드 모드에서는 `39/39`를 맞히지만 여기서는 `0/21`입니다.
+
+- **완주율은 VLM이 더 높습니다.** 처음 보는 테스트 시드 45개(`50000–50044`) 전체에서 `uilens`는 **`19/45` 완주**에 **잘못된 탭 `0`회**를 기록했습니다. 나머지 `26`개에서는 안전하게 멈췄고, 그중 25개가 작은 지도 핀이었습니다. 확신하는 스텝만 처리하고 나머지는 VLM에 넘기는 방식이며, 위 시간에 그 비용은 들어 있지 않습니다.
+- <a id="needs-fallback"></a>**추측하지 않고 멈춥니다.** 가이드 모드의 강조색을 학습하지 않은 파란색으로 바꿔 봤습니다(`#F59E0B → #0B9EF5`). `needsFallback` 검사와 `selectTarget()`을 쓰자 조용히 잘못 누르는 탭이 줄었습니다(**`12/39` → `0/39`**). 나머지는 정답 `27`, 안전한 폴백 `12`입니다. 초록, 마젠타, 회색에서도 잘못된 탭은 `0`회였습니다.
+- **학습은 `111초`** 걸렸습니다. Apple Silicon MPS에서 `360`장으로 학습했습니다(검증 F1 `0.993`, 테스트 F1 `0.991`).
+
+[Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0)에서 [2-phone 레이스 영상](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4)을 볼 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.
+
+### 웹 모달과 컨텍스트 크기, Playwright MCP 대비
+
+SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. ARIA AI 모드는 Playwright MCP가 에이전트에게 보내는 형식입니다.
+
+| 에이전트가 받는 것 | Playwright MCP (ARIA AI 모드) | `uilens` | 차이 |
+|---|---:|---:|---:|
+| 모달 화면 (6) | `1,962`토큰 | **`154`토큰** | **`12.74×` 작음** |
+| 처음 보는 화면 전체 (40) | `1,604`토큰 | **`625`토큰** | `2.57×` 작음 |
+| 모달 뒤 컨트롤 노출 | `139/141` | **`0/141`** | 가려진 컨트롤 제외 |
+| `<canvas>` 노드 감지 | `0/40` | **`40/40`** | 읽을 DOM이 없음 |
+
+웹 렌즈의 Control F1은 `96.30%`, 프레임당 `24.6 ms`(CPU, Node 전체 구간), 모달 뒤 오탐은 `1/186`입니다. **둘을 함께 쓰세요.** 텍스트와 빠른 일반 클릭에는 ARIA와 DOM이 낫습니다. [정확도, 4-Layer QA 루프, 일반 Playwright가 더 나은 경우](./docs/BENCHMARKS.md#pulseboard)
+
+<a id="mobile"></a>
+<a id="native-android"></a>
+<a id="네이티브-android"></a>
+<a id="standard-native-ui-vs-custom-canvas-ui"></a>
+
+### 모바일: 표준 UI vs 커스텀 `<canvas>`
+
+표준 화면에서는 접근성 트리로 충분합니다. 토큰 차이는 앱이 UI를 직접 그릴 때 벌어집니다.
+
+| 모바일 스택 | 지연 | LLM 토큰 | 텍스트 라벨 | `<canvas>` |
+|---|---:|---:|:---:|:---:|
+| **표준 UI: Android 설정**, 라이브 5화면, 중앙값 | | *화면당* | | |
+| `Maestro 2.11.0` | `3,134 ms` | `4,766` | ✅ | ❌ |
+| `adb uiautomator dump` | `2,030 ms` | 원본 `7,249` · 컨트롤 `205` | ✅ | ❌ |
+| **`agent-device 0.22.0`** (`snapshot -i`), **여기서는 최선** | `278 ms` | **`234`** | ✅ | ❌ |
+| `adb screencap` + `uilens` | `258 ms` | **`186`** | ❌ | ✅ |
+| `scrcpy` 스트림 + `uilens` | **`18.4 ms`** | 측정 안 함 | ❌ | ✅ |
+| **커스텀 `<canvas>`: `Wayfare`**, 7번 탭, 시드 `50001` | | *예약당* | | |
+| `agent-device snapshot -i`만 사용 | 진행 불가 | 컨트롤 `0/7` 감지 | – | ❌ |
+| ↳ `agent-device screenshot` + Frontier VLM | Opus `12.10초` · GPT `20.84초` | Opus `4,913` · GPT `4,023–4,163` | ✅ | ✅ |
+| ↳ `agent-device screenshot` + `uilens` MCP 텍스트 | 측정 안 함 | **`1,659`** (스텝당 `237`) | ❌ | ✅ |
+| **`uilens` 로컬 SDK** (`selectTarget`) | **`0.67초`** | **`0`** | ❌ | ✅ |
+
+**표준 네이티브 UI에서는 `agent-device`부터 쓰세요.** 토큰은 `uilens`보다 26% 많지만(`234` vs `186`) 텍스트 라벨이 남습니다. 커스텀·`<canvas>` 화면에서는 `uilens`로 폴백하세요. 이때 MCP 텍스트는 스크린샷을 VLM에 보낼 때보다 `2.4×–3.0×` 작습니다.
+
+> [!NOTE]
+> - **설정 앱**은 Android 16 에뮬레이터에서 측정했고, 일부 화면은 학습 화면과 겹칠 수 있습니다. `18.4 ms`는 메모리에 이미 디코딩된 프레임을 읽는 시간입니다. 탭한 뒤 새 상태를 확인하기까지는 `274–440 ms`가 걸렸습니다.
+> - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 `Wayfare Clean` 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
+> - **MCP 텍스트**는 도구 결과만 센 값이고(`boxes: false`, `o200k_base`) 에이전트 자신의 턴은 빠져 있습니다. VLM 토큰은 입력과 출력 전체입니다. [측정 방법](./docs/BENCHMARKS.md#mcp-text-tokens)
+
+---
+
+<a id="quick-start"></a>
+<a id="quickstart"></a>
+
+## 빠른 시작
+
+Node 20 이상, `pnpm`, [`uv`](https://docs.astral.sh/uv/)가 필요합니다. 아직 npm에 배포하지 않았으므로 저장소를 클론해서 실행하세요.
+
+### 1. 설치하고 에이전트에 연결
+
+```bash
+git clone https://github.com/ananjaemin/uilens.git && cd uilens
+pnpm install && pnpm build
+pnpm --filter @uilens/capture exec playwright install chromium
+uv sync --project trainer --python 3.12
+```
+
+아래 내용을 `.mcp.json`(Claude Code), `.cursor/mcp.json`(Cursor) 또는 Codex 설정에 추가하세요. 클라이언트가 다른 폴더에서 서버를 띄운다면 절대 경로를 쓰세요. `runs/my-lens`는 2단계에서 만들어집니다.
+
+```json
+{
+  "mcpServers": {
+    "uilens": {
+      "command": "node",
+      "args": ["packages/mcp/dist/index.js", "--lens", "runs/my-lens"]
+    }
+  }
+}
+```
+
+### 2. 내 앱을 캡처하고 렌즈 컴파일
+
+```bash
+# 캡처: 하나만 고르세요. 라벨은 자동으로 만들어집니다.
+node packages/capture/dist/cli.js generic --url http://localhost:3000 --out data/my-app --count 120       # 웹
+node packages/capture/dist/cli.js studio --out data/my-app --count 540                                    # <canvas> 데모
+node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60          # Android
+
+# MPS, CUDA, CPU 중 하나로 컴파일. <canvas>와 Android에는 --no-rare-aug를 추가하세요.
+uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+```
+
+`generic`은 URL 하나를 스크롤하며 캡처하고 모달은 열지 않습니다. 실사용 렌즈라면 [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts)처럼 앱 상태를 스크립트로 만들어 캡처하세요.
+
+### 3. 내 루프에서 사용
+
+```js
+import { UiLensEngine, selectTarget } from "./packages/runtime/dist/index.js";
+
+const lens = await UiLensEngine.load("runs/my-lens");                 // 한 번만 로드해 매 스텝 재사용
+const role = "modal_close";
+
+const png = await page.screenshot({ scale: "css" });
+const seen = await lens.observe(png, { requiredRoles: [role], uniqueRoles: [role] });
+console.log(seen.activeScreenStates, seen.needsFallback);             // ["modal_dimmed"] false
+
+const { element, reason } = selectTarget(seen, { role });             // 요소 하나 또는 거절 이유. 다른 요소로 대신하지 않음
+if (element) await page.mouse.click(...element.center);
+else console.log(reason);                                             // "missing_role:modal_close": VLM에 넘기세요
+```
+
+실행 예제: [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
+
+<details>
+<summary><b>에이전트가 MCP로 받는 결과: 실제 모달 화면의 압축 텍스트</b></summary>
+
+<br>
+
+```yaml
+lens: uilens-webapp@0.1.0
+latency_ms: 32.9
+screen: [modal_dimmed, error_banner]
+suppressed_occluded: 41
+elements:
+  - e1 button @(727,491) 0.88
+  - e2 checkbox_toggle [active_selected] @(861,433) 0.86
+  - e3 modal_close @(867,234) 0.84
+  - e4 button @(826,492) 0.82
+  - e5 text_input [disabled] @(640,391) 0.76
+  - e6 text_input @(640,317) 0.74
+```
+
+</details>
+
+---
+
+<a id="zero-hand-labeling"></a>
+
+## 수동 라벨링 0건
+
+*"스크린샷 400장에 직접 박스를 그려야 하나요?"* **아닙니다.** 개발 환경의 앱은 컨트롤 위치를 이미 알고 있습니다. `uilens`는 그 정보를 라벨로 바꾸고, 실행할 때는 픽셀만 읽습니다.
+
+![자동 라벨링 파이프라인: DOM, 캔버스 훅, adb에서 dataset.jsonl 생성](./docs/assets/labeling-pipeline.png)
+
+| 화면 | 라벨 출처 | 앱 수정 |
+|---|---|---|
+| **웹앱, Storybook** | DOM과 ARIA 역할 + 25포인트 가시성 판정 | 없음 |
+| **`<canvas>`, 커스텀 UI** | 개발용 훅 `window.__UILENS_CANVAS_GT__()` 또는 VLM Teacher 1회 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
+| **네이티브 Android** | `adb screencap` + `adb uiautomator dump` | 없음, SDK 불필요 |
+
+토스트나 에러 배너 같은 희귀 상태는 합성해서 채웁니다. 렌즈가 새로운 예외 화면을 만나면 그 화면을 저장하고 라벨을 확인한 뒤 `--resume`으로 증분 학습하세요. 약 3분 걸립니다. [캡처 규칙과 데이터셋 형식](./docs/BENCHMARKS.md#formats)
+
+---
+
+<a id="architecture"></a>
+<a id="아키텍처"></a>
+
+## 아키텍처와 한계
+
+![아키텍처: DOM 패스트패스, uilens 렌즈, 프론티어 LLM, 자기 개선 플라이휠](./docs/assets/architecture-hybrid-stack.png)
+
+- **눈:** `uilens`가 스크린샷을 역할, 상태, 좌표로 바꾸고 모달에 가린 것은 뺍니다.
+- **손:** Playwright, Maestro, `agent-device`나 직접 만든 규칙이 클릭, 입력, 검증을 합니다.
+- **두뇌:** 프론티어 모델이 계획과 판정을 맡고 `needsFallback: true` 화면을 처리합니다.
+
+모델은 `MobileNetV4-Small + FPN + CenterNet`에 요소 상태와 화면 상태 헤드를 더한 구조입니다. [스펙](./docs/SPEC.md)과 [방식별 비교표](./docs/BENCHMARKS.md#decision-matrix)를 참고하세요.
+
+### 솔직한 한계
+
+- **학습하지 않은 앱:** [AetherUI](https://github.com/minpeter/aether)나 Frontier VLM을 쓰세요.
+- **전면 리뉴얼:** 다시 캡처해 `--resume`으로 증분 학습하세요. 보통 몇 분 걸립니다.
+- **작고 비슷한 지도 핀:** `Wayfare Clean`에서 `19/45`만 완주하고 나머지는 안전하게 폴백합니다. 그 스텝은 VLM에 맡기세요.
+- **텍스트 읽기:** OCR이 없습니다. DOM, `agent-device`, OCR과 함께 쓰세요.
+- **비즈니스 로직 판단:** 카피나 가격이 맞는지는 여전히 프론티어 LLM의 몫입니다.
+
+---
+
+## 크레딧 및 영감
+
+- **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0, 제작: [`minpeter`](https://github.com/minpeter)): 이 프로젝트에 직접 영감을 준 모델입니다. GPU 서버나 AGPL 가중치 없이, 순수 Apache-2.0 CPU 전용 ONNX 모델만으로 GUI를 빠르게 읽을 수 있음을 증명했습니다. AetherUI는 범용 제로샷 감지(`aether-v6-nano` 12.8 MiB, CPU `38.6 ms`)를 해결하고, `uilens`는 앱 하나에 특화해 독립 구현한 상호보완 레이어입니다. [`benchmarks/compare-aether.py`](./benchmarks/compare-aether.py)로 둘을 비교할 수 있습니다.
+- **MobileNetV4**(`timm`), **CenterNet**, **ONNX Runtime**, **Playwright**를 기반으로 만들었습니다. 이 프로젝트들을 관리하는 모든 분들께 감사드립니다.
+
+수치를 직접 확인하고 싶다면 [모든 재현 명령](./docs/BENCHMARKS.md#reproduce)을 참고하세요.
+
+## 라이선스
+
+[Apache License 2.0](./LICENSE)

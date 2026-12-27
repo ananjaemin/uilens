@@ -1,0 +1,51 @@
+{
+  "name": "@uilens/capture",
+  "version": "0.1.0",
+  "description": "Playwright capture pipeline that turns web UIs into labelled uilens datasets.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ananjaemin/uilens.git",
+    "directory": "packages/capture"
+  },
+  "homepage": "https://github.com/ananjaemin/uilens#readme",
+  "bugs": {
+    "url": "https://github.com/ananjaemin/uilens/issues"
+  },
+  "keywords": ["uilens", "playwright", "android", "adb", "dataset", "auto-labeling", "ui-detection", "qa"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "uilens-capture": "./dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "playwright": "^1.66.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.4"
+  }
+}

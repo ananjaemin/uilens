@@ -1,0 +1,37 @@
+[project]
+name = "uilens-trainer"
+version = "0.1.0"
+description = "Clean-room training, ONNX export and evaluation pipeline for uilens micro-perception lenses."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+dependencies = [
+  "numpy>=1.26",
+  "onnx>=1.16",
+  "onnxruntime>=1.18",
+  "onnxscript>=0.1",
+  "pillow>=10.3",
+  "timm>=1.0.9",
+  "torch>=2.4",
+  "torchvision>=0.19",
+  "tqdm>=4.66",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[project.scripts]
+uilens-train = "uilens_trainer.train:main"
+uilens-export = "uilens_trainer.export_onnx:main"
+uilens-eval = "uilens_trainer.eval:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["uilens_trainer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

@@ -1,0 +1,237 @@
+"""Train a lens, keep the best checkpoint, export it to ONNX."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from .dataset import CanvasBucketSampler, UiLensDataset, load_image
+from .decode import decode
+from .export_onnx import export_lens, parse_sub_lens
+from .losses import UiLensLoss
+from .metrics import MetricAccumulator
+from .model import UiLensNet, activate, count_parameters
+from .preprocess import preprocess_pil
+from .presets import ELEM_STATES, PRESETS, SCREEN_STATES, build_manifest
+
+
+def pick_device(name: str) -> torch.device:
+    if name != "auto":
+        return torch.device(name)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+def lr_at(step: int, total: int, base: float) -> float:
+    """Linear warmup over 5% of the run (at most 100 steps), then cosine to 2% of the base rate."""
+    warmup = max(1, min(100, total // 20))
+    if step < warmup:
+        return base * (step + 1) / warmup
+    t = (step - warmup) / max(1, total - warmup)
+    return base * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
+
+
+@torch.no_grad()
+def validate(
+    net: UiLensNet,
+    dataset: UiLensDataset,
+    manifest: dict[str, Any],
+    device: torch.device,
+    limit: int,
+) -> dict[str, Any]:
+    net.eval()
+    acc = MetricAccumulator(manifest)
+    stride = max(1, math.ceil(len(dataset) / limit))  # spread the subset over the whole split
+    for rec in dataset.records[::stride]:
+        tensor, spec = preprocess_pil(load_image(dataset.root, rec), dataset.max_side)
+        out = activate(net(torch.from_numpy(tensor).to(device)))
+        acc.add(decode({k: v.cpu().numpy() for k, v in out.items()}, spec, manifest), rec)
+    net.train()
+    return acc.summary()
+
+
+def selection_score(metrics: dict[str, Any]) -> float:
+    """Controls dominate. Screen states break near ties."""
+    return metrics["control_f1"] + 0.25 * (metrics["screen_state_f1"] or 0.0)
+
+
+def train(args: argparse.Namespace) -> dict[str, Any]:
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+    device = pick_device(args.device)
+    preset = PRESETS[args.preset]
+    roles = preset["roles"]
+    rare_aug = preset["rare_aug"] if args.rare_aug is None else args.rare_aug
+    config = {
+        "name": args.name or f"uilens-{args.preset}",
+        "preset": args.preset,
+        "roles": roles,
+        "elem_states": ELEM_STATES,
+        "screen_states": SCREEN_STATES,
+        "fpn_channels": args.fpn_channels,
+        "max_side": args.max_side,
+        "sub_lenses": args.sub_lens or [],
+    }
+    manifest = build_manifest(config["name"], roles, max_side=args.max_side)
+
+    train_set = UiLensDataset(
+        args.dataset, "train", roles, args.max_side, augment=True, rare_aug=rare_aug
+    )
+    val_set = UiLensDataset(args.dataset, "val", roles, args.max_side)
+    val_split = "val"
+    if not len(val_set):
+        print("warning: no val split, selecting the checkpoint on training frames")
+        val_set, val_split = UiLensDataset(args.dataset, "train", roles, args.max_side), "train"
+
+    net = UiLensNet(
+        len(roles), fpn_channels=args.fpn_channels, pretrained=args.pretrained and not args.resume
+    )
+    start, best = 0, -1.0
+    history: list[dict[str, Any]] = []
+    ckpt = None
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        for key in ("roles", "elem_states", "screen_states", "fpn_channels", "max_side"):
+            if ckpt["config"][key] != config[key]:
+                raise ValueError(f"--resume checkpoint has a different {key}")
+        net.load_state_dict(ckpt["model"])
+        start, best, history = ckpt["step"], ckpt["best_score"], ckpt["history"]
+        if start >= args.steps:
+            raise ValueError(f"checkpoint is at step {start}, --steps must be larger")
+    net.to(device).train()
+    criterion = UiLensLoss().to(device)
+    optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
+    if ckpt:
+        optimizer.load_state_dict(ckpt["optimizer"])
+
+    sampler = CanvasBucketSampler(train_set, args.batch_size, args.steps - start, args.seed + start)
+    workers = 0 if os.name == "nt" else args.workers
+    loader = DataLoader(
+        train_set,
+        batch_sampler=sampler,
+        num_workers=workers,
+        # macOS "spawn" workers take 5 s each to join when the loader closes; Windows lacks forkserver.
+        multiprocessing_context="forkserver" if workers and os.name != "nt" else None,
+    )
+    print(
+        f"device={device} params={count_parameters(net):,} train={len(train_set)} "
+        f"{val_split}={len(val_set)} canvases={[*sampler.buckets]} rare_aug={rare_aug}"
+    )
+
+    def save(name: str, step: int) -> None:
+        torch.save(
+            {
+                "model": net.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "step": step,
+                "best_score": best,
+                "history": history,
+                "config": config,
+            },
+            out / name,
+        )
+
+    eval_every = args.eval_every or max(1, args.steps // 6)
+    began = time.perf_counter()
+    running: dict[str, torch.Tensor] = {}
+    since = 0
+    for step, batch in enumerate(tqdm(loader, desc="train", mininterval=2), start + 1):
+        for group in optimizer.param_groups:
+            group["lr"] = lr_at(step - 1, args.steps, args.lr)
+        batch = {k: v.to(device) for k, v in batch.items()}
+        losses = criterion(net(batch["image"]), batch)
+        optimizer.zero_grad(set_to_none=True)
+        losses["total"].backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+        optimizer.step()
+        for k, v in losses.items():
+            running[k] = running.get(k, 0) + v.detach()
+        since += 1
+
+        if step % eval_every == 0 or step == args.steps:
+            means = {k: float(v) / since for k, v in running.items()}
+            if not math.isfinite(means["total"]):
+                raise RuntimeError(f"non-finite loss by step {step}: {means}")
+            running, since = {}, 0
+            metrics = validate(net, val_set, manifest, device, args.eval_limit)
+            score = selection_score(metrics)
+            history.append({"step": step, "loss": means, val_split: metrics, "score": score})
+            tqdm.write(
+                f"step {step}: loss={means['total']:.3f} f1={metrics['control_f1']:.3f} "
+                f"role_acc={metrics['role_accuracy']} screen_f1={metrics['screen_state_f1']}"
+            )
+            if score >= best:
+                best = score
+                save("best.pt", step)
+            save("last.pt", step)
+
+    seconds = time.perf_counter() - began
+    best_ckpt = out / "best.pt"
+    if not best_ckpt.exists():  # resumed into a new directory without beating the old score
+        best_ckpt = out / "last.pt"
+    parity_image = val_set.root / val_set.records[0]["image"]
+    export = export_lens(best_ckpt, out, parity_image=parity_image)
+    report = {
+        "config": config,
+        "device": str(device),
+        "steps": args.steps,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "rare_aug": rare_aug,
+        "selection_split": val_split,
+        "best_score": best,
+        "exported_checkpoint": best_ckpt.name,
+        "train_seconds": seconds,
+        "export": export,
+        "history": history,
+    }
+    (out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Train a uilens lens and export it to ONNX.")
+    p.add_argument("--dataset", required=True, help="directory containing dataset.jsonl")
+    p.add_argument("--out", required=True, help="output lens directory")
+    p.add_argument("--preset", choices=[*PRESETS], default="webapp")
+    p.add_argument("--name", help="lens name (default: uilens-<preset>)")
+    p.add_argument("--steps", type=int, default=1200, help="total steps, including resumed ones")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--max-side", type=int, default=640)
+    p.add_argument("--fpn-channels", type=int, default=64)
+    p.add_argument("--resume", help="checkpoint to continue from, usually last.pt")
+    p.add_argument(
+        "--rare-aug",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="synthetic modal, toast and spinner states (default: on for webapp, off for canvas)",
+    )
+    p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--sub-lens", type=parse_sub_lens, action="append", metavar="STATE=DIR")
+    p.add_argument("--device", choices=["auto", "mps", "cuda", "cpu"], default="auto")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--eval-every", type=int, help="steps between validations (default: steps/6)")
+    p.add_argument("--eval-limit", type=int, default=200, help="max frames per validation")
+    p.add_argument("--seed", type=int, default=0)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    report = train(build_parser().parse_args(argv))
+    print(json.dumps({"best_score": report["best_score"], **report["export"]}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

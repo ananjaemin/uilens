@@ -1,0 +1,246 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/readme-hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="./docs/assets/readme-hero-light.png">
+  <img alt="uilens: compile your app's UI into a 6.46 MB CPU-only ONNX lens. Web, canvas, native Android." src="./docs/assets/readme-hero-dark.png" width="100%">
+</picture>
+
+<a href="./LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#architecture"><img alt="Model: 6.46 MB ONNX" src="https://img.shields.io/badge/Model-6.46%20MB%20ONNX-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#live-benchmarks"><img alt="Runtime: CPU-only" src="https://img.shields.io/badge/Runtime-CPU--only-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
+<a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
+
+[Quickstart](#quickstart) · [Benchmarks](#live-benchmarks) · [Zero-Hand-Labeling](#zero-hand-labeling) · [Mobile](#mobile) · [Architecture](#architecture) · [Full Benchmarks](./docs/BENCHMARKS.md) · [한국어](./README.ko.md)
+
+</div>
+
+**Stop paying a 100B+ VLM, or dumping 2,000-token accessibility trees, just to check your own app.**
+
+`uilens` compiles one app, yours, into a small local model that reads its roles, states, modals, toasts and `<canvas>` views from a screenshot. It plugs into Claude Code, Codex, Cursor, Playwright, Maestro or `agent-device` over MCP or an SDK.
+
+```text
+  ● DOM fast path        Playwright · Maestro · agent-device      ~45 ms ·     0 tok
+  │                      a stable selector exists? use it
+  │  no selector, or "what is really visible?"
+  ▼
+  ◉ uilens               screenshot → 6.46 MB ONNX on CPU         ~25 ms · 0 VLM tok
+  │                      roles · states · modals · toasts · <canvas>
+  │  needsFallback: true
+  ▼
+  ○ Frontier VLM         planning, judgment, real exceptions     0.9–3.0 s per step
+```
+
+> [!TIP]
+> **Inspired by [AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0). Use **AetherUI** for zero-shot detection on apps you have never seen, across operating systems. Use **`uilens`** to compile the roles, states, modal occlusion and `<canvas>` controls of your own app. Or pair both.
+
+---
+
+<a id="live-benchmarks"></a>
+
+## Benchmarks
+
+Web and canvas runs use Apple Silicon with 4 CPU threads and test seeds the lens never saw.
+
+> [!IMPORTANT]
+> **Each lens was trained on other seeds of the app it is tested on. The VLMs see that app for the first time.** That is the trade `uilens` makes, not a flaw in the VLMs. VLM times include the network and a custom API endpoint.
+
+<a id="wayfare-clean"></a>
+
+### DOM-less `<canvas>`, with nothing highlighting the next control
+
+`Wayfare Clean` is a ride-booking map drawn on one `<canvas>`. Booking takes 7 taps. The cars and stop pins look alike, and the cards and chips are shuffled on every seed. Three boards, seeds `50000–50002`:
+
+| Player | Rides | Steps | Wrong taps | Seed `50001` | Tokens / board |
+|---|---:|---:|---:|---:|---:|
+| Color filter (`#F59E0B` centroid) | `0/3` | `0/21` | `0` | stuck | `0` |
+| Accessibility tree (`ariaSnapshot`) | `0/3` | `0/21` | – | stuck, `0` controls | – |
+| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84 s` (`31.2×`) / `22.47 s` (`33.6×`) | `4,023–4,163` |
+| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10 s` (`18.1×`) / `12.23 s` (`18.3×`) | `4,913` |
+| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67 s`** | **`0`** |
+
+The color filter is a control check: it scores `39/39` on guided mode, where the next control is amber, and `0/21` here.
+
+- **VLMs finish more rides.** Over all 45 unseen test seeds (`50000–50044`), `uilens` completes **`19/45`** with **`0` wrong taps** and stops safely on the other `26`, 25 of them on a small map pin. It takes the steps it is sure of and hands the rest to a VLM. That handoff is not in the times above.
+- <a id="needs-fallback"></a>**It stops instead of guessing.** We repainted the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color it never trained on. With `needsFallback` checks and `selectTarget()`, silent wrong taps fell from **`12/39` to `0/39`**: `27` hits, `12` safe fallbacks. Green, magenta and gray also gave `0` wrong taps.
+- **Training took `111 s`** on Apple Silicon MPS, from `360` frames (validation F1 `0.993`, test F1 `0.991`).
+
+Watch the [two-phone race](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4) from [Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.
+
+### Web modals and context size, vs Playwright MCP
+
+Median `o200k_base` tokens on `PulseBoard`, a SaaS demo app. ARIA AI mode is the format Playwright MCP sends to agents.
+
+| What the agent gets | Playwright MCP (ARIA AI mode) | `uilens` | Difference |
+|---|---:|---:|---:|
+| Modal screens (6) | `1,962` tok | **`154` tok** | **`12.74×` smaller** |
+| All unseen screens (40) | `1,604` tok | **`625` tok** | `2.57×` smaller |
+| Behind-modal controls leaked | `139/141` | **`0/141`** | hidden controls dropped |
+| `<canvas>` nodes found | `0/40` | **`40/40`** | no DOM to read |
+
+The web lens scores `96.30%` control F1 in `24.6 ms` per frame (CPU, Node end to end), with `1/186` behind-modal false positives. **Use both:** keep ARIA and the DOM for text and fast standard clicks. [Accuracy, the 4-layer QA loop, and when plain Playwright wins](./docs/BENCHMARKS.md#pulseboard).
+
+<a id="mobile"></a>
+<a id="native-android"></a>
+<a id="standard-native-ui-vs-custom-canvas-ui"></a>
+
+### Mobile: standard UI vs custom `<canvas>`
+
+On standard screens the accessibility tree has what you need. Tokens diverge once the app draws its own UI.
+
+| Mobile stack | Latency | LLM tokens | Text labels | `<canvas>` |
+|---|---:|---:|:---:|:---:|
+| **Standard UI: Android Settings**, 5 live screens, median | | *per screen* | | |
+| `Maestro 2.11.0` | `3,134 ms` | `4,766` | ✅ | ❌ |
+| `adb uiautomator dump` | `2,030 ms` | `7,249` raw · `205` controls | ✅ | ❌ |
+| **`agent-device 0.22.0`** (`snapshot -i`), **best choice here** | `278 ms` | **`234`** | ✅ | ❌ |
+| `adb screencap` + `uilens` | `258 ms` | **`186`** | ❌ | ✅ |
+| `scrcpy` stream + `uilens` | **`18.4 ms`** | not measured | ❌ | ✅ |
+| **Custom `<canvas>`: `Wayfare`**, 7 taps, seed `50001` | | *per ride* | | |
+| `agent-device snapshot -i` alone | stuck | `0/7` controls found | – | ❌ |
+| ↳ `agent-device screenshot` + frontier VLM | `12.10 s` Opus · `20.84 s` GPT | `4,913` Opus · `4,023–4,163` GPT | ✅ | ✅ |
+| ↳ `agent-device screenshot` + `uilens` MCP text | not measured | **`1,659`** (`237` per step) | ❌ | ✅ |
+| **`uilens` local SDK** (`selectTarget`) | **`0.67 s`** | **`0`** | ❌ | ✅ |
+
+**Start with `agent-device` on standard native UI.** It costs 26% more tokens than `uilens` (`234` vs `186`) and keeps the text labels. Fall back to `uilens` on custom and `<canvas>` views, where its MCP text is `2.4×–3.0×` smaller than sending screenshots to a VLM.
+
+> [!NOTE]
+> - **Settings** ran on an Android 16 emulator, and its screens may overlap with training pages. `18.4 ms` reads a frame already decoded in memory. Confirming a new state after a tap took `274–440 ms`.
+> - **`Wayfare`** times and tokens come from `Wayfare Clean` in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
+> - **MCP text** counts only the tool result (`boxes: false`, `o200k_base`), not the agent's own turn. VLM totals are full input and output. [Method](./docs/BENCHMARKS.md#mcp-text-tokens).
+
+---
+
+<a id="quick-start"></a>
+
+## Quickstart
+
+You need Node 20+, `pnpm` and [`uv`](https://docs.astral.sh/uv/). The packages are not on npm yet, so run from a clone.
+
+### 1. Install and connect your agent
+
+```bash
+git clone https://github.com/ananjaemin/uilens.git && cd uilens
+pnpm install && pnpm build
+pnpm --filter @uilens/capture exec playwright install chromium
+uv sync --project trainer --python 3.12
+```
+
+Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex equivalent. Use absolute paths if your client starts servers elsewhere. Step 2 creates `runs/my-lens`.
+
+```json
+{
+  "mcpServers": {
+    "uilens": {
+      "command": "node",
+      "args": ["packages/mcp/dist/index.js", "--lens", "runs/my-lens"]
+    }
+  }
+}
+```
+
+### 2. Capture your app and compile a lens
+
+```bash
+# Capture: pick one. Each writes its own labels.
+node packages/capture/dist/cli.js generic --url http://localhost:3000 --out data/my-app --count 120       # web
+node packages/capture/dist/cli.js studio --out data/my-app --count 540                                    # <canvas> demo
+node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60          # Android
+
+# Compile on MPS, CUDA or CPU. Add --no-rare-aug for <canvas> and Android.
+uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+```
+
+`generic` scrolls one URL and does not open your modals. For a production lens, script your own states the way [`capture-webapp.ts`](./packages/capture/src/capture-webapp.ts) does.
+
+### 3. Use it in your loop
+
+```js
+import { UiLensEngine, selectTarget } from "./packages/runtime/dist/index.js";
+
+const lens = await UiLensEngine.load("runs/my-lens");                 // load once, reuse every step
+const role = "modal_close";
+
+const png = await page.screenshot({ scale: "css" });
+const seen = await lens.observe(png, { requiredRoles: [role], uniqueRoles: [role] });
+console.log(seen.activeScreenStates, seen.needsFallback);             // ["modal_dimmed"] false
+
+const { element, reason } = selectTarget(seen, { role });             // one match or a reason, never a substitute
+if (element) await page.mouse.click(...element.center);
+else console.log(reason);                                             // "missing_role:modal_close": ask a VLM
+```
+
+Working code: [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
+
+<details>
+<summary><b>What your agent sees over MCP: a real modal screen in compact text</b></summary>
+
+<br>
+
+```yaml
+lens: uilens-webapp@0.1.0
+latency_ms: 32.9
+screen: [modal_dimmed, error_banner]
+suppressed_occluded: 41
+elements:
+  - e1 button @(727,491) 0.88
+  - e2 checkbox_toggle [active_selected] @(861,433) 0.86
+  - e3 modal_close @(867,234) 0.84
+  - e4 button @(826,492) 0.82
+  - e5 text_input [disabled] @(640,391) 0.76
+  - e6 text_input @(640,317) 0.74
+```
+
+</details>
+
+---
+
+## Zero-Hand-Labeling
+
+*"Do I have to draw boxes on 400 screenshots?"* **No.** At dev time your app already knows where its controls are. `uilens` turns that into labels, then reads only pixels at runtime.
+
+![Zero-hand-labeling pipeline: DOM, canvas hook and adb become dataset.jsonl](./docs/assets/labeling-pipeline.png)
+
+| Surface | Where labels come from | Change to your app |
+|---|---|---|
+| **Web app, Storybook** | DOM and ARIA roles, with a 25-point visibility test | None |
+| **`<canvas>`, custom UI** | A dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
+| **Native Android** | `adb screencap` paired with `adb uiautomator dump` | None, no SDK |
+
+Rare states such as toasts and error banners are synthesized. When the lens meets a new edge case, save the frame, verify its labels and warm-start with `--resume` in about 3 minutes. [Capture rules and dataset format](./docs/BENCHMARKS.md#formats).
+
+---
+
+<a id="architecture"></a>
+
+## Architecture & Where this breaks
+
+![Architecture: DOM fast path, uilens product lens, frontier LLM, self-improving flywheel](./docs/assets/architecture-hybrid-stack.png)
+
+- **Eye:** `uilens` turns a screenshot into roles, states and coordinates, and drops what a modal hides.
+- **Hands:** Playwright, Maestro, `agent-device` or your own rules click, type and assert.
+- **Brain:** a frontier model plans, judges and handles frames marked `needsFallback: true`.
+
+The model is `MobileNetV4-Small + FPN + CenterNet` with extra heads for element and screen states. See the [spec](./docs/SPEC.md) and the [decision matrix](./docs/BENCHMARKS.md#decision-matrix).
+
+### Where this breaks
+
+- **Apps you did not train on:** use [AetherUI](https://github.com/minpeter/aether) or a frontier VLM.
+- **Full redesigns:** recapture and warm-start with `--resume`, usually a few minutes.
+- **Tiny look-alike map pins:** `Wayfare Clean` finishes `19/45` rides and falls back safely on the rest. Let a VLM take those steps.
+- **Reading text:** there is no OCR. Pair it with the DOM, `agent-device` or OCR.
+- **Business-logic judgment:** whether the copy or the price is right is still a job for a frontier LLM.
+
+---
+
+## Credits & Inspiration
+
+- **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0, by [`minpeter`](https://github.com/minpeter)) directly inspired this project. It proved that a pure Apache-2.0, CPU-first ONNX model can read GUIs fast, with no GPU server and no AGPL weights. AetherUI solves universal zero-shot detection (12.8 MiB `aether-v6-nano`, `38.6 ms` on CPU). `uilens` is a clean-room, complementary layer for one app at a time. Compare them with [`benchmarks/compare-aether.py`](./benchmarks/compare-aether.py).
+- Built on **MobileNetV4** (`timm`), **CenterNet**, **ONNX Runtime** and **Playwright**. Thank you to everyone who maintains them.
+
+Want to check a number? [Every command is here](./docs/BENCHMARKS.md#reproduce).
+
+## License
+
+[Apache License 2.0](./LICENSE)

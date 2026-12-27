@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--caps=vision", "--viewport-size=1280x720", "--output-dir=runs/mcp-screens"]
+    },
+    "uilens": {
+      "command": "node",
+      "args": ["packages/mcp/dist/index.js", "--lens", "runs/webapp-lens"]
+    }
+  }
+}

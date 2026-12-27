@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark window background so neither the launch screen nor page loads flash white. -->
+    <style name="PulseFlow" parent="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#0A0B0E</item>
+    </style>
+</resources>

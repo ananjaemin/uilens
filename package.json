@@ -1,0 +1,24 @@
+{
+  "name": "uilens-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Compile your app's UI into a ~5MB local CPU-first ONNX perception lens for automated QA and MCP agents.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@10.0.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "test": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "demo:webapp": "node demos/webapp-target/server.mjs",
+    "demo:canvas": "node demos/canvas-bench/server.mjs",
+    "demo:studio": "node demos/canvas-studio/server.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "@types/node": "^22.13.10"
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "name": "@uilens/mcp",
+  "version": "0.1.0",
+  "description": "Stdio MCP server that turns screenshots into compact uilens screen summaries, locally.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ananjaemin/uilens.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://github.com/ananjaemin/uilens#readme",
+  "bugs": {
+    "url": "https://github.com/ananjaemin/uilens/issues"
+  },
+  "keywords": ["uilens", "mcp", "model-context-protocol", "onnx", "ui-detection", "ai-agents", "claude-code", "playwright"],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "uilens-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.9.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@uilens/runtime": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.2.4"
+  }
+}

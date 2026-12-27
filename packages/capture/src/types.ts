@@ -1,0 +1,99 @@
+/** Dataset contract from docs/SPEC.md, section 2. */
+
+export const WEBAPP_ROLES = [
+  "button", "icon_button", "link", "text_input", "checkbox_toggle", "tab",
+  "menu_item", "card", "modal_close", "badge_chip", "toast", "spinner",
+] as const;
+
+export const CANVAS_ROLES = [
+  "node_1", "node_2", "node_3", "node_4", "node_5", "node_6", "node_7",
+  "node_8", "node_9", "node_10", "node_visited", "action_button",
+] as const;
+
+export const ELEMENT_STATES = ["disabled", "active_selected", "loading_inline", "occluded_behind_modal"] as const;
+
+export const SCREEN_STATES = [
+  "modal_dimmed", "toast_visible", "loading_global", "error_banner", "embedded_canvas", "empty_state",
+] as const;
+
+export type WebappRole = (typeof WEBAPP_ROLES)[number];
+export type CanvasRole = (typeof CANVAS_ROLES)[number];
+export type ElementState = (typeof ELEMENT_STATES)[number];
+export type ScreenState = (typeof SCREEN_STATES)[number];
+export type Split = "train" | "val" | "test";
+
+/** `[x1, y1, x2, y2]` in raw image pixels. */
+export type BBox = [number, number, number, number];
+
+export interface DatasetElement {
+  bbox: BBox;
+  role: WebappRole | CanvasRole;
+  states: ElementState[];
+  text: string;
+}
+
+export interface DatasetFrame {
+  id: string;
+  split: Split;
+  /** Path relative to the dataset directory, always with forward slashes. */
+  image: string;
+  width: number;
+  height: number;
+  screen_states: ScreenState[];
+  elements: DatasetElement[];
+  /** Where the frame came from. The trainer ignores it. */
+  meta?: FrameMeta;
+}
+
+export interface FrameMeta {
+  /** Frames that show the same part of an app share a group, and a group never spans two splits. */
+  screenGroup: string;
+  package: string;
+  activity: string;
+  title: string;
+  theme: "light" | "dark";
+}
+
+/** What an in-page ground-truth helper returns. */
+export interface PageGroundTruth {
+  screen_states: ScreenState[];
+  elements: DatasetElement[];
+}
+
+export interface Viewport {
+  width: number;
+  height: number;
+}
+
+export interface CaptureOptions {
+  /** Dataset directory to create. */
+  out: string;
+  /** Number of frames to capture. */
+  count: number;
+  /** First seed; seeds run upward from here. */
+  seedStart: number;
+  /** Page or server to capture. Demo captures start their own server without it. */
+  url?: string;
+  /** Replace a dataset that already exists in `out`. */
+  overwrite?: boolean;
+}
+
+export interface AndroidCaptureOptions extends CaptureOptions {
+  /** ADB serial. Without it only a running emulator is used, never a physical device. */
+  serial?: string;
+  /** App to capture. Default `com.android.settings`. */
+  package?: string;
+  /** Open rows and sub-screens. When false, only the current screen is captured and scrolled. Default true. */
+  explore?: boolean;
+  /** Receives progress messages. */
+  log?: (message: string) => void;
+}
+
+export interface CaptureSummary {
+  out: string;
+  frames: number;
+  splits: Record<Split, number>;
+  roles: Record<string, number>;
+  elementStates: Record<string, number>;
+  screenStates: Record<string, number>;
+}
