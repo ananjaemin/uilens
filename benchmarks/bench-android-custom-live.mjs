@@ -9,12 +9,12 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const sharp = createRequire(new URL("../packages/runtime/package.json", import.meta.url))("sharp");
 const LENS_W = 390;
@@ -177,7 +177,7 @@ async function main() {
       resolution: { width, height },
     },
     environment: {
-      cpu: cpus()[0]?.model ?? "unknown",
+      cpu: cpuLabel(),
       platform: process.platform,
       node: process.version,
       threads,

@@ -13,13 +13,14 @@
  */
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { cpus, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { parseAndroidHierarchy } from "../packages/capture/dist/android-xml.js";
 import { UiLensEngine, formatCompactSummary } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -393,7 +394,7 @@ async function main() {
     },
     device: deviceInfo,
     environment: {
-      cpu: cpus()[0]?.model,
+      cpu: cpuLabel(),
       platform: process.platform,
       node: process.version,
       threads,

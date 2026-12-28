@@ -15,7 +15,6 @@
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -24,6 +23,7 @@ import { planWebappFrames } from "../packages/capture/dist/capture-webapp.js";
 import { openDemo } from "../packages/capture/dist/demo-server.js";
 import { splitForSeed } from "../packages/capture/dist/random.js";
 import { UiLensEngine, formatCompactSummary } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const requireFromCapture = createRequire(new URL("../packages/capture/package.json", import.meta.url));
@@ -314,7 +314,7 @@ async function main() {
     tokenizer: "o200k_base",
     lenses: { webapp: WEBAPP_LENS, canvas: CANVAS_LENS },
     environment: {
-      cpu: cpus()[0]?.model,
+      cpu: cpuLabel(),
       platform: process.platform,
       node: process.version,
       playwright: requireFromCapture("playwright/package.json").version,

@@ -7,12 +7,12 @@
  * for each player on identical screens.
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -338,7 +338,7 @@ async function main() {
     benchmark: "android-5screen-grounding",
     resolution: { width: 1080, height: 2424 },
     environment: {
-      cpu: cpus()[0]?.model ?? "unknown",
+      cpu: cpuLabel(),
       platform: process.platform,
       node: process.version,
     },

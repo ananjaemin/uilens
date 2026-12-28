@@ -215,6 +215,7 @@ function loadMeasurements() {
   const studio = read("bench-vlm-studio.json");
   const webLens = read("webapp-lens/eval_test.json");
   const clean = read("bench-vlm-map-booking-clean.json");
+  const cleanHigh = read("bench-vlm-map-booking-clean-high.json");
   const cleanBoard = (id, seed = 50001) => only(field(clean, `players.${id}.boards`).filter((b) => b.seed === seed), `${id} seed ${seed}`);
   return {
     a11y: read("bench-a11y-tokens.json"),
@@ -226,6 +227,8 @@ function loadMeasurements() {
       opusMs: cleanBoard("anthropic-claude-opus-5-6").boardTotalMs,
       opusTokens: cleanBoard("anthropic-claude-opus-5-6").totalTokens,
     },
+    // Median step of each flagship VLM on Wayfare Clean, at low and at high effort. README shows the same range.
+    vlmStepMs: [clean, cleanHigh].flatMap((bench) => ["anthropic-claude-opus-5-6", "openai-gpt-6.3-astra"].map((id) => field(field(bench, "players")[id], "summary.medianStepMs"))),
     webLens,
     // Full pipeline time on the 40 test screens, in Node. Never use ort_latency_ms: it is session.run only.
     nodeMs: median(field(read("test-summaries.json"), "e2eTimes")),
@@ -318,7 +321,7 @@ function architectureCard(m) {
   const modalTokens = count(field(m.a11y, "summary.modalScreens.uilens.tokens.median"));
   const smaller = field(m.a11y, "summary.modalScreens.ariaAiModeToUilensMedianTokenRatio").toFixed(1);
   const leaked = `${field(m.a11y, "behindModal.uilensReportedAsInteractive")}/${field(m.a11y, "behindModal.controls")}`;
-  const steps = m.vlms.map((vlm) => vlm.stepMs / 1000);
+  const steps = m.vlmStepMs.map((ms) => ms / 1000);
 
   // Left: four layers on open hairlines. The lens gets the height, the surface and the accent.
   const [x, w] = [EDGE.left, 640];
@@ -341,7 +344,7 @@ function architectureCard(m) {
     + at(x + 74, y2 + 150, "m", "adb / simctl · MCP + SDK") + at(x + 74, y2 + 200, "m a", `${m.sizeMb} MB CPU ONNX`)
     + at(x + w - 20, y2 + 84, "num", `${m.nodeMs.toFixed(1)}<span class="a">ms</span>`, "right", "font-size:104px")
     + at(x + w - 20, y2 + 200, "m q", "median per frame", "right")
-    + layer(2, "Frontier LLM / VLM", ["Planning &amp; fallback only", dots(m.vlms.map((vlm) => escapeHtml(vlm.model)))], range(Math.min(...steps).toFixed(1), Math.max(...steps).toFixed(1)), "s", "per step")
+    + layer(2, "Frontier LLM / VLM", ["Planning &amp; fallback only", dots(["claude-opus-5-6", "gpt-6.3-astra"])], `~${range(Math.min(...steps).toFixed(1), Math.max(...steps).toFixed(1))}`, "s", "per step")
     + layer(3, "Self-Improving Flywheel", ["Save needsFallback frames", "→ verify labels → warm-start"], `~${count(m.trainMinutes)}`, "min", "retrain");
 
   // Right: what the lens really returned for the unseen frame.

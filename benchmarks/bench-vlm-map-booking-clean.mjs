@@ -13,13 +13,13 @@
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { startMapBookingServer } from "../demos/map-booking/server.mjs";
 import { UiLensEngine, selectTarget } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { chromium } = createRequire(new URL("../packages/capture/package.json", import.meta.url))("playwright");
@@ -614,7 +614,7 @@ async function main() {
     const report = {
       benchmark: "vlm-map-booking-clean",
       board,
-      environment: { cpu: cpus()[0]?.model, platform: process.platform, node: process.version },
+      environment: { cpu: cpuLabel(), platform: process.platform, node: process.version },
       notes: [
         "Nothing on a clean board marks the next control. Each player gets the same canvas PNG. uilens also gets the role of the next task, and the VLMs get the prompt above with that task's ask. The color filter gets nothing else.",
         "The harness moves to the next task only when the page says the tap was right. After a wrong tap the same task is asked again.",

@@ -20,13 +20,13 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { openDemo } from "../packages/capture/dist/demo-server.js";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { chromium } = createRequire(new URL("../packages/capture/package.json", import.meta.url))("playwright");
@@ -397,7 +397,7 @@ async function main() {
   const report = {
     benchmark: "vlm-canvas",
     board,
-    environment: { cpu: cpus()[0]?.model, platform: process.platform, node: process.version },
+    environment: { cpu: cpuLabel(), platform: process.platform, node: process.version },
     notes: [
       "The harness tells every player which number is next. A miss keeps the same target.",
       "wrongClicks counts every click that did not clear the target, including clicks on empty canvas.",

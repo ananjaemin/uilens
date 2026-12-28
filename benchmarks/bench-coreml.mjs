@@ -11,11 +11,12 @@
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { cpus, loadavg, release } from "node:os";
+import { loadavg, release } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { UiLensEngine, computeDynamicCanvas } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const EXECUTIONS = ["cpu", "coreml"];
 const { values } = parseArgs({
@@ -92,7 +93,7 @@ for (const frame of frames) {
 const sizes = Object.entries(Object.groupBy(frames, (frame) => frame.size)).sort((a, b) => b[1].length - a[1].length);
 const result = {
   lens: values.lens,
-  environment: { cpu: cpus()[0].model, darwin: release(), node: process.version, threads: 4 },
+  environment: { cpu: cpuLabel(), darwin: release(), node: process.version, threads: 4 },
   frames: frames.length,
   sizes: Object.fromEntries(sizes.map(([size, list]) => [size, list.length])),
   agreement,

@@ -7,6 +7,8 @@ const MAX_NODES = 7;
 // ---------------------------------------------------------------- state
 
 const params = new URLSearchParams(location.search);
+const redesign = params.get("version") === "v2";
+if (redesign) document.documentElement.dataset.version = "v2";
 const oneOf = (name, allowed) => (allowed.includes(params.get(name)) ? params.get(name) : allowed[0]);
 
 const state = {
@@ -466,6 +468,7 @@ function render() {
     seed: state.seed, view: state.view, modal: Number(state.modal), toast: state.toast,
     loading: state.loading, error: Number(state.error), theme: state.theme, density: state.density,
   });
+  if (redesign) query.set("version", "v2");
   history.replaceState(null, "", `?${query}`);
 }
 

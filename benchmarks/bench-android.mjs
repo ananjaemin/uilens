@@ -15,7 +15,6 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -23,6 +22,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { AndroidDevice, execAdb, pngSize, selectDevice } from "../packages/capture/dist/android-device.js";
 import { parseAndroidHierarchy } from "../packages/capture/dist/android-xml.js";
 import { UiLensEngine, formatCompactSummary } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const USAGE = `Usage: node benchmarks/bench-android.mjs [options]
 
@@ -617,7 +617,7 @@ async function main() {
       onnxSizeMb: round(statSync(join(lens, "model.onnx")).size / 1e6),
     },
     dataset: { path: publicPath(dataset), split: "test", frames: frames.length },
-    environment: { cpu: cpus()[0]?.model, platform: process.platform, node: process.version, threads, latencyRepeats: repeats },
+    environment: { cpu: cpuLabel(), platform: process.platform, node: process.version, threads, latencyRepeats: repeats },
     notes: [
       "The outputs are not equivalent. A dump has the real labels of every control. uilens has roles, states and click centers, but no text.",
       "Dataset labels come from uiautomator dump, so accuracy measures how well uilens reproduces the dump from pixels. It cannot show uilens beating the dump.",

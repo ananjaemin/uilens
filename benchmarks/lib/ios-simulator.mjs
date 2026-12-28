@@ -1,7 +1,7 @@
 /** Shared helpers for the live iOS Simulator benchmarks: simulator lookup, agent-device, and token counts. */
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, readdirSync } from "node:fs";
-import { cpus, homedir } from "node:os";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -12,8 +12,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const PYTHON = join(ROOT, "trainer/.venv/bin/python");
 const AGENT_DEVICE_VERSION = "0.22.0";
 
-/** Reports never name the exact chip. */
-export const cpuLabel = () => (cpus()[0]?.model ?? "unknown").replace(/Apple M\d.*/, "Apple Silicon");
+export { cpuLabel } from "./cpu-label.mjs";
 
 export function positiveInt(name, value) {
   const number = Number(value);

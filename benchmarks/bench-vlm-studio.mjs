@@ -10,13 +10,13 @@
  */
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { openDemo } from "../packages/capture/dist/demo-server.js";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { chromium } = createRequire(new URL("../packages/capture/package.json", import.meta.url))("playwright");
@@ -397,7 +397,7 @@ async function main() {
   const buildReport = () => ({
     benchmark: "vlm-studio",
     board,
-    environment: { cpu: cpus()[0]?.model, platform: process.platform, node: process.version },
+    environment: { cpu: cpuLabel(), platform: process.platform, node: process.version },
     notes: [
       "Every player sees only the canvas PNG. The VLMs also get the prompt above. uilens clicks the element it detects as active_selected.",
       "fallbackSteps counts uilens steps with no active_selected element, where it clicked its most confident card, toggle or button, or nothing.",

@@ -13,13 +13,13 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { openDemo } from "../packages/capture/dist/demo-server.js";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { chromium } = createRequire(new URL("../packages/capture/package.json", import.meta.url))("playwright");
@@ -310,7 +310,7 @@ async function main() {
   const report = {
     lenses: { webapp: WEBAPP_LENS, canvas: CANVAS_LENS },
     seeds,
-    environment: { cpu: cpus()[0]?.model, platform: process.platform, node: process.version, threads },
+    environment: { cpu: cpuLabel(), platform: process.platform, node: process.version, threads },
     scenarios,
   };
   const out = resolve(values.out);

@@ -11,7 +11,6 @@
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { cpus } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -19,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { UiLensEngine } from "../packages/runtime/dist/index.js";
 import { AndroidScreenStream } from "./lib/android-stream.mjs";
+import { cpuLabel } from "./lib/cpu-label.mjs";
 
 const sharp = createRequire(new URL("../packages/runtime/package.json", import.meta.url))("sharp");
 const execFileAsync = promisify(execFile);
@@ -296,7 +296,7 @@ async function main() {
       uiType: "Android fullscreen WebView showing one <canvas>",
     },
     device: deviceInfo,
-    environment: { cpu: cpus()[0]?.model ?? "unknown", platform: process.platform, node: process.version, threads },
+    environment: { cpu: cpuLabel(), platform: process.platform, node: process.version, threads },
     notes: [
       "streamConfirmWaitMs is the time from the end of one tap until the start of the observation that showed a new target. observeMs is resize plus inference on that frame.",
       "totalWallMs runs from the first observation to the first one with no active target.",
