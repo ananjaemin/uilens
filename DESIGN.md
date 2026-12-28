@@ -50,7 +50,7 @@ with line style and ink: solid amber for found, dashed titanium for occluded.
 
 - **Frame:** 1 px corner marks 28 px from the edge, a ruler on top with a tick every 10 px, and an amber
   index at the center. Content lives between x 100–1500 and y 140–816; telemetry sits below.
-- **Mark:** a six-blade aperture in a crosshair, bone white with one amber center dot, then `uilens` in bold.
+- **Mark:** a three-blade optical iris whose negative space forms a pointer cursor — two bone-white blades and one tungsten-amber blade (`docs/assets/icon.svg`, light twin `icon-light.svg`, tactile avatar `icon-3d.jpg`) — paired with `uilens` in bold.
 - **Aperture rings:** concentric circles and iris blades around the focal point, white at 0.05 opacity.
 - **Reticle:** amber L-corners, 1.2 px. On bright screenshots use 1.7 px with a thin carbon edge. Never a full box.
 - **Crosshair:** a hairline cross with an open center. If it would cover text, keep only its outer ends.

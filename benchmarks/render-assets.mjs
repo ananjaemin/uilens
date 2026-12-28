@@ -104,6 +104,11 @@ function corners([x1, y1, x2, y2], arm, { w = 1.2, o = 1, stroke = AMBER, under 
     + `<path d="${d}" fill="none" stroke="${stroke}" stroke-width="${w}" opacity="${o}"/>`;
 }
 
+/** Cursor Iris brand mark (64×64 space): 3 optical blades whose negative space forms a pointer cursor. */
+const brandMark = (ink, amber) =>
+  `<path fill="${ink}" d="M18.3 16L15.15 8.4A29 29 0 0 1 60.95 33.67ZM30.04 52.2L27.12 60.59A29 29 0 0 1 12.71 10.35Z"/>`
+  + `<path fill="${amber}" d="M52.11 33.25L60.6 36.77A29 29 0 0 1 30.17 60.94L38.13 38.13Z"/>`;
+
 /** Six-blade iris: each blade edge runs from the inner hexagon out to the rim. */
 function iris(cx, cy, R, r) {
   const point = (deg) => [r * Math.cos((deg * Math.PI) / 180), r * Math.sin((deg * Math.PI) / 180)];
@@ -155,8 +160,7 @@ function viewfinder({ title, focus: [fx, fy], telemetry, art = "", body, blades 
     return line(EDGE.left + i * 10, 28, EDGE.left + i * 10, 28 + (major ? 11 : mid ? 7 : 4), "#fff", major ? 0.4 : 0.22);
   }).join("");
   const rings = [236, 300, 380, 476, 590, 724].map((r) => `<circle cx="${fx}" cy="${fy}" r="${r}"/>`).join("");
-  const mark = `<g transform="translate(100 68)" fill="none" stroke="${INK}"><circle cx="17" cy="17" r="11.5" stroke-width="1.6"/><path d="${iris(17, 17, 11.5, 5.4)}" stroke-width="1.3"/>
-    <path d="M17 0V4M17 30V34M0 17H4M30 17H34" stroke-width="1.6"/><circle cx="17" cy="17" r="1.7" fill="${AMBER}" stroke="none"/></g>`;
+  const mark = `<g transform="translate(100 68) scale(0.53125)">${brandMark(INK, AMBER)}</g>`;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><style>${BASE_CSS}</style><body><main>
     <svg class="art" width="${SIZE.width}" height="${SIZE.height}" viewBox="0 0 ${SIZE.width} ${SIZE.height}"><defs>
       <filter id="mono" color-interpolation-filters="sRGB"><feColorMatrix type="saturate" values="0"/></filter>
@@ -629,8 +633,7 @@ function heroBanner(m, { paper, ink, soft, line: stroke, rule, amber }) {
     return line(x, 16, x, 16 + size, stroke, o) + line(x, h - 16, x, h - 16 - size, stroke, o);
   }).join("");
   const rings = [212, 286, 372, 470, 580].map((r) => `<circle cx="${cx}" cy="${h / 2}" r="${r}"/>`).join("");
-  const mark = `<g transform="translate(421 62) scale(2.3)" fill="none" stroke="${ink}"><circle cx="17" cy="17" r="11.5" stroke-width="1.5"/><path d="${iris(17, 17, 11.5, 5.4)}" stroke-width="1.15"/>
-    <path d="M17 0V4M17 30V34M0 17H4M30 17H34" stroke-width="1.5"/><circle cx="17" cy="17" r="1.8" fill="${amber}" stroke="none"/></g>`;
+  const mark = `<g transform="translate(421 63) scale(1.21875)">${brandMark(ink, amber)}</g>`;
   const dot = `<span style="color:${amber};margin:0 .7em">·</span>`;
   return `<!doctype html><html lang="en"><meta charset="utf-8"><style>${BASE_CSS}
     body, main { width: ${w}px; height: ${h}px; } body { background: ${paper}; color: ${ink}; }
@@ -699,10 +702,7 @@ function socialPreviewCard(m) {
     <i style="left:40px;top:${stripTop}px;width:${w - 80}px;height:1px;background:${rule}"></i>
     <i style="left:40px;top:${h - 29}px;width:${w - 80}px;height:1px;background:${rule}"></i>
     <div class="t lockup">
-      <svg width="108" height="108" viewBox="0 0 34 34" fill="none" stroke="${ink}">
-        <circle cx="17" cy="17" r="11.5" stroke-width="1.5"/><path d="${iris(17, 17, 11.5, 5.4)}" stroke-width="1.15"/>
-        <path d="M17 0V4M17 30V34M0 17H4M30 17H34" stroke-width="1.5"/><circle cx="17" cy="17" r="1.9" fill="${amber}" stroke="none"/>
-      </svg>
+      <svg width="104" height="104" viewBox="0 0 64 64">${brandMark(ink, amber)}</svg>
       <span style="font-size:138px;font-weight:700;letter-spacing:-.055em;line-height:1">uilens</span>
     </div>
     <div class="t c" style="top:276px;font-size:35px;font-weight:500;letter-spacing:-.015em">Compile your app's UI into a ${m.sizeMb} MB CPU-only ONNX lens.</div>
