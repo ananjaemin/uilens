@@ -12,22 +12,25 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 
 ### Blockers: do not post until all are done
 
-- [ ] **Make the repo public.** `github.com/ananjaemin/uilens` was still private on 2026-12-28. Open it in a logged-out window.
+- [x] **Make the repo public.** `github.com/ananjaemin/uilens` is public as of 2026-12-28.
 - [x] **Merge the `Wayfare Clean` work**: the demo mode, `target.ts`, the `wayfare_clean` preset and `bench-vlm-map-booking-clean.mjs`. The README links to all of it.
 - [x] **Render both X videos** with `benchmarks/record-x-2phone.mjs` (synchronized stereo AAC audio, `-14.1 LUFS`, `-2.0 dBTP`), then watch them once with sound on and once muted:
   - `runs/x-wayfare-2phone-16x9.mp4`: `1920×1080`, `15.50 s`, stereo AAC 48 kHz
   - `runs/x-wayfare-2phone-4x5.mp4`: `1080×1350`, `15.50 s`, stereo AAC 48 kHz
   - Both show `Wayfare Clean` seed `50001`, `claude-opus-5-6` `12.10 s` next to `uilens` `0.67 s`, both at 1×. While Opus is still running, the `uilens` phone replays its run once at `0.25×`. Check that the replay is labeled as slowed down and that nothing on screen highlights the next control.
 - [x] **Add `map-booking-clean-lens` to the GitHub release.** Uploaded to `v0.1.0` alongside `map-booking-lens` and both X 2-phone MP4s.
-- [ ] **Follow the README from a fresh clone.** No post may suggest a package install: nothing is on npm yet.
-- [ ] **Commit the color-shift stress script,** or keep the `12/39 → 0/39` claim marked as a one-off check.
+- [x] **Add the color-shift stress script.** `benchmarks/bench-color-shift-fallback.mjs` reproduces `12/39 → 0/39` and exits with an error if the result changes.
+- [x] **Add the MCP token script.** `benchmarks/bench-wayfare-mcp-tokens.mjs` reproduces `237` tokens per step and `1,659` per ride.
+- [ ] **Push everything the README links to:** the new benchmark scripts, `demos/rive-demo`, the `record` and `routes` commands, and `examples/recipes/playwright-auto-capture.mjs`.
+- [ ] **Publish `v0.2.0` to npm** from the release machine. Until it is live, no post may suggest a package install, and the README must keep saying "not on npm yet".
+- [ ] **Follow the README from a fresh clone,** starting with "Try a prebuilt lens in 60 seconds". Do it again with the npm packages once they are live.
 
 ### Checklist
 
 - [ ] Send `@thymikee` the `agent-device` numbers and method first, and fix anything they say is unfair.
 - [ ] Check the Hacker News account's age and history. A brand-new account may be limited, so do not create one on launch day.
 - [ ] Read each subreddit's rules again on the day you post.
-- [ ] Set the repo's description, topics and social preview image.
+- [x] Set the repo's description, topics and social preview image.
 - [ ] Keep 3 hours free after each post to answer comments.
 
 ### The numbers to use
@@ -53,6 +56,19 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 5. **`0.67 s` is Chromium on a laptop,** never a phone time. Clean mode has not been run on Android.
 
 **Fallback fix:** repainting the guided highlight blue caused `12/39` silent wrong taps before and `0/39` after, with `27` hits and `12` safe fallbacks. The lens did not get more accurate. It stopped guessing.
+
+### New verified facts since `v0.1.0`
+
+Each one comes with the caveat to say next to it. Details are in the [full benchmarks](./BENCHMARKS.md).
+
+| Topic | Say this | And this |
+|---|---|---|
+| **[24-step QA session](./BENCHMARKS.md#multiflow-qa)** | Playwright ARIA AI mode adds up to `33,961` tokens. `uilens` over MCP uses `15,457` (`54.5%` less, `2.20×` smaller). Behind-modal controls leaked: `108/108` vs `0/108`. | Plain DOM reads take `113 ms`; the lens takes `1,260 ms` on CPU or `565 ms` on CoreML, without screenshots. The SDK got `18/24` steps exactly right. Only `2/30` embedded canvas nodes were found. |
+| **[Redesign and `--resume`](./BENCHMARKS.md#drift-resume)** | `PulseBoard v1 → v2` drops F1 from `0.963` to `0.646`. A `51.5 s` warm start on `84` frames brings it to `0.880` and keeps `v1` at `0.939`. | It does not get back to `0.963`. The time leaves out capturing and checking the new frames. One redesign, one run. |
+| **[Rive, `Harborlight`](./BENCHMARKS.md#rive-harborlight)** | `ariaSnapshot` finds `0/373` controls, `uilens` finds `371/373` (F1 `0.991`), in `3.9 ms` ONNX on CoreML or `20.4 ms` on CPU. | Threshold `0.2`; it is `0.984` at the default. Live, `65/70` steps and `5/10` full tasks. Rive's own `semanticsMode` can expose controls in files authored for it. |
+| **[iOS 27.3 Simulator](./BENCHMARKS.md#native-ios)** | Guided `Wayfare` in Safari: `7/7` taps in `7.71 s`, `0` wrong. On stock Settings, `agent-device` is the better choice: `199 ms`, `357` tokens, with labels. | Never on a physical iPhone. The iOS lens scores F1 `0.785` on 11 test frames, misses about a third of the controls and finds `2/20` text inputs. |
+| **[CoreML](./BENCHMARKS.md#coreml)** | Optional on Apple Silicon. The model runs about `4–5×` faster. | About `0.5 s` of setup, so it needs 31–43 frames to pay off. The CPU stays the default. |
+| **[Capture](../README.md#quickstart)** | Three ways to get labels without drawing boxes: `attach()` in existing Playwright tests, `record` while you click around, `routes` for route lists and Storybook. | `routes` never clicks, so it does not open modals. Do not quote a capture time: none was measured. |
 
 <details>
 <summary><b>Older results and videos, for replies only</b></summary>
@@ -171,7 +187,7 @@ Show HN: uilens – A 6.5 MB CPU model that reads your own app screens
 | "Isn't it just finding the highlighted color?" | In guided mode, a color filter does score `39/39`. So I built a mode with no highlight, where the filter gets `0/21`. |
 | "Does it work without the highlight?" | Partly. `2/3` boards in the comparison, with 1 safe fallback, and `19/45` over all test seeds. `0` wrong taps in both. Opus and GPT finished `3/3`. |
 | "Can it read text?" | No, there is no OCR. If the label decides the action, use the DOM, `agent-device` or OCR with it. |
-| "You trained on the test app." | Yes, on other seeds of it. It is one lens per app by design, and a redesign means training again. |
+| "You trained on the test app." | Yes, on other seeds of it. It is one lens per app by design. A full redesign took F1 from `0.963` to `0.646`, and a `51.5 s` warm start brought it back to `0.880`, not all the way. |
 | "Is that on a phone?" | No. `0.67 s` is Chromium on an Apple Silicon laptop. An Android 16 emulator took `3.80 s` in one guided run. |
 | "The VLM comparison is unfair." | The VLMs were zero-shot at low effort, over the network. They also work on apps they have never seen, which `uilens` cannot. |
 
@@ -186,7 +202,7 @@ One subreddit per day, with a post written for that community. Say you are the a
 | Order | Subreddit | Angle | Condition |
 |---:|---|---|---|
 | 1 | `r/computervision` | MobileNetV4-Small + CenterNet, labels generated by the app, and how the color baseline exposed a weak benchmark | None |
-| 2 | `r/ClaudeAI` | Cutting vision calls when Claude Code checks your own UI, over MCP | None |
+| 2 | `r/ClaudeAI` | Cutting context when Claude Code checks your own UI over MCP: `33,961 → 15,457` tokens over 24 steps | None |
 | 3 | `r/androiddev` | Labels from `adb`, no SDK, and where `agent-device` is the better choice | Only if self-promotion rules allow it |
 | 4 | `r/LocalLLaMA` | A `6.5 MB` CPU model as a first pass before a VLM | Only if a non-LLM project fits the rules that day |
 
@@ -217,8 +233,16 @@ One subreddit per day, with a post written for that community. Say you are the a
 > 글자는 읽지 못하고, 앱마다 따로 학습해야 합니다. 학습용 라벨은 앱에서 자동으로 뽑습니다. Apache-2.0이고 벤치마크도 직접 돌려 볼 수 있습니다. 테스트하기 어려운 화면이 있다면 알려 주세요.
 
 **댓글로 먼저 밝힐 내용:**
-- 순수 Apache-2.0 CPU 전용 ONNX UI 감지를 증명한 **AetherUI(`github.com/minpeter/aether`)**에서 큰 영감을 받았습니다. 처음 보는 임의의 앱을 제로샷으로 읽는 용도라면 AetherUI가 더 잘 맞고, `uilens`는 내 앱 하나에 특화해 컴파일하는 상호보완 방향입니다.
+- 순수 Apache-2.0 CPU 전용 ONNX UI 감지를 증명한 **AetherUI**(`github.com/minpeter/aether`)에서 큰 영감을 받았습니다. 처음 보는 임의의 앱을 제로샷으로 읽는 용도라면 AetherUI가 더 잘 맞고, `uilens`는 내 앱 하나에 특화해 컴파일하는 상호보완 방향입니다.
 - 처음 만든 벤치마크는 다음 버튼을 호박색으로 칠해서 색상 필터만으로도 다 풀렸습니다. 그래서 강조 표시를 없앤 버전으로 다시 측정했습니다.
+
+**댓글 답변용 최신 수치** (본문에는 넣지 않습니다. 괄호 안의 한계도 함께 적습니다):
+- **24스텝 QA 세션:** Playwright ARIA AI 모드 `33,961`토큰, `uilens` MCP `15,457`토큰. 모달 뒤 컨트롤 노출은 `108/108`과 `0/108`. (DOM만 읽으면 `113 ms`로 훨씬 빠릅니다.)
+- **전면 리뉴얼:** F1이 `0.963`에서 `0.646`으로 떨어졌고, `--resume` `51.5초` 만에 `0.880`까지 회복. (원래 수준까지는 아니며, 새 화면을 캡처하고 라벨을 확인하는 시간은 빠져 있습니다.)
+- **Rive `Harborlight`:** `ariaSnapshot` `0/373`, `uilens` `371/373`. CoreML에서 ONNX `3.9 ms`. (라이브 작업은 `5/10`만 끝까지 통과했습니다.)
+- **iOS 27.3 시뮬레이터:** Safari `Wayfare` `7/7` 탭, `7.71초`. (실제 iPhone에서는 측정하지 않았습니다.)
+- **CoreML:** Apple Silicon에서 모델 실행이 약 `4–5×` 빠름. (준비에 약 `0.5초`가 더 걸립니다.)
+- **캡처:** 기존 Playwright 테스트에 `attach()`, 직접 눌러 보는 `record`, 라우트와 Storybook용 `routes`. (`routes`는 모달을 열지 않습니다.)
 
 ### 2순위: Threads와 LinkedIn
 

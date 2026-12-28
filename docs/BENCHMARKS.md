@@ -1,6 +1,6 @@
 # Full benchmarks
 
-Every measurement, caveat and command behind the [README](../README.md) ([한국어](../README.ko.md)). Lenses and race videos are in [Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0).
+Every measurement, caveat and command behind the [README](../README.md) ([한국어](../README.ko.md)). Lenses and race videos are in [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0).
 
 | Section | What it answers |
 |---|---|
@@ -10,6 +10,9 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [Guided `Wayfare` and `PulseFlow Mobile`](#guided-wayfare) | Live Android 16 canvas runs, and the cost of an empty accessibility tree |
 | [`OpticFlow` and `NodeTrail`](#opticflow) | Canvas speed against frontier VLMs |
 | [`PulseBoard`](#pulseboard) | Web accuracy, context size, the 4-layer QA loop, and when plain Playwright wins |
+| [24-step multi-flow QA](#multiflow-qa) | How do tokens and time add up over one long session? |
+| [Redesign drift and `--resume`](#drift-resume) | What does a full redesign cost, and how fast does the lens recover? |
+| [`Harborlight`](#rive-harborlight) | Can the lens read and operate Rive state machines? |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
 | [Native iOS](#native-ios) | Stock Settings and a live Safari `<canvas>` ride on iOS 27.3 |
 | [CoreML on Apple Silicon](#coreml) | When is `execution: "coreml"` faster than the CPU? |
@@ -21,7 +24,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 
 ## How to read these numbers
 
-All web and canvas runs use Apple Silicon with 4 CPU threads and test seeds the lens never saw. Each lens compiles in `1.8–4.2 min` on Apple Silicon.
+All web and canvas runs use Apple Silicon with 4 CPU threads and test seeds the lens never saw. Each lens compiles in `1.8–4.4 min` on Apple Silicon.
 
 ![uilens vs frontier VLMs on OpticFlow, Playwright MCP ARIA snapshots and adb uiautomator](./assets/benchmark-comparison.png)
 
@@ -56,7 +59,7 @@ Seed `50000` took `uilens` `0.69 s`. Over all 3 boards the VLM medians are `11.7
 - **The VLMs finish more rides.** On seed `50002` the lens was not sure of the pickup pin, returned `missing_role:pin_pickup` and tapped nothing. Over all 45 test seeds it finishes **`19/45`** rides with **`0` wrong taps** and stops safely on the other `26`, on a map pin in 25 of them. Those are the steps to hand to a VLM, and that handoff is not part of these times.
 - **The lens:** `6.46 MB`, `1,618,297` parameters, trained on 360 frames in `111 s` on MPS. Control F1 is `0.993` with `99.2%` role accuracy on the 45 validation frames that picked the checkpoint, and `0.991` with `99.4%` on the 45 test frames. The dropoff pin is the weakest role, at `82%` recall.
 
-Video: [two-phone race, 16:9](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4) · [4:5](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-4x5.mp4).
+Video: [two-phone race, 16:9](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-16x9.mp4) · [4:5](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-4x5.mp4).
 
 ### How we checked that clean mode gives nothing away
 
@@ -68,7 +71,7 @@ Video: [two-phone race, 16:9](https://github.com/ananjaemin/uilens/releases/down
 
 ### Tokens when an agent reads the lens over MCP
 
-Code that calls `selectTarget()` spends no LLM tokens. An agent that calls MCP `observe_screen` reads the compact text instead. Exact `o200k_base` size of that text with `boxes: false` (the default), on `Wayfare Clean`:
+Code that calls `selectTarget()` spends no LLM tokens. An agent that calls MCP `observe_screen` reads the compact text instead. Exact `o200k_base` size of that text with `boxes: false` (the default), on `Wayfare Clean` ([`bench-wayfare-mcp-tokens.mjs`](../benchmarks/bench-wayfare-mcp-tokens.mjs)):
 
 | Frames | Median | Range | Per ride |
 |---|---:|---:|---:|
@@ -79,7 +82,7 @@ Code that calls `selectTarget()` spends no LLM tokens. An agent that calls MCP `
 A VLM that reads the screenshot itself used `4,023–4,163` (GPT-6.3 Astra) or `4,913` (Claude Opus 5.6) tokens for the same ride, so the text is **`2.4×–3.0×` smaller**.
 
 > [!NOTE]
-> The two sides are not counted the same way. The VLM totals are the provider's full input and output for each call. The `uilens` number is only the tool result: the agent's own prompt, history and reply come on top, and Claude does not use the `o200k_base` tokenizer. The frames come from Chromium, not from an `agent-device` screenshot. This was a one-off check with no script in `benchmarks/` yet. `cli.js observe <frame>.png --lens runs/map-booking-clean-lens --no-boxes` prints the same text.
+> The two sides are not counted the same way. The VLM totals are the provider's full input and output for each call. The `uilens` number is only the tool result: the agent's own prompt, history and reply come on top, and Claude does not use the `o200k_base` tokenizer. The frames come from Chromium, not from an `agent-device` screenshot. The script calls the real `observe_screen` tool on live boards. With `--guided` it also plays guided `Wayfare`, which gives `245` tokens per step and `1,715` per ride, the same as [on iOS](#ios-wayfare).
 
 <a id="needs-fallback"></a>
 
@@ -101,14 +104,24 @@ const { element, reason } = selectTarget(seen, { role: "tier_black" });
 
 `selectTarget()` returns one element, or `null` with a reason such as `missing_role:x` or `ambiguous_role:x`. It never picks a stand-in. All of these are optional and live in the SDK. The MCP server does not expose them yet.
 
-We tested this by repainting the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color the lens never trained on:
+We tested this by repainting the guided highlight from amber to colors the lens never trained on, such as blue (`#F59E0B → #0B9EF5`), with [`bench-color-shift-fallback.mjs`](../benchmarks/bench-color-shift-fallback.mjs):
 
 | 39 guided test frames, blue highlight | Right control | Wrong tap | Safe fallback |
 |---|---:|---:|---:|
 | Before: average confidence, then the top element | `27` | **`12`** | `0` |
 | After: `requiredStates` + `selectTarget()` | `27` | **`0`** | `12` |
 
-Green, magenta and gray highlights also gave `0` wrong taps. The lens did not get better at reading new colors. It stopped guessing. This was a one-off check, and its script is not in `benchmarks/` yet.
+All five colors on the same 39 frames, as right control / wrong tap / safe fallback:
+
+| Highlight | Before | After |
+|---|---:|---:|
+| Amber `#F59E0B` (unchanged control) | `39 / 0 / 0` | `39 / 0 / 0` |
+| Blue `#0B9EF5` | `27 / 12 / 0` | `27 / 0 / 12` |
+| Green `#22C55E` | `23 / 16 / 0` | `22 / 0 / 17` |
+| Magenta `#D946EF` | `28 / 11 / 0` | `25 / 0 / 14` |
+| Gray `#A0A0A0` | `31 / 8 / 0` | `30 / 0 / 9` |
+
+The lens did not get better at reading new colors. It stopped guessing, and on green, magenta and gray that also gives up 1–3 correct taps that scored under `0.5`. The other 6 test frames show a booked ride with nothing left to tap: before, the player tapped something on all 6 in every color; after, it fell back on all 6. Only solid amber is repainted, so the faint glow around a pin keeps its tint.
 
 <a id="guided-wayfare"></a>
 
@@ -161,7 +174,7 @@ Every player gets the same `390×844` canvas image at each step (seeds `50000–
 > [!NOTE]
 > Each app has its own lens, trained on 360 frames from other seeds of that app. The guided `Wayfare` lens is `6.46 MB` (`1.62M` parameters), trained in `1 min 50 s` on Apple Silicon MPS, and reached `1.000` control F1 and role accuracy on the 45 validation frames used to pick the checkpoint. The VLMs saw both apps for the first time, at `effort: low`, over the network through a custom endpoint. Each APK result is one run per capture method on seed `50001`, in `com.uilens.pulseflow`, a fullscreen WebView that can load either canvas. A canvas app that publishes its own accessibility nodes would show up in the tree.
 
-Videos: [4-phone `Wayfare` race](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/race-wayfare-4phone.mp4) · [standard UI, then `Wayfare`](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/race-wayfare-standard-vs-custom.mp4).
+Videos: [4-phone `Wayfare` race](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/race-wayfare-4phone.mp4) · [standard UI, then `Wayfare`](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/race-wayfare-standard-vs-custom.mp4).
 
 <a id="opticflow"></a>
 
@@ -273,6 +286,108 @@ Unseen seeds `30000–30009`, `benchmarks/compare-e2e.mjs`:
 - **Parity:** `59/59` detections match 1:1 (`100%`) between `PIL + ORT` and `sharp + onnxruntime-node`. Max center difference `0.04 px`, max screen-state score difference `0.000024`.
 - **Sub-lens routing:** on `embedded_canvas` frames, `webapp-lens` calls `canvas-lens` automatically (`58.9 ms` combined). That lens only trained on full-screen boards, so 3 of 4 embedded widgets still return `needsFallback: true` until embedded crops are added to training.
 
+<a id="multiflow-qa"></a>
+
+## 24-step multi-flow QA: what adds up over a session
+
+Per-screen numbers hide what a long session costs. [`bench-multiflow-qa.mjs`](../benchmarks/bench-multiflow-qa.mjs) walks one scripted journey through `PulseBoard v1` at `1280×720` on seed `9009`, which the lens never saw. It covers the board, a task dialog, settings, billing, a sync error, an embedded `<canvas>` flow, an empty report, a dark compact theme and inline loading. Every observer reads exactly the same 24 states.
+
+| 24 steps, 4 of them with a modal | Playwright ARIA AI mode | `uilens` MCP, CPU | `uilens` MCP, CoreML | `uilens` SDK, CPU |
+|---|---:|---:|---:|---:|
+| Cumulative tokens (`o200k_base`) | `33,961` | **`15,457`** | `15,453` | **`0`** |
+| Behind-modal controls leaked | `108/108` | **`0/108`** | **`0/108`** | **`0/108`** |
+| Reading time, warm | **`113 ms`** | `1,260 ms` | `565 ms` | `1,182 ms` |
+| Reading time plus screenshots, warm | **`113 ms`** | `2,087 ms` | `1,392 ms` | `2,009 ms` |
+| Reading time, first pass with model loading | – | `1,258 ms` | `1,792 ms` | `1,206 ms` |
+| Embedded `<canvas>` nodes found | `0/30` | `2/30` | `2/30` | `2/30` |
+
+`uilens` text is **`54.5%`** smaller, or `2.20×`. The gap is widest on the four modal steps, where it takes `120–178` tokens and ARIA takes `1,226–1,995`.
+
+- **Plain DOM reads are much faster.** `113 ms` for all 24 steps is more than 10× faster than the lens on CPU. If selectors answer the question, use them.
+- **The SDK got `18/24` steps exactly right.** A step counts when the picked element is the intended target and the set of screen states matches. It hit the target on `19/24`. The 6 misses:
+  - two success toasts (`missing_role:toast`)
+  - two embedded canvas nodes (`missing_role:node_1`, `missing_role:node_visited`)
+  - the wrong button on the empty report page
+  - one dialog where the target was right but the screen states were not
+- **Embedded canvas is a real gap.** Only `2/30` nodes were found, because `canvas-lens` trained on full-screen boards. The `40/40` [above](#pulseboard) is for full-screen boards.
+- **CoreML pays off after about 43 steps.** It loses `535 ms` on the first pass and saves `696 ms` on each later one. The 43 is an estimate from those two numbers.
+
+> [!NOTE]
+> - **This scores observations, not autonomous task completion.** The script drives the browser, so a miss never derails the next step.
+> - Tokens count only the returned text: no prompts, tool definitions, image tokens or agent replies.
+> - Warm times add up the median of 3 repeats per step. They leave out clicks, navigation and connection setup. The screenshots take `827 ms` in total.
+> - "Leaked" means the control is listed with a reference an agent could use, not that a click on it would land. Cards and chips are not counted.
+> - SDK targets are fixed visual rules, such as "rightmost button in the header", written before the page is read. Expected labels are used only for scoring.
+> - One journey, one seed, one viewport.
+
+<a id="drift-resume"></a>
+
+## UI redesign drift and `--resume` recovery
+
+What happens to a lens when the whole app is redesigned? `PulseBoard v2` (`?version=v2`) keeps the content and actions of `v1` and changes how it all looks: a new palette, top navigation instead of the sidebar on wide screens, and restyled cards, tabs, dialogs and toasts. [`bench-drift-resume.mjs`](../benchmarks/bench-drift-resume.mjs) scores the `v1` lens on both designs, then continues training from its checkpoint for 240 steps.
+
+| Lens | `v2` F1 | `v2` role accuracy | `v2` screen-state F1 | `v2` behind-modal FP | `v1` F1 | Training, wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| `v1` lens, unchanged | `0.646` | `87.5%` | `0.907` | `7/309` | **`0.963`** | – |
+| `--resume` on 60 `v2` frames only | **`0.891`** | `98.0%` | `0.994` | `4/309` | `0.859` | `53.5 s` |
+| **`--resume` on 60 `v2` + 24 `v1` frames** | `0.880` | **`98.0%`** | **`1.000`** | **`3/309`** | `0.939` | **`51.5 s`** |
+
+- **Mix in some old frames.** Training on `v2` alone scores about `0.01` higher on `v2` and costs `0.104` on `v1`. With 24 replayed `v1` frames the loss is only `0.024`. This is the version we quote.
+- **It recovers most of the drop, not all of it.** `0.880` is still below the original `0.963`. Recall on `v2` goes from `51.5%` to `82.8%`, and precision from `86.6%` to `94.0%`.
+- **What stays weak on `v2`:** spinners (`0.553` F1), toasts (`0.556`), the `loading_inline` state (`0.667`), the dialog close button (`0.700`) and the `active_selected` state (`0.729`).
+- **Nothing to change at runtime.** The new lens has the same `1,618,362` parameters and the same `6.46 MB` ONNX size.
+
+> [!NOTE]
+> - **`51.5 s` is the training command from start to exported ONNX** on Apple Silicon MPS, `45.4 s` of it training. It leaves out capturing the new frames and checking their labels.
+> - Validation used 12 more labeled `v2` frames (seed `8005`), so the full set is 72 new screenshots. Test scores were never used to pick a checkpoint. Both runs export their last step.
+> - `v1` is scored on 40 frames and `v2` on 48 frames from other seeds, so part of the drop is sampling variation.
+> - One redesign, one training seed. `PulseBoard` labels itself through its DOM. An app labeled some other way needs its labels first.
+> - `--resume` needs a training checkpoint (`best.pt` or `last.pt`). The lenses in Release `v0.2.0` ship without one, so [compile the demo lenses](#reproduce) first.
+> - Latency in this report (`41.0 ms` Node median on `v1`) was measured with sub-lens frames included and in a separate run. Use the [`PulseBoard` table](#pulseboard) for speed.
+
+<a id="rive-harborlight"></a>
+
+## Rive interactive state machines: `Harborlight`
+
+`Harborlight` ([`demos/rive-demo`](../demos/rive-demo)) is a radio control panel where every control is a real `.riv` state machine drawn by `@rive-app/canvas` `2.61.0`: a player, star rating, night-light switch, tabs, checkboxes, buttons and a dialog. Layout, theme, sizes and states change with the seed.
+
+### Reading 40 unseen screens
+
+| | `ariaSnapshot` | `ariaSnapshot`, `semanticsMode` on | `uilens`, CPU | `uilens`, CoreML |
+|---|---:|---:|---:|---:|
+| Controls found | `0/373` | `0/373` | **`371/373`** | **`371/373`** |
+| F1 at threshold `0.2` | – | – | **`0.991`** | **`0.991`** |
+| F1 at the default `0.35` | – | – | `0.984` | `0.984` |
+| Role / state accuracy | – | – | `100%` / `98.7%` | `100%` / `98.7%` |
+| ONNX, p50 / p95 | – | – | `20.4 / 25.5 ms` | **`3.9 / 4.9 ms`** |
+| PNG to elements, p50 / p95 | – | – | `28.2 / 32.6 ms` | `11.3 / 15.1 ms` |
+| Tokens per screen, median | `67` | `67` | `0` SDK · `277` MCP | `0` SDK · `277` MCP |
+
+At `0.2`, precision is `98.7%` and recall `99.5%`. At `0.35` they are `99.2%` and `97.6%`. All `40/40` screens got the right set of screen states. State accuracy covers `disabled` and `active_selected` on matched controls. The lens trained on 320 frames for 2,000 steps in `4.4 min` on MPS, with labels from the demo's ground-truth hook.
+
+### Operating it live
+
+Ten fresh screens (seeds `90000–90009`), 7 steps each: play, rate, night light on, switch tab, tick a checkbox, open the save dialog, confirm. The lens picks each click. The script then reads the Rive state machine to see whether the right input changed.
+
+| | CPU | CoreML |
+|---|---:|---:|
+| Steps confirmed by Rive | **`65/70`** | **`65/70`** |
+| Tasks with all 7 steps right | `5/10` | `5/10` |
+| Time per task, median | `3.79 s` | `3.54 s` |
+
+**What failed:** 5 steps, one in each of 5 tasks, and the same ones on CPU and CoreML. Three of the 5 were "tick a checkbox": the lens clicked, but no checkbox changed. In the other two it never found a target, once for a tab and once for the dialog's confirm button. A task goes on after a failed step.
+
+> [!NOTE]
+> - **Rive can expose controls itself.** The runtime's `semanticsMode` builds an accessibility overlay. It is experimental, opt-in and off by default, and it needs `.riv` files authored with semantic data. None of the files here have any, so turning it on still exposed `0/373`. A file that has it would show its controls, and then you should use them.
+> - **The threshold is tuned.** `0.2` gave the best F1 on the validation frames. Without tuning, expect the `0.35` row.
+> - **This is the third set of task seeds.** Earlier trial runs used seeds from `60000` and `70000`. `90000–90009` were new when this ran.
+> - **Same app, other seeds.** This does not show how the lens does on Rive files it never trained on.
+> - Task times include Rive's own animations, up to `1.25 s` for the night light.
+> - Capture and benchmark launch full Chromium (`channel: "chromium"`), not Playwright's default headless shell.
+> - **Licenses:** the demo code and the `controls-*.riv` files are Apache-2.0. The player, rating and switch files are unmodified MIT files from Rive's own repositories. Sources and hashes are in [`NOTICE.md`](../demos/rive-demo/NOTICE.md).
+
+<a id="native-android"></a>
+
 ## Native Android
 
 ### `Pixel 9`, Android 15
@@ -351,9 +466,23 @@ Measured live on an `iPhone 17` Simulator (iOS 27.3, `1206×2622`) on Apple Sili
 | Labels | `845` controls, `0` drawn by hand: `459` menu items, `113` toggles, `103` icon buttons, `81` buttons, `40` text inputs, `29` cards, `20` links. `69` are `active_selected`, `7` are `disabled` |
 | Training | 1,200 steps in `3m 26s` on Apple Silicon MPS |
 | Model | `6.46 MB` ONNX, `1,618,362` parameters, opset 17, PyTorch-to-ONNX max difference `6.9e-5` |
-| Validation, best checkpoint | control F1 `0.739` (`89.5%` precision, `63.0%` recall), `97.1%` role accuracy |
+| Validation, best checkpoint | control F1 `0.739` (`89.5%` precision, `63.0%` recall), `97.1%` role accuracy, on 6 frames |
+| **Test, 11 frames** | control F1 **`0.7845`** (`94.67%` precision, `66.98%` recall), `100%` role accuracy |
+| Latency on those test frames | `17.77 ms` median ONNX, `31.06 ms` p95 (4 CPU threads, 55 runs) |
 
-This is a weaker lens than the web or canvas ones: it misses about 1 in 3 labeled controls. The score comes from only 6 frames of one section (Accessibility), the same frames that picked the checkpoint. The 11 test frames have not been scored.
+This is a weaker lens than the web or canvas ones: it misses about 1 in 3 labeled controls. When it does report one, it is usually right: `71` correct, `4` false, `35` missed.
+
+| Role in the test frames | Found | Precision |
+|---|---:|---:|
+| `menu_item` | `54/68` | `93.1%` |
+| `icon_button` | `13/16` | `100%` |
+| `card` | `2/2` | `100%` |
+| **`text_input`** | **`2/20`** | `100%` |
+
+**Weak spot:** `text_input` causes `18` of the `35` misses. Add more screens with search and text fields before relying on it.
+
+> [!NOTE]
+> The 11 frames all come from one section, Apps, which was kept out of training. They contain only the four roles above. Buttons, toggles and links have no test labels, and neither do element states such as `disabled` or screen states such as `modal_dimmed`. Those are untested, not passed.
 
 <a id="ios-settings"></a>
 
@@ -416,7 +545,7 @@ The run had `0` repeated and `0` wrong taps, and a separate final screenshot sho
 
 Every other number on this page is from the CPU, which stays the default everywhere, including the MCP server. `execution: "coreml"` in `UiLensEngine.load()`, `--execution coreml` in both CLIs, or `UILENS_EXECUTION=coreml` for the MCP server turns CoreML on.
 
-Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on an M1 Max with macOS 27.2.1, Node 24.22.1 and `onnxruntime-node` 1.31.1. CPU (4 threads) and CoreML alternate in random order for 100–120 runs over the test frames, with other apps open. Values are p50 / p95. The break-even counts loading the lens and compiling, from the median of 5 fresh processes.
+Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on Apple Silicon with macOS 27.2.1, Node 24.22.1 and `onnxruntime-node` 1.31.1. CPU (4 threads) and CoreML alternate in random order for 100–120 runs over the test frames, with other apps open. Values are p50 / p95. The break-even counts loading the lens and compiling, from the median of 5 fresh processes.
 
 | Lens, canvas (H×W) | ONNX on CPU | ONNX on CoreML | Speedup (p50) | Whole `observe()`, p50 | First result | Break-even |
 |---|---:|---:|---:|---:|---:|---:|
@@ -456,7 +585,13 @@ The [architecture image](./assets/architecture-hybrid-stack.png) shows live lens
 ### Capture rules and the dataset format
 
 > [!NOTE]
-> `generic` captures one URL, scrolls it across 3 viewports and 2 themes, and skips duplicates. A page that does not scroll gives only a few frames, and it does not open your modals. For a production lens, script your own states the way [`capture-webapp.ts`](../packages/capture/src/capture-webapp.ts) does.
+> Three ways to capture your own web app, and what each one can reach:
+>
+> - **`createPlaywrightCollector()` + `attach(page)`** captures while your existing tests run: after page loads, clicks, changed form fields, Enter and Escape. It reaches every state your tests reach, modals included. Call `collector.capture(page)` for a state you cannot afford to miss. Run with one worker and no retries, and slow the test down (`slowMo: 400`) so short states stay up long enough. See the [recipe](../examples/recipes/playwright-auto-capture.mjs).
+> - **`record --url`** opens a browser window and captures while you use the app, 60 frames by default. `Alt+Shift+S` or `Ctrl+Shift+S` captures at once, for a hover or a toast.
+> - **`routes`** takes `--routes`, `--routes-file` or `--storybook`. It loads and scrolls each page across 3 viewports in light and dark, and never clicks or types.
+>
+> All three keep the frames of one screen in the same split. If there is only one screen, its frames are divided instead. `generic` still captures a single public URL.
 
 Labels for web pages come from the DOM, open Shadow DOM and ARIA roles, with a 25-point `elementsFromPoint()` visibility test. `<canvas>` labels come from a dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass over recorded frames. Android labels come from `adb screencap` paired with `adb uiautomator dump`. iOS labels come from `xcrun simctl io screenshot` paired with `agent-device snapshot -i --json`.
 
@@ -480,7 +615,7 @@ Every path writes the same `dataset.jsonl`, one line per screenshot. An excerpt 
 }
 ```
 
-Rare states (`--rare-aug`) are synthetic modals, toasts, spinners and error banners, with occlusion tags. New edge cases (`--resume`) warm-start from verified `needsFallback` frames in ~3 min. The boxes in the [pipeline image](./assets/labeling-pipeline.png) are stored labels from a real `PulseBoard` frame: `7` clickable controls in amber, `43` behind the modal, dashed.
+Rare states (`--rare-aug`) are synthetic modals, toasts, spinners and error banners, with occlusion tags. New edge cases (`--resume`) warm-start from verified `needsFallback` frames. The [redesign test](#drift-resume) took `51.5 s` on 84 frames. The boxes in the [pipeline image](./assets/labeling-pipeline.png) are stored labels from a real `PulseBoard` frame: `7` clickable controls in amber, `43` behind the modal, dashed.
 
 **Why not just use the DOM at runtime?** Do, wherever it works. It falls short on controls hidden behind a modal, one-second toasts, stuck spinners, layout overlap, surfaces with no DOM, and accessibility trees that differ between iOS, Android and web. `uilens` uses that ground truth once, at compile time, then reads only pixels.
 
@@ -502,7 +637,7 @@ elements:
   - e6 text_input @(640,317) 0.74
 ```
 
-Median size in `o200k_base` tokens: `154` on modal screens, `625` across all 40 test screens, `809` on dense dashboards with 40–60 elements. A closed `<canvas>` loop driven by code uses `0`.
+Median size in `o200k_base` tokens: `154` on modal screens, `625` across all 40 test screens, `805` on dense screens with 40 or more elements. A closed `<canvas>` loop driven by code uses `0`.
 
 ## Reproduce
 
@@ -527,12 +662,15 @@ node packages/mcp/dist/index.js --lens runs/webapp-lens
 ### Run the benchmarks
 
 ```bash
+uv pip install --python trainer/.venv/bin/python tiktoken   # for every token count below
 node examples/hybrid-qa-loop/run.mjs --out runs/hybrid-qa-report.json
 node benchmarks/bench-a11y-tokens.mjs --out runs/bench-a11y-tokens.json
 node benchmarks/compare-e2e.mjs --out runs/bench-e2e-comparison.json
 node benchmarks/play-canvas.mjs --lens runs/canvas-lens --boards 20 --nodes 8 --mode step
 node benchmarks/verify-parity.mjs runs/webapp-lens
 node benchmarks/bench-coreml.mjs --lens runs/webapp-lens --dataset data/webapp --size 384x640    # Apple Silicon only
+node benchmarks/bench-multiflow-qa.mjs           # 24-step session. Apple Silicon only. Writes runs/bench-multiflow-qa.json
+node benchmarks/bench-drift-resume.mjs           # v1 → v2 redesign. Needs MPS, data/webapp, runs/canvas-lens and runs/webapp-lens/best.pt. Writes runs/bench-drift-resume.json
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/webapp-lens --dataset ../data/webapp --split test --out ../runs/webapp-lens/eval_test.json)
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/studio-lens --dataset ../data/studio --split test)
 
@@ -544,7 +682,6 @@ ANTHROPIC_API_KEY=... OPENAI_API_KEY=... node benchmarks/bench-vlm-studio.mjs --
 # Android. Start an emulator first.
 node packages/capture/dist/cli.js android --package com.android.settings --count 60 --out data/android
 (cd trainer && uv run uilens-train --dataset ../data/android --out ../runs/android-lens --name uilens-android --preset webapp --steps 1000 --lr 8e-4 --no-rare-aug)
-uv pip install --python trainer/.venv/bin/python tiktoken
 node benchmarks/bench-android.mjs --out runs/bench-android.json   # add --provider and --model for the VLM rows
 
 # Mobile stack, canvas APK and scrcpy stream. Also needs scrcpy, ffmpeg and a JDK. EMU is your emulator id from `adb devices`.
@@ -568,17 +705,25 @@ ANTHROPIC_API_KEY=... OPENAI_API_KEY=... node benchmarks/bench-vlm-map-booking-c
 node benchmarks/bench-vlm-map-booking-clean.mjs --backends uilens --seeds "$(seq 50000 50044 | paste -sd, -)" --out runs/bench-wayfare-clean-45.json --traces-dir runs/wayfare-clean-45-traces   # the 19/45 sweep
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/map-booking-clean-lens --dataset ../data/map-booking-clean --split test)
 node benchmarks/record-x-2phone.mjs   # the two-phone video, from the traces above
+node benchmarks/bench-wayfare-mcp-tokens.mjs --guided   # MCP text tokens. --guided also needs runs/map-booking-lens
 
 # Guided Wayfare: map and ride booking. Uses the same APK, scrcpy and ffmpeg as above.
 node benchmarks/capture-map-booking.mjs          # --mode guided is the default
 (cd trainer && uv run uilens-train --dataset ../data/map-booking --out ../runs/map-booking-lens --name uilens-map-booking --preset webapp --steps 1000 --lr 3e-4 --no-rare-aug)
 ANTHROPIC_API_KEY=... OPENAI_API_KEY=... node benchmarks/bench-vlm-map-booking.mjs   # --uilens-only makes no API calls
+node benchmarks/bench-color-shift-fallback.mjs   # repainted highlights. Exits with 1 if the results differ from this page
 node demos/map-booking/server.mjs &              # serves the map page on port 4177
 adb -s $EMU reverse tcp:4177 tcp:4177
 node benchmarks/bench-android-wayfare-live.mjs --serial $EMU --a11y-probe
 # The race video replays these reports plus bench-mobile-stack.json. Run the agent-device and Maestro commands above on
 # the Wayfare screen first, and add their results to the live report under accessibilityBaselinesLive.
 node benchmarks/record-phone-races.mjs --mode wayfare-standard-vs-custom   # or --mode wayfare for the 4-phone race alone
+
+# Harborlight: Rive state machines. The lens is not in a release yet, so train it first.
+npm install --prefix demos/rive-demo
+node benchmarks/capture-rive-demo.mjs
+uv run --project trainer python -m uilens_trainer.train --dataset data/rive-demo --out runs/rive-lens --preset webapp --name uilens-rive-demo --no-rare-aug --steps 2000 --lr 1e-3
+node benchmarks/bench-rive-demo.mjs              # writes runs/bench-rive-demo.json
 
 # Every image in the README and on this page, except the GIF
 node benchmarks/render-assets.mjs --all
@@ -594,6 +739,9 @@ These commands produce the [iOS tables above](#native-ios). You need macOS with 
 # Capture stock Settings and compile an iOS lens
 node packages/capture/dist/cli.js ios --udid <udid> --bundle com.apple.Preferences --out data/ios-settings --count 80 --overwrite
 uv run --project trainer python -m uilens_trainer.train --dataset data/ios-settings --out runs/ios-lens --preset webapp --no-rare-aug
+
+# Score the 11 test frames
+(cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/ios-lens --dataset ../data/ios-settings --split test --out ../runs/eval-ios-lens-test.json)
 
 # Five live Settings screens. Writes runs/bench-ios-stack.json. Add --maestro to time Maestro too.
 node benchmarks/bench-ios-stack.mjs --lens runs/ios-lens
@@ -611,18 +759,19 @@ node benchmarks/bench-ios-wayfare-live.mjs       # writes runs/bench-ios-wayfare
 packages/
   runtime/            CPU and optional CoreML inference, NMS, modal suppression, sub-lens routing, CLI
   mcp/                stdio MCP server: observe_screen, list_lenses
-  capture/            Playwright, adb and simctl capture, automatic labels
+  capture/            Playwright attach(), record, routes, adb and simctl capture, automatic labels
 trainer/              PyTorch trainer, rare-state augmentation, ONNX export, evaluation
 demos/
-  webapp-target/      PulseBoard: SaaS app with modals, toasts, spinners, embedded canvas
+  webapp-target/      PulseBoard: SaaS app with modals, toasts, spinners, embedded canvas, and a v2 redesign
   canvas-bench/       NodeTrail: DOM-less <canvas> puzzle
   canvas-studio/      OpticFlow: DOM-less <canvas> node editor
   map-booking/        Wayfare: DOM-less <canvas> map and ride-booking app
   mobile-canvas/      PulseFlow Mobile: DOM-less <canvas> phone app
+  rive-demo/          Harborlight: controls drawn by Rive state machines
   android-pulseflow/  Android APK (WebView) that shows PulseFlow Mobile or Wayfare
 examples/
   hybrid-qa-loop/     DOM, lens, canvas and fallback in one runnable script
-  recipes/            Playwright, agent-device and MCP config
+  recipes/            Playwright, auto-capture, agent-device and MCP config
 benchmarks/           measurements and images for the README and this page
 docs/                 spec, full benchmarks, launch playbook, assets
 ```

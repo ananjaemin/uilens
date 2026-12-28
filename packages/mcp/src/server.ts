@@ -59,7 +59,7 @@ export function createUiLensServer(options: UiLensServerOptions = {}): McpServer
     return engine;
   }
 
-  const server = new McpServer({ name: 'uilens', version: '0.1.0' });
+  const server = new McpServer({ name: 'uilens', version: '0.2.0' });
 
   server.registerTool(
     'observe_screen',
