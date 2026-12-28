@@ -18,7 +18,11 @@
 
 **내 앱 화면 하나 확인하려고 100B+ VLM을 부르거나 2,000토큰짜리 접근성 트리를 덤프하지 마세요.**
 
-`uilens`는 내 앱 하나를 작은 로컬 모델로 컴파일합니다. 이 모델은 스크린샷만 보고 역할, 상태, 모달, 토스트를 읽습니다. 웹앱과 `<canvas>` 화면은 물론 네이티브 iOS·Android 앱에서도 쓸 수 있고, MCP나 SDK로 Claude Code, Codex, Cursor, Playwright, Maestro, `agent-device`에 연결됩니다.
+`uilens`는 화면이 많고 개발·QA 플로우가 반복되는 프로덕션 앱을 위한 로컬 눈입니다. 내 앱 하나를 작은 모델로 컴파일하면, 이 모델이 스크린샷만 보고 역할, 상태, 모달, 토스트를 읽습니다. 웹, iOS, Android에서 쓸 수 있고, 이미 쓰는 에이전트와 테스트 도구에 MCP나 SDK로 연결됩니다.
+
+**왜 내 앱을 컴파일하나요?** 수동 라벨링 없이 `1.8–4.2분` 동안 한 번 컴파일하면, `수정 → 확인 → 재수정` 루프와 E2E 테스트의 모든 스텝에서 같은 렌즈를 다시 씁니다. 앱이 크고 돌리는 플로우가 많을수록 이득이 커집니다. 이후 웹 화면 확인은 CPU에서 `~25 ms`, VLM 토큰은 `0`이고, MCP 텍스트는 Playwright MCP보다 `2.57×–12.74×` 작습니다. 열린 모달, 토스트, 비활성 컨트롤처럼 실제로 보이는 상태를 읽고, ARIA 덤프에 섞여 나오는 모달 뒤 컨트롤은 뺍니다.
+
+**DOM도 접근성 트리도 없다면?** `<canvas>`, Rive, WebGL, 지도, 커스텀 뷰에서는 표준 도구가 컨트롤을 `0`개로 볼 수 있습니다. `6.46 MB` 렌즈는 픽셀만 있으면 되므로 이런 화면에서도 동작합니다.
 
 | 레이어 | 도구 | 맡는 일 | 일반적인 비용 |
 |---|---|---|---|
@@ -27,6 +31,13 @@
 | **3. Frontier VLM** | Claude · GPT · Gemini | 계획, 판단, `needsFallback: true` 예외 | 스텝당 `~1.7–3.4초` |
 
 <sub>아래 벤치마크의 중앙값입니다. 웹은 Chromium, 모바일은 Android 16과 iOS 27.3에서 측정했습니다.</sub>
+
+**조합해서 쓰세요.** 쓰던 도구는 그대로 두고, 부족한 곳에만 눈을 더합니다.
+
+- **개발 루프 (Claude Code, Codex, Cursor + MCP):** 수정할 때마다 UI 상태, 모달, 토스트, 회귀를 로컬에서 확인합니다. 컨텍스트 창을 채우지 않습니다.
+- **웹 QA (Playwright + `uilens`):** 텍스트와 일반 클릭은 DOM과 ARIA에 맡깁니다. `uilens`로는 모달 뒤 컨트롤을 빼고(노출 `0/141`) 모달 화면의 컨텍스트를 `12.74×` 줄입니다.
+- **모바일 개발·QA (`agent-device`, Maestro, 가벼운 에뮬레이터·시뮬레이터 실행 도구 + `uilens`):** 표준 iOS·Android 화면은 접근성 트리로 읽습니다. 커스텀 뷰, 오버레이, 빠른 프레임 스트림은 `uilens`에 넘깁니다.
+- **DOM이 없는 UI (`<canvas>`, Rive, WebGL, 지도, 커스텀 뷰):** 작은 개발용 정답 훅이나 VLM Teacher 1회로 학습하고, 실행할 때는 픽셀만 읽습니다. 확신이 없는 화면은 `needsFallback: true`로 넘깁니다. 이 중 아래에서 벤치마크한 것은 `<canvas>`뿐입니다.
 
 > [!TIP]
 > **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)**([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0)에서 영감을 받았습니다. 처음 보는 앱을 OS에 상관없이 제로샷으로 감지하려면 **AetherUI**를 쓰세요. 내 앱 전용 역할, 상태, 모달 뒤 가림, `<canvas>` 컨트롤을 컴파일하려면 **uilens**를 쓰세요. 둘을 함께 써도 됩니다.
@@ -43,31 +54,9 @@
 > [!IMPORTANT]
 > **렌즈는 테스트하는 앱의 다른 시드로 학습했고, VLM은 그 앱을 처음 봅니다.** `uilens`가 선택한 트레이드오프이며 VLM의 결함이 아닙니다. VLM 시간에는 네트워크와 별도 API 엔드포인트가 포함됩니다.
 
-<a id="wayfare-clean"></a>
+### 플로우가 많은 웹앱: 모달, 가림, 컨텍스트 크기
 
-### 다음 컨트롤을 알려주는 표시가 없는 `<canvas>`
-
-`Wayfare Clean`은 `<canvas>` 하나에 그린 차량 호출 지도입니다. 예약까지 7번 탭합니다. 차량과 경유 핀은 서로 비슷하게 생겼고, 카드와 칩의 순서는 시드마다 섞입니다. 시드 `50000–50002`, 보드 3개의 결과입니다.
-
-| 플레이어 | 완주 | 통과 스텝 | 잘못된 탭 | 시드 `50001` | 보드당 토큰 |
-|---|---:|---:|---:|---:|---:|
-| 색상 필터 (`#F59E0B` 중심점) | `0/3` | `0/21` | `0` | 진행 불가 | `0` |
-| 접근성 트리 (`ariaSnapshot`) | `0/3` | `0/21` | – | 진행 불가, 컨트롤 `0`개 | – |
-| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84초` (`31.2×`) / `22.47초` (`33.6×`) | `4,023–4,163` |
-| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10초` (`18.1×`) / `12.23초` (`18.3×`) | `4,913` |
-| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67초`** | **`0`** |
-
-색상 필터는 대조군입니다. 다음 컨트롤이 호박색인 가이드 모드에서는 `39/39`를 맞히지만 여기서는 `0/21`입니다.
-
-- **완주율은 VLM이 더 높습니다.** 처음 보는 테스트 시드 45개(`50000–50044`) 전체에서 `uilens`는 **`19/45` 완주**에 **잘못된 탭 `0`회**를 기록했습니다. 나머지 `26`개에서는 안전하게 멈췄고, 그중 25개가 작은 지도 핀이었습니다. 확신하는 스텝만 처리하고 나머지는 VLM에 넘기는 방식이며, 위 시간에 그 비용은 들어 있지 않습니다.
-- <a id="needs-fallback"></a>**추측하지 않고 멈춥니다.** 가이드 모드의 강조색을 학습하지 않은 파란색으로 바꿔 봤습니다(`#F59E0B → #0B9EF5`). `needsFallback` 검사와 `selectTarget()`을 쓰자 조용히 잘못 누르는 탭이 줄었습니다(**`12/39` → `0/39`**). 나머지는 정답 `27`, 안전한 폴백 `12`입니다. 초록, 마젠타, 회색에서도 잘못된 탭은 `0`회였습니다.
-- **학습은 `111초`** 걸렸습니다. Apple Silicon MPS에서 `360`장으로 학습했습니다(검증 F1 `0.993`, 테스트 F1 `0.991`).
-
-[Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0)에서 [2-phone 레이스 영상](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4)을 볼 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.
-
-### 웹 모달과 컨텍스트 크기, Playwright MCP 대비
-
-SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. ARIA AI 모드는 Playwright MCP가 에이전트에게 보내는 형식입니다.
+SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. ARIA AI 모드는 Playwright MCP가 에이전트에게 보내는 형식입니다. 모두 화면당 수치입니다. 에이전트는 거의 매 스텝 화면을 다시 읽으므로, 20–50스텝짜리 개발·QA 플로우에서는 이 차이가 계속 쌓입니다.
 
 | 에이전트가 받는 것 | Playwright MCP (ARIA AI 모드) | `uilens` | 차이 |
 |---|---:|---:|---:|
@@ -83,7 +72,7 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 <a id="네이티브-android"></a>
 <a id="standard-native-ui-vs-custom-canvas-ui"></a>
 
-### 모바일: 표준 UI vs 커스텀 `<canvas>`
+### 네이티브 모바일 스택: iOS 27.3과 Android 16
 
 표준 화면에서는 접근성 트리로 충분합니다. 토큰 차이는 앱이 UI를 직접 그릴 때 벌어집니다.
 
@@ -108,9 +97,31 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 
 > [!NOTE]
 > - **설정 앱**은 Android 16 에뮬레이터와 `iPhone 17` 시뮬레이터에서 측정했고, 학습에 쓴 섹션과 겹치는 화면이 있습니다. `18.4 ms`는 메모리에 이미 디코딩된 프레임을 읽는 시간입니다. 탭한 뒤 새 상태를 확인하기까지는 `274–440 ms`가 걸렸습니다.
-> - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 `Wayfare Clean` 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
+> - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 [`Wayfare Clean`](#wayfare-clean) 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
 > - **MCP 텍스트**는 도구 결과만 센 값이고(`boxes: false`, `o200k_base`) 에이전트 자신의 턴은 빠져 있습니다. VLM 토큰은 입력과 출력 전체입니다. [측정 방법](./docs/BENCHMARKS.md#mcp-text-tokens)
 > - **iOS 27.3 Safari 라이브**(`iPhone 17` 시뮬레이터, 가이드 모드 `Wayfare`, 시드 `50001`): `agent-device snapshot -i`는 `680 ms`에 노드 `15`개를 반환했지만 `<canvas>` 컨트롤은 `0/7`이었습니다. `xcrun simctl` + `uilens` + `agent-device press`는 **`7/7` 탭을 `7.71초`** 만에 마쳤습니다. 잘못된 탭은 `0`회, ONNX 관찰 중앙값은 `55.7 ms`입니다. 토큰은 SDK로 `0`, MCP 텍스트로 `1,715`(스텝당 `245`)입니다. [iOS 전체 결과](./docs/BENCHMARKS.md#native-ios)
+
+<a id="wayfare-clean"></a>
+
+### 극단적인 경우: DOM도 시각적 힌트도 없는 `<canvas>`
+
+`Wayfare Clean`은 `<canvas>` 하나에 그린 차량 호출 지도이며, 다음 컨트롤을 알려주는 표시가 없습니다. 예약까지 7번 탭합니다. 차량과 경유 핀은 서로 비슷하게 생겼고, 카드와 칩의 순서는 시드마다 섞입니다. 시드 `50000–50002`, 보드 3개의 결과입니다.
+
+| 플레이어 | 완주 | 통과 스텝 | 잘못된 탭 | 시드 `50001` | 보드당 토큰 |
+|---|---:|---:|---:|---:|---:|
+| 색상 필터 (`#F59E0B` 중심점) | `0/3` | `0/21` | `0` | 진행 불가 | `0` |
+| 접근성 트리 (`ariaSnapshot`) | `0/3` | `0/21` | – | 진행 불가, 컨트롤 `0`개 | – |
+| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84초` (`31.2×`) / `22.47초` (`33.6×`) | `4,023–4,163` |
+| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10초` (`18.1×`) / `12.23초` (`18.3×`) | `4,913` |
+| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67초`** | **`0`** |
+
+색상 필터는 대조군입니다. 다음 컨트롤이 호박색인 가이드 모드에서는 `39/39`를 맞히지만 여기서는 `0/21`입니다.
+
+- **완주율은 VLM이 더 높습니다.** 처음 보는 테스트 시드 45개(`50000–50044`) 전체에서 `uilens`는 **`19/45` 완주**에 **잘못된 탭 `0`회**를 기록했습니다. 나머지 `26`개에서는 안전하게 멈췄고, 그중 25개가 작은 지도 핀이었습니다. 확신하는 스텝만 처리하고 나머지는 VLM에 넘기는 방식이며, 위 시간에 그 비용은 들어 있지 않습니다.
+- <a id="needs-fallback"></a>**추측하지 않고 멈춥니다.** 가이드 모드의 강조색을 학습하지 않은 파란색으로 바꿔 봤습니다(`#F59E0B → #0B9EF5`). `needsFallback` 검사와 `selectTarget()`을 쓰자 조용히 잘못 누르는 탭이 줄었습니다(**`12/39` → `0/39`**). 나머지는 정답 `27`, 안전한 폴백 `12`입니다. 초록, 마젠타, 회색에서도 잘못된 탭은 `0`회였습니다.
+- **학습은 `111초`** 걸렸습니다. Apple Silicon MPS에서 `360`장으로 학습했습니다(검증 F1 `0.993`, 테스트 F1 `0.991`).
+
+[Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0)에서 [2-phone 레이스 영상](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4)을 볼 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.
 
 ---
 
@@ -211,7 +222,7 @@ elements:
 | 화면 | 라벨 출처 | 앱 수정 |
 |---|---|---|
 | **웹앱, Storybook** | DOM과 ARIA 역할 + 25포인트 가시성 판정 | 없음 |
-| **`<canvas>`, 커스텀 UI** | 개발용 훅 `window.__UILENS_CANVAS_GT__()` 또는 VLM Teacher 1회 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
+| **`<canvas>`, Rive, 커스텀 UI** | 개발용 훅 `window.__UILENS_CANVAS_GT__()` 또는 VLM Teacher 1회 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
 | **네이티브 Android** | `adb screencap` + `adb uiautomator dump` | 없음, SDK 불필요 |
 | **네이티브 iOS (시뮬레이터)** | `xcrun simctl io screenshot` + `agent-device` 접근성 JSON | 없음, SDK 불필요 |
 

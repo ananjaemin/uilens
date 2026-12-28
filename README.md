@@ -18,7 +18,11 @@
 
 **Stop paying a 100B+ VLM, or dumping 2,000-token accessibility trees, just to check your own app.**
 
-`uilens` compiles one app, yours, into a small local model that reads roles, states, modals and toasts from a screenshot. It works on web apps, `<canvas>` views and native iOS and Android apps, and plugs into Claude Code, Codex, Cursor, Playwright, Maestro or `agent-device` over MCP or an SDK.
+`uilens` is a local eye for production apps with many screens and repetitive dev and QA flows. It compiles one app, yours, into a small model that reads roles, states, modals and toasts from a screenshot. It works on web, iOS and Android, and plugs into the agents and test runners you already use over MCP or an SDK.
+
+**Why compile your own app?** You compile once, in `1.8–4.2 min` with no hand-labeling, and reuse the lens on every `edit → verify → fix` pass and every step of an E2E run. The bigger the app and the more flows you run, the more that pays off. Each web check then takes `~25 ms` on CPU with `0` VLM tokens, and its MCP text is `2.57×–12.74×` smaller than Playwright MCP's. It reads what is actually visible: open modals, toasts and disabled controls, without the controls hidden behind a modal that an ARIA dump leaks.
+
+**No DOM or accessibility tree?** On `<canvas>`, Rive, WebGL, maps and custom views, standard tools can see `0` controls. A `6.46 MB` lens still works there, because it only needs pixels.
 
 | Layer | Stack | Handles | Typical cost |
 |---|---|---|---|
@@ -27,6 +31,13 @@
 | **3. Frontier VLM** | Claude · GPT · Gemini | Planning, judgment, `needsFallback: true` exceptions | `~1.7–3.4 s` per step |
 
 <sub>Medians from the benchmarks below: web on Chromium, mobile on Android 16 and iOS 27.3.</sub>
+
+**Composable stacks.** Keep your tools and add the eye where they fall short:
+
+- **Dev loop (Claude Code, Codex or Cursor + MCP):** check UI states, modals, toasts and regressions locally between edits, without filling the context window.
+- **Web QA (Playwright + `uilens`):** keep DOM and ARIA for text and standard clicks. Use `uilens` to drop behind-modal controls (`0/141` leaked) and cut modal context `12.74×`.
+- **Mobile dev and QA (`agent-device`, Maestro or a lightweight emulator or simulator runner + `uilens`):** read standard iOS and Android screens through the accessibility tree. Hand custom views, overlays and fast frame streams to `uilens`.
+- **Non-DOM UI (`<canvas>`, Rive, WebGL, maps, custom views):** train from a small dev-only ground-truth hook or one VLM teacher pass, then run on pixels alone. Unsure frames return `needsFallback: true`. Of these, only `<canvas>` is benchmarked below.
 
 > [!TIP]
 > **Inspired by [AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0). Use **AetherUI** for zero-shot detection on apps you have never seen, across operating systems. Use **`uilens`** to compile the roles, states, modal occlusion and `<canvas>` controls of your own app. Or pair both.
@@ -42,31 +53,9 @@ Web and canvas runs use Apple Silicon with 4 CPU threads and test seeds the lens
 > [!IMPORTANT]
 > **Each lens was trained on other seeds of the app it is tested on. The VLMs see that app for the first time.** That is the trade `uilens` makes, not a flaw in the VLMs. VLM times include the network and a custom API endpoint.
 
-<a id="wayfare-clean"></a>
+### Multi-flow web apps: modals, occlusion, and context size
 
-### DOM-less `<canvas>`, with nothing highlighting the next control
-
-`Wayfare Clean` is a ride-booking map drawn on one `<canvas>`. Booking takes 7 taps. The cars and stop pins look alike, and the cards and chips are shuffled on every seed. Three boards, seeds `50000–50002`:
-
-| Player | Rides | Steps | Wrong taps | Seed `50001` | Tokens / board |
-|---|---:|---:|---:|---:|---:|
-| Color filter (`#F59E0B` centroid) | `0/3` | `0/21` | `0` | stuck | `0` |
-| Accessibility tree (`ariaSnapshot`) | `0/3` | `0/21` | – | stuck, `0` controls | – |
-| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84 s` (`31.2×`) / `22.47 s` (`33.6×`) | `4,023–4,163` |
-| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10 s` (`18.1×`) / `12.23 s` (`18.3×`) | `4,913` |
-| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67 s`** | **`0`** |
-
-The color filter is a control check: it scores `39/39` on guided mode, where the next control is amber, and `0/21` here.
-
-- **VLMs finish more rides.** Over all 45 unseen test seeds (`50000–50044`), `uilens` completes **`19/45`** with **`0` wrong taps** and stops safely on the other `26`, 25 of them on a small map pin. It takes the steps it is sure of and hands the rest to a VLM. That handoff is not in the times above.
-- <a id="needs-fallback"></a>**It stops instead of guessing.** We repainted the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color it never trained on. With `needsFallback` checks and `selectTarget()`, silent wrong taps fell from **`12/39` to `0/39`**: `27` hits, `12` safe fallbacks. Green, magenta and gray also gave `0` wrong taps.
-- **Training took `111 s`** on Apple Silicon MPS, from `360` frames (validation F1 `0.993`, test F1 `0.991`).
-
-Watch the [two-phone race](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4) from [Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.
-
-### Web modals and context size, vs Playwright MCP
-
-Median `o200k_base` tokens on `PulseBoard`, a SaaS demo app. ARIA AI mode is the format Playwright MCP sends to agents.
+Median `o200k_base` tokens on `PulseBoard`, a SaaS demo app. ARIA AI mode is the format Playwright MCP sends to agents. These are per-screen numbers. An agent reads the screen again at almost every step, so the gap adds up over a 20–50-step dev or QA flow.
 
 | What the agent gets | Playwright MCP (ARIA AI mode) | `uilens` | Difference |
 |---|---:|---:|---:|
@@ -81,7 +70,7 @@ The web lens scores `96.30%` control F1 in `24.6 ms` per frame (CPU, Node end to
 <a id="native-android"></a>
 <a id="standard-native-ui-vs-custom-canvas-ui"></a>
 
-### Mobile: standard UI vs custom `<canvas>`
+### Native mobile stacks: iOS 27.3 and Android 16
 
 On standard screens the accessibility tree has what you need. Tokens diverge once the app draws its own UI.
 
@@ -106,9 +95,31 @@ On standard screens the accessibility tree has what you need. Tokens diverge onc
 
 > [!NOTE]
 > - **Settings** ran on an Android 16 emulator and an `iPhone 17` Simulator, and its screens overlap with sections used in training. `18.4 ms` reads a frame already decoded in memory. Confirming a new state after a tap took `274–440 ms`.
-> - **`Wayfare`** times and tokens come from `Wayfare Clean` in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
+> - **`Wayfare`** times and tokens come from [`Wayfare Clean`](#wayfare-clean) in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
 > - **MCP text** counts only the tool result (`boxes: false`, `o200k_base`), not the agent's own turn. VLM totals are full input and output. [Method](./docs/BENCHMARKS.md#mcp-text-tokens).
 > - **Live iOS 27.3 Safari** (`iPhone 17` Simulator, guided `Wayfare`, seed `50001`): `agent-device snapshot -i` returned `15` nodes in `680 ms`, with `0/7` `<canvas>` controls. `xcrun simctl` + `uilens` + `agent-device press` finished all **`7/7` taps in `7.71 s`**, with `0` wrong taps and a `55.7 ms` median ONNX observe. That costs `0` tokens via the SDK, or `1,715` as MCP text (`245` per step). [Full iOS results](./docs/BENCHMARKS.md#native-ios).
+
+<a id="wayfare-clean"></a>
+
+### Extreme case: DOM-less `<canvas>` with zero visual hints
+
+`Wayfare Clean` is a ride-booking map drawn on one `<canvas>`, and nothing highlights the next control. Booking takes 7 taps. The cars and stop pins look alike, and the cards and chips are shuffled on every seed. Three boards, seeds `50000–50002`:
+
+| Player | Rides | Steps | Wrong taps | Seed `50001` | Tokens / board |
+|---|---:|---:|---:|---:|---:|
+| Color filter (`#F59E0B` centroid) | `0/3` | `0/21` | `0` | stuck | `0` |
+| Accessibility tree (`ariaSnapshot`) | `0/3` | `0/21` | – | stuck, `0` controls | – |
+| `gpt-6.3-astra` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `20.84 s` (`31.2×`) / `22.47 s` (`33.6×`) | `4,023–4,163` |
+| `claude-opus-5-6` (`effort: low` / `high`) | **`3/3`** | **`21/21`** | `0` | `12.10 s` (`18.1×`) / `12.23 s` (`18.3×`) | `4,913` |
+| **`uilens`** (`6.46 MB` CPU ONNX) | `2/3` | `14/21` | **`0`** | **`0.67 s`** | **`0`** |
+
+The color filter is a control check: it scores `39/39` on guided mode, where the next control is amber, and `0/21` here.
+
+- **VLMs finish more rides.** Over all 45 unseen test seeds (`50000–50044`), `uilens` completes **`19/45`** with **`0` wrong taps** and stops safely on the other `26`, 25 of them on a small map pin. It takes the steps it is sure of and hands the rest to a VLM. That handoff is not in the times above.
+- <a id="needs-fallback"></a>**It stops instead of guessing.** We repainted the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color it never trained on. With `needsFallback` checks and `selectTarget()`, silent wrong taps fell from **`12/39` to `0/39`**: `27` hits, `12` safe fallbacks. Green, magenta and gray also gave `0` wrong taps.
+- **Training took `111 s`** on Apple Silicon MPS, from `360` frames (validation F1 `0.993`, test F1 `0.991`).
+
+Watch the [two-phone race](https://github.com/ananjaemin/uilens/releases/download/v0.1.0/x-wayfare-2phone-16x9.mp4) from [Release `v0.1.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.1.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.
 
 ---
 
@@ -206,7 +217,7 @@ elements:
 | Surface | Where labels come from | Change to your app |
 |---|---|---|
 | **Web app, Storybook** | DOM and ARIA roles, with a 25-point visibility test | None |
-| **`<canvas>`, custom UI** | A dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
+| **`<canvas>`, Rive, custom UI** | A dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
 | **Native Android** | `adb screencap` paired with `adb uiautomator dump` | None, no SDK |
 | **Native iOS (Simulator)** | `xcrun simctl io screenshot` paired with `agent-device` accessibility JSON | None, no SDK |
 
