@@ -22,7 +22,7 @@
 
 <a id="demo-video"></a>
 
-https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+https://github.com/user-attachments/assets/3444c5e4-c1e8-4a12-bd1f-880c0de914cf
 
 <sub>One extreme example — a DOM-less `<canvas>` screen with zero visual hints (`Wayfare Clean`, seed `50001`): `claude-opus-5-6` (`12.10 s`) vs `uilens` (`0.67 s`, `6.46 MB` CPU ONNX), both at 1×, followed by a labeled `0.25×` replay of `uilens` (sound on). [Numbers, caveats & `19/45` completion rate →](#wayfare-clean)</sub>
 

@@ -22,7 +22,7 @@
 
 <a id="demo-video"></a>
 
-https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+https://github.com/user-attachments/assets/3444c5e4-c1e8-4a12-bd1f-880c0de914cf
 
 <sub>극단적 예시 — DOM도 시각적 힌트도 없는 `<canvas>` 화면(`Wayfare Clean`, 시드 `50001`): `claude-opus-5-6` (`12.10초`) vs `uilens` (`0.67초`, `6.46 MB` CPU ONNX), 양쪽 모두 1배속 실행 후 `uilens`만 0.25배속 슬로우 리플레이(사운드 포함). [상세 수치·한계 및 `19/45` 완주율 보기 →](#wayfare-clean)</sub>
 
