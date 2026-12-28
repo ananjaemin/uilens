@@ -19,6 +19,7 @@ export type {
   BBox,
   CanvasSpec,
   DetectedElement,
+  Execution,
   LensManifest,
   ObserveOptions,
   ScreenObservation,

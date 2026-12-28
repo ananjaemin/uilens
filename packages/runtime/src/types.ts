@@ -46,11 +46,18 @@ export interface DetectedElement {
   score: number;
 }
 
+/** What runs the model. */
+export type Execution = 'cpu' | 'coreml';
+
 export interface ScreenObservation {
   lens: { name: string; version: string };
   image: { width: number; height: number };
   /** Main lens `session.run` time only. */
   ortLatencyMs: number;
+  /** What ran the main lens on this frame. Absent with a custom `createSession`. */
+  execution?: Execution;
+  /** Set when CoreML was requested but this frame ran on the CPU instead. */
+  coremlError?: string;
   /** Decode, preprocessing, inference, postprocessing and any sub-lens. */
   totalLatencyMs: number;
   activeScreenStates: string[];

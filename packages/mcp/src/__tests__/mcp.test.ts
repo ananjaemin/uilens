@@ -1,7 +1,12 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { formatCompactSummary, parseManifest, type ScreenObservation } from '@uilens/runtime';
+import {
+  UiLensEngine,
+  formatCompactSummary,
+  parseManifest,
+  type ScreenObservation,
+} from '@uilens/runtime';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createUiLensServer, type UiLensServerOptions } from '../server.js';
 
@@ -114,6 +119,23 @@ describe('uilens MCP server', () => {
     await call('observe_screen', { imagePath: 'b.png' });
     await call('observe_screen', { imagePath: 'c.png', lensDir: '/lenses/other' });
     expect(loadEngine.mock.calls).toEqual([['/lenses/main'], ['/lenses/other']]);
+  });
+
+  it('passes the execution option to the lens and reports what ran in _meta', async () => {
+    const coremlError = 'no available backend found';
+    const load = vi.spyOn(UiLensEngine, 'load').mockResolvedValue({
+      manifest,
+      observe: async () => ({ ...observation, execution: 'cpu', coremlError }),
+      close: async () => {},
+    } as unknown as UiLensEngine);
+    try {
+      const { call } = await connect({ lensDir: '/lenses/main', execution: 'coreml', loadEngine: undefined });
+      const result = await call('observe_screen', { imagePath: 'a.png' });
+      expect(load).toHaveBeenCalledWith('/lenses/main', { execution: 'coreml' });
+      expect(result._meta).toMatchObject({ 'uilens/execution': 'cpu', 'uilens/coremlError': coremlError });
+    } finally {
+      load.mockRestore();
+    }
   });
 
   it('explains how to configure a lens when none is set', async () => {

@@ -12,6 +12,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [`PulseBoard`](#pulseboard) | Web accuracy, context size, the 4-layer QA loop, and when plain Playwright wins |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
 | [Native iOS](#native-ios) | Stock Settings and a live Safari `<canvas>` ride on iOS 27.3 |
+| [CoreML on Apple Silicon](#coreml) | When is `execution: "coreml"` faster than the CPU? |
 | [Decision matrix](#decision-matrix) | Which approach for which job |
 | [Capture and output formats](#formats) | Label rules, `dataset.jsonl`, and the text an agent receives |
 | [Reproduce](#reproduce) | Every command, and the repo layout |
@@ -409,6 +410,28 @@ The run had `0` repeated and `0` wrong taps, and a separate final screenshot sho
 
 [Reproduce both runs](#reproduce-ios).
 
+<a id="coreml"></a>
+
+## CoreML on Apple Silicon
+
+Every other number on this page is from the CPU, which stays the default everywhere, including the MCP server. `execution: "coreml"` in `UiLensEngine.load()`, `--execution coreml` in both CLIs, or `UILENS_EXECUTION=coreml` for the MCP server turns CoreML on.
+
+Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on an M1 Max with macOS 27.2.1, Node 24.22.1 and `onnxruntime-node` 1.31.1. CPU (4 threads) and CoreML alternate in random order over test frames, with other apps open. Values are p50 / p95. The break-even counts loading the lens and compiling, from the median of 3–5 fresh processes.
+
+| Lens, canvas (H×W) | ONNX on CPU | ONNX on CoreML | Speedup (p50) | Whole `observe()`, p50 | First result | Break-even |
+|---|---:|---:|---:|---:|---:|---:|
+| `webapp-lens`, `384×640` | `18.4 / 24.6 ms` | **`3.6 / 5.3 ms`** | **`5.1×`** | `27.6 → 11.7 ms` | `58 → 507 ms` | 30 frames |
+| `map-booking-clean-lens`, `640×320` | `16.9 / 20.3 ms` | **`3.6 / 4.1 ms`** | **`4.7×`** | `23.8 → 9.7 ms` | `57 → 515 ms` | 34 frames |
+| `android-lens`, `640×288` | `13.4 / 16.3 ms` | **`3.2 / 4.0 ms`** | **`4.1×`** | `25.0 → 15.0 ms` | `58 → 486 ms` | 44 frames |
+| `ios-lens`, `640×320` | `13.6 / 19.3 ms` | **`3.6 / 4.2 ms`** | **`3.8×`** | `29.1 → 18.6 ms` | `63 → 517 ms` | 45 frames |
+
+- **One screenshot is slower on CoreML.** It pays off in long loops: streams, large test suites, batch checks.
+- **Agents gain little.** With `1.5 s` between frames, as between MCP calls, `webapp-lens` goes from `21.9` to `9.1 ms` (`2.4×`, 12 frames each). That is about `13 ms` per call next to seconds of model time, so the MCP server does not turn it on by itself.
+- **Results are close, not identical.** On all 111 test frames of these four lenses, control F1 and center F1 did not change, and `2,208` of `2,209` detections stayed within `1 px`. Scores moved by up to `0.007`, so a control right at a threshold can flip: `Wayfare Clean` accepted `110` map pins instead of `111`, still with `0` wrong.
+- **One session per canvas size.** CoreML is only fast on fixed shapes, so each size compiles on its first frame, which blocks the event loop for about `0.5 s`. A lens compiles at most 4 sizes and runs any others on the CPU. No extra model files are needed.
+- **It falls back to the CPU** on Linux and Windows, or when CoreML fails. `observation.execution` says what ran and `observation.coremlError` says why it was not CoreML. Over MCP they are `uilens/execution` and `uilens/coremlError` in `_meta`.
+- **Close the engine.** CoreML keeps about `12 MB` per session in the temp directory. `close()` and a normal process exit delete it. A process killed by a signal leaves it behind unless you handle the signal, as the MCP server does for `SIGINT`, `SIGTERM` and `SIGHUP`.
+
 <a id="decision-matrix"></a>
 
 ## Decision matrix
@@ -507,6 +530,7 @@ node benchmarks/bench-a11y-tokens.mjs --out runs/bench-a11y-tokens.json
 node benchmarks/compare-e2e.mjs --out runs/bench-e2e-comparison.json
 node benchmarks/play-canvas.mjs --lens runs/canvas-lens --boards 20 --nodes 8 --mode step
 node benchmarks/verify-parity.mjs runs/webapp-lens
+node benchmarks/bench-coreml.mjs --lens runs/webapp-lens --dataset data/webapp --size 384x640    # Apple Silicon only
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/webapp-lens --dataset ../data/webapp --split test --out ../runs/webapp-lens/eval_test.json)
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/studio-lens --dataset ../data/studio --split test)
 
@@ -583,7 +607,7 @@ node benchmarks/bench-ios-wayfare-live.mjs       # writes runs/bench-ios-wayfare
 
 ```text
 packages/
-  runtime/            CPU inference, NMS, modal suppression, sub-lens routing, CLI
+  runtime/            CPU and optional CoreML inference, NMS, modal suppression, sub-lens routing, CLI
   mcp/                stdio MCP server: observe_screen, list_lenses
   capture/            Playwright, adb and simctl capture, automatic labels
 trainer/              PyTorch trainer, rare-state augmentation, ONNX export, evaluation

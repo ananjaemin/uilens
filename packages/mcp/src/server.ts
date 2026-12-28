@@ -6,6 +6,7 @@ import {
   compareToVlmScreenshot,
   formatCompactSummary,
   formatJson,
+  type Execution,
 } from '@uilens/runtime';
 import { z } from 'zod';
 
@@ -14,6 +15,8 @@ type Engine = Pick<UiLensEngine, 'manifest' | 'observe' | 'close'>;
 export interface UiLensServerOptions {
   /** Lens used when a call does not pass `lensDir`. */
   lensDir?: string;
+  /** What runs the lenses, `cpu` (default) or `coreml`. See `EngineOptions.execution`. */
+  execution?: Execution;
   /** Replaces lens loading, e.g. with a mock in tests. */
   loadEngine?: (lensDir: string) => Promise<Engine>;
 }
@@ -36,7 +39,9 @@ const observeScreenInput = {
 
 /** Creates the MCP server. Closing it also releases every loaded lens. */
 export function createUiLensServer(options: UiLensServerOptions = {}): McpServer {
-  const loadEngine = options.loadEngine ?? ((dir: string) => UiLensEngine.load(dir));
+  const { execution } = options;
+  const loadEngine =
+    options.loadEngine ?? ((dir: string) => UiLensEngine.load(dir, { execution }));
   const engines = new Map<string, Promise<Engine>>();
 
   function getEngine(lensDir = options.lensDir): Promise<Engine> {
@@ -86,6 +91,8 @@ export function createUiLensServer(options: UiLensServerOptions = {}): McpServer
         _meta: {
           'uilens/ortLatencyMs': observation.ortLatencyMs,
           'uilens/totalLatencyMs': observation.totalLatencyMs,
+          'uilens/execution': observation.execution,
+          'uilens/coremlError': observation.coremlError,
           'uilens/estimatedTokens': tokens,
           'uilens/typicalVlmScreenshotTokens': vlmTokens,
           'uilens/estimatedTokensSaved': savedTokens,

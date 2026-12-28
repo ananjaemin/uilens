@@ -3,15 +3,18 @@ import { readFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { UiLensEngine } from './engine.js';
 import { compareToVlmScreenshot, formatCompactSummary, formatJson } from './format.js';
+import type { ScreenObservation } from './types.js';
 
 const USAGE = `Usage:
-  uilens observe <imagePath> --lens <lensDir> [--format compact|json] [--threshold 0.35] [--threads 4] [--no-boxes]
-  uilens bench <imagePath> --lens <lensDir> [--runs 50] [--warmup 5] [--threads 4]
+  uilens observe <imagePath> --lens <lensDir> [--format compact|json] [--threshold 0.35] [--threads 4] [--execution cpu|coreml] [--no-boxes]
+  uilens bench <imagePath> --lens <lensDir> [--runs 50] [--warmup 5] [--threads 4] [--execution cpu|coreml]
 
 Options:
   --format     compact (default) or json
   --threshold  minimum score, 0 to 1 (default: from lens.json)
   --threads    CPU threads (default: 4)
+  --execution  cpu (default) or coreml. CoreML needs Apple Silicon and about 0.5 s to start, so it
+               pays off in bench or a long-lived process, not for one image
   --no-boxes   compact only: print click centers without bounding boxes
   --runs       measured runs (default: 50)
   --warmup     unmeasured runs first (default: 5)`;
@@ -42,13 +45,19 @@ async function main(argv: string[]): Promise<void> {
   const runs = parseCount('runs', values.runs, 50, 1);
   const warmup = parseCount('warmup', values.warmup, 5, 0);
 
-  const engine = await UiLensEngine.load(values.lens, { threads });
+  const execution = values.execution ?? 'cpu';
+  if (execution !== 'cpu' && execution !== 'coreml') {
+    throw new UsageError('--execution must be cpu or coreml');
+  }
+
+  const engine = await UiLensEngine.load(values.lens, { threads, execution });
   try {
     if (command === 'bench') {
       await bench(engine, await readFile(imagePath), { runs, warmup, threads, threshold });
       return;
     }
     const observation = await engine.observe(imagePath, { threshold });
+    warnCoreMlFallback(observation);
     console.log(
       format === 'json'
         ? formatJson(observation)
@@ -69,19 +78,28 @@ async function bench(
   const ortMs: number[] = [];
   const totalMs: number[] = [];
   let summary = '';
+  const executions = new Set<string>();
   for (let i = 0; i < opts.runs; i++) {
     const observation = await engine.observe(image, { threshold });
     ortMs.push(observation.ortLatencyMs);
     totalMs.push(observation.totalLatencyMs);
     summary = formatCompactSummary(observation);
+    executions.add(observation.execution ?? 'unknown');
+    if (i === 0) warnCoreMlFallback(observation);
   }
   const { tokens, vlmTokens, ratio } = compareToVlmScreenshot(summary);
   const { name, version } = engine.manifest;
   console.log(`lens: ${name}@${version}
 runs: ${opts.runs} (warmup ${opts.warmup}, threads ${opts.threads})
+execution: ${[...executions].join(', ')}
 ort_ms: median ${percentile(ortMs, 50)}, p95 ${percentile(ortMs, 95)}
 e2e_ms: median ${percentile(totalMs, 50)}, p95 ${percentile(totalMs, 95)}
 compact_tokens: ~${tokens} (${ratio.toFixed(1)}x fewer than a ~${vlmTokens}-token screenshot)`);
+}
+
+/** On stderr, so stdout stays the same whatever ran the model. */
+function warnCoreMlFallback({ coremlError }: ScreenObservation): void {
+  if (coremlError !== undefined) console.error(`uilens: ran on the CPU, not CoreML: ${coremlError}`);
 }
 
 function parseCliArgs(argv: string[]) {
@@ -94,6 +112,7 @@ function parseCliArgs(argv: string[]) {
         format: { type: 'string' },
         threshold: { type: 'string' },
         threads: { type: 'string' },
+        execution: { type: 'string' },
         runs: { type: 'string' },
         warmup: { type: 'string' },
         'no-boxes': { type: 'boolean' },
