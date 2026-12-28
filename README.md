@@ -20,6 +20,12 @@
 
 `uilens` is a local eye for production apps with many screens and repetitive dev and QA flows. It compiles one app, yours, into a small model that reads roles, states, modals and toasts from a screenshot. It works on web, iOS and Android, and plugs into the agents and test runners you already use over MCP or an SDK.
 
+<a id="demo-video"></a>
+
+https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+
+<sub>One extreme example — a DOM-less `<canvas>` screen with zero visual hints (`Wayfare Clean`, seed `50001`): `claude-opus-5-6` (`12.10 s`) vs `uilens` (`0.67 s`, `6.46 MB` CPU ONNX), both at 1×, followed by a labeled `0.25×` replay of `uilens` (sound on). [Numbers, caveats & `19/45` completion rate →](#wayfare-clean)</sub>
+
 **Why compile your own app?** You compile once, in `1.8–4.4 min` with no hand-labeling, and reuse the lens on every `edit → verify → fix` pass and every step of an E2E run. The bigger the app and the more flows you run, the more that pays off. Each web check then takes `~25 ms` on CPU with `0` VLM tokens, and its MCP text is `2.57×–12.74×` smaller than Playwright MCP's. It reads what is actually visible: open modals, toasts and disabled controls, without the controls hidden behind a modal that an ARIA dump leaks.
 
 **No DOM or accessibility tree?** On `<canvas>`, Rive, WebGL, maps and custom views, standard tools can see `0` controls. A `6.46 MB` lens still works there, because it only needs pixels.
@@ -123,11 +129,7 @@ The color filter is a control check: it scores `39/39` on guided mode, where the
 - <a id="needs-fallback"></a>**It stops instead of guessing.** We repainted the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color it never trained on. With `needsFallback` checks and `selectTarget()`, silent wrong taps fell from **`12/39` to `0/39`**: `27` hits, `12` safe fallbacks. Green, magenta and gray also gave `0` wrong taps.
 - **Training took `111 s`** on Apple Silicon MPS, from `360` frames (validation F1 `0.993`, test F1 `0.991`).
 
-<a id="demo-video"></a>
-
-https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
-
-<sub>`Wayfare Clean`, seed `50001` (both phones at 1×, followed by a labeled `0.25×` replay of `uilens`; sound on). Download the MP4 from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.</sub>
+Watch the [two-phone race above](#demo-video) or download the MP4 from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.
 
 <a id="rive"></a>
 

@@ -20,6 +20,12 @@
 
 `uilens`는 화면이 많고 개발·QA 플로우가 반복되는 프로덕션 앱을 위한 로컬 눈입니다. 내 앱 하나를 작은 모델로 컴파일하면, 이 모델이 스크린샷만 보고 역할, 상태, 모달, 토스트를 읽습니다. 웹, iOS, Android에서 쓸 수 있고, 이미 쓰는 에이전트와 테스트 도구에 MCP나 SDK로 연결됩니다.
 
+<a id="demo-video"></a>
+
+https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+
+<sub>극단적 예시 — DOM도 시각적 힌트도 없는 `<canvas>` 화면(`Wayfare Clean`, 시드 `50001`): `claude-opus-5-6` (`12.10초`) vs `uilens` (`0.67초`, `6.46 MB` CPU ONNX), 양쪽 모두 1배속 실행 후 `uilens`만 0.25배속 슬로우 리플레이(사운드 포함). [상세 수치·한계 및 `19/45` 완주율 보기 →](#wayfare-clean)</sub>
+
 **왜 내 앱을 컴파일하나요?** 수동 라벨링 없이 `1.8–4.4분` 동안 한 번 컴파일하면, `수정 → 확인 → 재수정` 루프와 E2E 테스트의 모든 스텝에서 같은 렌즈를 다시 씁니다. 앱이 크고 돌리는 플로우가 많을수록 이득이 커집니다. 이후 웹 화면 확인은 CPU에서 `~25 ms`, VLM 토큰은 `0`이고, MCP 텍스트는 Playwright MCP보다 `2.57×–12.74×` 작습니다. 열린 모달, 토스트, 비활성 컨트롤처럼 실제로 보이는 상태를 읽고, ARIA 덤프에 섞여 나오는 모달 뒤 컨트롤은 뺍니다.
 
 **DOM도 접근성 트리도 없다면?** `<canvas>`, Rive, WebGL, 지도, 커스텀 뷰에서는 표준 도구가 컨트롤을 `0`개로 볼 수 있습니다. `6.46 MB` 렌즈는 픽셀만 있으면 되므로 이런 화면에서도 동작합니다.
@@ -123,11 +129,7 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 - <a id="needs-fallback"></a>**추측하지 않고 멈춥니다.** 가이드 모드의 강조색을 학습하지 않은 파란색으로 바꿔 봤습니다(`#F59E0B → #0B9EF5`). `needsFallback` 검사와 `selectTarget()`을 쓰자 조용히 잘못 누르는 탭이 줄었습니다(**`12/39` → `0/39`**). 나머지는 정답 `27`, 안전한 폴백 `12`입니다. 초록, 마젠타, 회색에서도 잘못된 탭은 `0`회였습니다.
 - **학습은 `111초`** 걸렸습니다. Apple Silicon MPS에서 `360`장으로 학습했습니다(검증 F1 `0.993`, 테스트 F1 `0.991`).
 
-<a id="demo-video"></a>
-
-https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
-
-<sub>`Wayfare Clean`, 시드 `50001` (양쪽 모두 1배속 실행 후 `uilens`만 0.25배속 슬로우 리플레이, 사운드 포함). 원본 MP4는 [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 받을 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.</sub>
+[상단의 2-phone 레이스 영상](#demo-video)을 보거나 [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 원본 MP4를 받을 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.
 
 <a id="rive"></a>
 
