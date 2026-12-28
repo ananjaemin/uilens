@@ -22,11 +22,11 @@
 
 | 레이어 | 도구 | 맡는 일 | 일반적인 비용 |
 |---|---|---|---|
-| **1. DOM / 접근성 우선** | Playwright · Maestro · `agent-device` | 안정적인 셀렉터와 읽을 수 있는 라벨 (웹, iOS, Android) | 웹 클릭 `~45 ms` · 모바일 스냅샷 `~280 ms`<br>`0–234`토큰 |
+| **1. DOM / 접근성 우선** | Playwright · Maestro · `agent-device` | 안정적인 셀렉터와 읽을 수 있는 라벨 (웹, iOS, Android) | 웹 클릭 `~45 ms` · 모바일 스냅샷 `~200–280 ms`<br>`0–357`토큰 |
 | **2. 로컬 눈, `uilens`** | CPU에서 도는 `6.46 MB` ONNX | 셀렉터가 없는 화면, 모달 뒤 가림, `<canvas>`, 커스텀 뷰 | `~25 ms` · VLM 토큰 `0`<br>SDK `0`토큰 · MCP `154–625`토큰 |
 | **3. Frontier VLM** | Claude · GPT · Gemini | 계획, 판단, `needsFallback: true` 예외 | 스텝당 `~1.7–3.4초` |
 
-<sub>아래 벤치마크의 중앙값입니다. 웹은 Chromium, 모바일은 Android 16에서 측정했습니다. iOS는 지원하지만 아직 측정하지 않았습니다.</sub>
+<sub>아래 벤치마크의 중앙값입니다. 웹은 Chromium, 모바일은 Android 16과 iOS 27.3에서 측정했습니다.</sub>
 
 > [!TIP]
 > **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)**([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0)에서 영감을 받았습니다. 처음 보는 앱을 OS에 상관없이 제로샷으로 감지하려면 **AetherUI**를 쓰세요. 내 앱 전용 역할, 상태, 모달 뒤 가림, `<canvas>` 컨트롤을 컴파일하려면 **uilens**를 쓰세요. 둘을 함께 써도 됩니다.
@@ -95,19 +95,22 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 | **`agent-device 0.22.0`** (`snapshot -i`), **여기서는 최선** | `278 ms` | **`234`** | ✅ | ❌ |
 | `adb screencap` + `uilens` | `258 ms` | **`186`** | ❌ | ✅ |
 | `scrcpy` 스트림 + `uilens` | **`18.4 ms`** | 측정 안 함 | ❌ | ✅ |
+| **표준 UI: iOS 27.3 설정**, 라이브 5화면, 중앙값 | | *화면당* | | |
+| **`agent-device 0.22.0`** (`snapshot -i`), **여기서는 최선** | **`199 ms`** | **`357`** | ✅ | ❌ |
+| `xcrun simctl` + `uilens` | `500 ms` (ONNX `35 ms`) | **`237`** | ❌ | ✅ |
 | **커스텀 `<canvas>`: `Wayfare`**, 7번 탭, 시드 `50001` | | *예약당* | | |
 | `agent-device snapshot -i`만 사용 | 진행 불가 | 컨트롤 `0/7` 감지 | – | ❌ |
 | ↳ `agent-device screenshot` + Frontier VLM | Opus `12.10초` · GPT `20.84초` | Opus `4,913` · GPT `4,023–4,163` | ✅ | ✅ |
 | ↳ `agent-device screenshot` + `uilens` MCP 텍스트 | 측정 안 함 | **`1,659`** (스텝당 `237`) | ❌ | ✅ |
 | **`uilens` 로컬 SDK** (`selectTarget`) | **`0.67초`** | **`0`** | ❌ | ✅ |
 
-**표준 네이티브 UI에서는 `agent-device`부터 쓰세요.** 토큰은 `uilens`보다 26% 많지만(`234` vs `186`) 텍스트 라벨이 남습니다. 커스텀·`<canvas>` 화면에서는 `uilens`로 폴백하세요. 이때 MCP 텍스트는 스크린샷을 VLM에 보낼 때보다 `2.4×–3.0×` 작습니다.
+**표준 네이티브 UI에서는 Android와 iOS 모두 `agent-device`부터 쓰세요.** 스냅샷 한 번에 Android는 `278 ms`·`234`토큰, iOS는 `199 ms`·`357`토큰이 들고 텍스트 라벨이 남습니다. `uilens` 텍스트는 더 작지만(`186`, `237`) 라벨이 없습니다. 커스텀·`<canvas>` 화면에서는 `uilens`로 폴백하세요. 이때 MCP 텍스트는 스크린샷을 VLM에 보낼 때보다 `2.4×–3.0×` 작습니다.
 
 > [!NOTE]
-> - **설정 앱**은 Android 16 에뮬레이터에서 측정했고, 일부 화면은 학습 화면과 겹칠 수 있습니다. `18.4 ms`는 메모리에 이미 디코딩된 프레임을 읽는 시간입니다. 탭한 뒤 새 상태를 확인하기까지는 `274–440 ms`가 걸렸습니다.
+> - **설정 앱**은 Android 16 에뮬레이터와 `iPhone 17` 시뮬레이터에서 측정했고, 학습에 쓴 섹션과 겹치는 화면이 있습니다. `18.4 ms`는 메모리에 이미 디코딩된 프레임을 읽는 시간입니다. 탭한 뒤 새 상태를 확인하기까지는 `274–440 ms`가 걸렸습니다.
 > - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 `Wayfare Clean` 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
 > - **MCP 텍스트**는 도구 결과만 센 값이고(`boxes: false`, `o200k_base`) 에이전트 자신의 턴은 빠져 있습니다. VLM 토큰은 입력과 출력 전체입니다. [측정 방법](./docs/BENCHMARKS.md#mcp-text-tokens)
-> - **iOS** 수치는 아직 공개하지 않았습니다. 저장소에 시뮬레이터 캡처(`capture ios`)와 라이브 스크립트 [`bench-ios-stack.mjs`](./benchmarks/bench-ios-stack.mjs), [`bench-ios-wayfare-live.mjs`](./benchmarks/bench-ios-wayfare-live.mjs)가 있으니 [Xcode가 설치된 Mac에서 직접 측정](./docs/BENCHMARKS.md#reproduce-ios)할 수 있습니다.
+> - **iOS 27.3 Safari 라이브**(`iPhone 17` 시뮬레이터, 가이드 모드 `Wayfare`, 시드 `50001`): `agent-device snapshot -i`는 `680 ms`에 노드 `15`개를 반환했지만 `<canvas>` 컨트롤은 `0/7`이었습니다. `xcrun simctl` + `uilens` + `agent-device press`는 **`7/7` 탭을 `7.71초`** 만에 마쳤습니다. 잘못된 탭은 `0`회, ONNX 관찰 중앙값은 `55.7 ms`입니다. 토큰은 SDK로 `0`, MCP 텍스트로 `1,715`(스텝당 `245`)입니다. [iOS 전체 결과](./docs/BENCHMARKS.md#native-ios)
 
 ---
 

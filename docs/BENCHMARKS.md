@@ -11,7 +11,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [`OpticFlow` and `NodeTrail`](#opticflow) | Canvas speed against frontier VLMs |
 | [`PulseBoard`](#pulseboard) | Web accuracy, context size, the 4-layer QA loop, and when plain Playwright wins |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
-| [Native iOS](#native-ios) | What is supported, and how to measure it yourself |
+| [Native iOS](#native-ios) | Stock Settings and a live Safari `<canvas>` ride on iOS 27.3 |
 | [Decision matrix](#decision-matrix) | Which approach for which job |
 | [Capture and output formats](#formats) | Label rules, `dataset.jsonl`, and the text an agent receives |
 | [Reproduce](#reproduce) | Every command, and the repo layout |
@@ -340,16 +340,76 @@ Custom-drawn, WebView, Flutter and game screens stay readable as pixels where `u
 
 ## Native iOS (Simulator)
 
-> [!IMPORTANT]
-> **There are no published iOS numbers yet.** Every mobile number on this page was measured on an Android emulator (Android 16, or Android 15 for the `Pixel 9` tables) or in Chromium. Do not read them as iOS results.
+Measured live on an `iPhone 17` Simulator (iOS 27.3, `1206×2622`) on Apple Silicon with 4 CPU threads. Nothing here ran on a physical iPhone.
 
-The tooling is in the repo:
+### The iOS lens
 
-- **`capture ios`** pairs `xcrun simctl io screenshot` with the accessibility JSON from `agent-device`, and writes the same `dataset.jsonl` as every other surface.
-- **[`bench-ios-stack.mjs`](../benchmarks/bench-ios-stack.mjs)** times `agent-device`, `uilens` and optionally `Maestro` on five live Settings screens, and counts their tokens.
-- **[`bench-ios-wayfare-live.mjs`](../benchmarks/bench-ios-wayfare-live.mjs)** plays guided `Wayfare` in Safari on the simulator: `uilens` reads each screenshot and `agent-device` taps.
+| `ios-lens` | |
+|---|---|
+| Capture | `80` live Settings frames, light and dark, across 13 sections. Split by section: `63` train, `6` val, `11` test |
+| Labels | `845` controls, `0` drawn by hand: `459` menu items, `113` toggles, `103` icon buttons, `81` buttons, `40` text inputs, `29` cards, `20` links. `69` are `active_selected`, `7` are `disabled` |
+| Training | 1,200 steps in `3m 26s` on Apple Silicon MPS |
+| Model | `6.46 MB` ONNX, `1,618,362` parameters, opset 17, PyTorch-to-ONNX max difference `6.9e-5` |
+| Validation, best checkpoint | control F1 `0.739` (`89.5%` precision, `63.0%` recall), `97.1%` role accuracy |
 
-[Run them on your own Xcode host](#reproduce-ios).
+This is a weaker lens than the web or canvas ones: it misses about 1 in 3 labeled controls. The score comes from only 6 frames of one section (Accessibility), the same frames that picked the checkpoint. The 11 test frames have not been scored.
+
+<a id="ios-settings"></a>
+
+### iOS 27.3 Settings, 5 live screens
+
+Five stock Settings screens, `5` repeats each ([`bench-ios-stack.mjs`](../benchmarks/bench-ios-stack.mjs)). Each screen reports the median of its repeats, and this table is the median across screens, with the mean in parentheses:
+
+| Mobile stack | Capture | `uilens` observe | Total latency | Tokens (`o200k_base`) | Label text |
+|---|---:|---:|---:|---:|:---:|
+| **`agent-device 0.22.0`** (`snapshot -i`) | – | – | **`199 ms`** (`198`) | `357` (`420`) | ✅ |
+| **`xcrun simctl` screenshot + `uilens`** | `466 ms` (`472`) | `34.8 ms` (`34.4`) | `500 ms` (`507`) | **`237`** (`255`) | ❌ |
+| `agent-device screenshot` + `uilens` | `684 ms` (`684`) | `21.3 ms` (`21.3`) | `707 ms` (`705`) | not measured | ❌ |
+
+| Screen | `agent-device` snapshot | Tokens | `simctl` + `uilens` | Tokens | Elements found |
+|---|---:|---:|---:|---:|---:|
+| Settings main | `196 ms` | `331` | `507 ms` (`472` + `34.8`) | `237` | `12` |
+| Settings main, scrolled | `202 ms` | `357` | `497 ms` (`464` + `33.3`) | `252` | `13` |
+| General | `189 ms` | `304` | `530 ms` (`490` + `34.2`) | `202` | `10` |
+| Accessibility | `202 ms` | `411` | `499 ms` (`466` + `35.0`) | `203` | `10` |
+| Camera | `199 ms` | `697` | `500 ms` (`466` + `34.8`) | `381` | `20` |
+
+**Start with `agent-device` here.** It is `2.5×` faster and keeps the text labels. `uilens` returns 34% fewer tokens, but only roles, states and coordinates. As on Android, the model is not the slow part: `simctl` takes `466 ms` of the `500 ms`.
+
+> [!NOTE]
+> - **These screens are not unseen.** Main, General and Camera are sections the lens trained on, and Accessibility is the validation section. Read this table as latency and size, not accuracy.
+> - `agent-device` screenshots default to `402×874`, while `simctl` saves the full `1206×2622`. That is why observe takes `21.3 ms` on one and `34.8 ms` on the other.
+> - The training frames were captured with Settings in Korean, and the benchmark report does not record the language. `agent-device` tokens depend on label text, so do not compare its `357` directly with the `234` on Android.
+> - `agent-device` times include its own CLI startup but not `npx`. `Maestro` was not measured on iOS.
+
+<a id="ios-wayfare"></a>
+
+### Guided `Wayfare` in live iOS 27.3 Safari
+
+The same `<canvas>` ride as [on Android 16](#guided-wayfare): seed `50001`, 7 taps, next control in amber. `uilens` reads each `simctl` screenshot and `agent-device press` taps ([`bench-ios-wayfare-live.mjs`](../benchmarks/bench-ios-wayfare-live.mjs)). It uses the guided `Wayfare` lens, not `ios-lens`.
+
+| Stack | What it returns | Canvas controls | Outcome |
+|---|---|---:|---|
+| `agent-device 0.22.0` (`snapshot -i`) | `15` nodes in `680 ms`, none of them a canvas control | `0 / 7` | ⚠️ Needs a VLM fallback |
+| **`simctl` + `uilens` + `agent-device press`** | roles, states, boxes | **`7 / 7`** | ✅ **`7 / 7` taps in `7.71 s`** |
+
+| Per step, median | Time |
+|---|---:|
+| `simctl` screenshot | `474 ms` |
+| `uilens` observe | `55.7 ms` |
+| `agent-device press` | `346 ms` |
+| Whole step | `877 ms` |
+
+The run had `0` repeated and `0` wrong taps, and a separate final screenshot showed no active target left (`finalActiveCount: 0`). A loop driven by the SDK uses `0` LLM tokens. An agent reading the MCP text would get `1,715` tokens for the ride, `245` per step, before its own prompt and replies.
+
+> [!NOTE]
+> - **We changed how the page is shown, not the page.** `Wayfare` draws a `100vh` canvas, which in Safari runs behind the bottom toolbar and clips the 7th button. The unmodified page was loaded in a full-screen `100dvh` iframe so every control stayed visible.
+> - This is one run on one seed. The third screenshot took `1,513 ms`, about three times the median, and that is included in the `7.71 s`.
+> - Guided mode paints the next control amber, so this shows `<canvas>` coverage and speed on iOS, not that the lens knows what a control is. No VLM was run here.
+
+[Reproduce both runs](#reproduce-ios).
+
+<a id="decision-matrix"></a>
 
 ## Decision matrix
 
@@ -500,14 +560,14 @@ node benchmarks/render-assets.mjs --all
 
 <a id="reproduce-ios"></a>
 
-### Measure iOS on your own Xcode host
+### Reproduce the iOS results
 
-The mobile tables above come from Android and Chromium, so these commands produce new results rather than reproduce published ones. You need macOS with Xcode, a booted iOS Simulator and `agent-device 0.22.0`. No other `agent-device` session may be using that simulator.
+These commands produce the [iOS tables above](#native-ios). You need macOS with Xcode, a booted iOS Simulator and `agent-device 0.22.0`. No other `agent-device` session may be using that simulator.
 
 ```bash
 # Capture stock Settings and compile an iOS lens
-node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --count 60 --out data/ios
-(cd trainer && uv run uilens-train --dataset ../data/ios --out ../runs/ios-lens --name uilens-ios --preset webapp --steps 1000 --lr 8e-4 --no-rare-aug)
+node packages/capture/dist/cli.js ios --udid <udid> --bundle com.apple.Preferences --out data/ios-settings --count 80 --overwrite
+uv run --project trainer python -m uilens_trainer.train --dataset data/ios-settings --out runs/ios-lens --preset webapp --no-rare-aug
 
 # Five live Settings screens. Writes runs/bench-ios-stack.json. Add --maestro to time Maestro too.
 node benchmarks/bench-ios-stack.mjs --lens runs/ios-lens
@@ -517,7 +577,7 @@ node demos/map-booking/server.mjs &              # serves the map page on port 4
 node benchmarks/bench-ios-wayfare-live.mjs       # writes runs/bench-ios-wayfare-live.json
 ```
 
-Both scripts use the first booted simulator. Pass `--udid` to pick another.
+`<udid>` comes from `xcrun simctl list devices booted`. Both benchmark scripts use the first booted simulator unless you pass `--udid`.
 
 ### Repository layout
 

@@ -22,11 +22,11 @@
 
 | Layer | Stack | Handles | Typical cost |
 |---|---|---|---|
-| **1. DOM / A11y fast path** | Playwright · Maestro · `agent-device` | Stable selectors and readable labels on web, iOS and Android | `~45 ms` web click · `~280 ms` mobile snapshot<br>`0–234` tok |
+| **1. DOM / A11y fast path** | Playwright · Maestro · `agent-device` | Stable selectors and readable labels on web, iOS and Android | `~45 ms` web click · `~200–280 ms` mobile snapshot<br>`0–357` tok |
 | **2. `uilens`, the local eye** | `6.46 MB` ONNX on CPU | Missing selectors, modal occlusion, `<canvas>`, custom views | `~25 ms` · `0` VLM tok<br>`0` tok via SDK · `154–625` via MCP |
 | **3. Frontier VLM** | Claude · GPT · Gemini | Planning, judgment, `needsFallback: true` exceptions | `~1.7–3.4 s` per step |
 
-<sub>Medians from the benchmarks below: web on Chromium, mobile on Android 16. iOS is supported but not measured yet.</sub>
+<sub>Medians from the benchmarks below: web on Chromium, mobile on Android 16 and iOS 27.3.</sub>
 
 > [!TIP]
 > **Inspired by [AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0). Use **AetherUI** for zero-shot detection on apps you have never seen, across operating systems. Use **`uilens`** to compile the roles, states, modal occlusion and `<canvas>` controls of your own app. Or pair both.
@@ -93,19 +93,22 @@ On standard screens the accessibility tree has what you need. Tokens diverge onc
 | **`agent-device 0.22.0`** (`snapshot -i`), **best choice here** | `278 ms` | **`234`** | ✅ | ❌ |
 | `adb screencap` + `uilens` | `258 ms` | **`186`** | ❌ | ✅ |
 | `scrcpy` stream + `uilens` | **`18.4 ms`** | not measured | ❌ | ✅ |
+| **Standard UI: iOS 27.3 Settings**, 5 live screens, median | | *per screen* | | |
+| **`agent-device 0.22.0`** (`snapshot -i`), **best choice here** | **`199 ms`** | **`357`** | ✅ | ❌ |
+| `xcrun simctl` + `uilens` | `500 ms` (`35 ms` ONNX) | **`237`** | ❌ | ✅ |
 | **Custom `<canvas>`: `Wayfare`**, 7 taps, seed `50001` | | *per ride* | | |
 | `agent-device snapshot -i` alone | stuck | `0/7` controls found | – | ❌ |
 | ↳ `agent-device screenshot` + frontier VLM | `12.10 s` Opus · `20.84 s` GPT | `4,913` Opus · `4,023–4,163` GPT | ✅ | ✅ |
 | ↳ `agent-device screenshot` + `uilens` MCP text | not measured | **`1,659`** (`237` per step) | ❌ | ✅ |
 | **`uilens` local SDK** (`selectTarget`) | **`0.67 s`** | **`0`** | ❌ | ✅ |
 
-**Start with `agent-device` on standard native UI.** It costs 26% more tokens than `uilens` (`234` vs `186`) and keeps the text labels. Fall back to `uilens` on custom and `<canvas>` views, where its MCP text is `2.4×–3.0×` smaller than sending screenshots to a VLM.
+**Start with `agent-device` on standard native UI, on both platforms.** A snapshot takes `278 ms` and `234` tokens on Android, `199 ms` and `357` tokens on iOS, and keeps the text labels. `uilens` text is smaller (`186` and `237`) but has no labels. Fall back to `uilens` on custom and `<canvas>` views, where its MCP text is `2.4×–3.0×` smaller than sending screenshots to a VLM.
 
 > [!NOTE]
-> - **Settings** ran on an Android 16 emulator, and its screens may overlap with training pages. `18.4 ms` reads a frame already decoded in memory. Confirming a new state after a tap took `274–440 ms`.
+> - **Settings** ran on an Android 16 emulator and an `iPhone 17` Simulator, and its screens overlap with sections used in training. `18.4 ms` reads a frame already decoded in memory. Confirming a new state after a tap took `274–440 ms`.
 > - **`Wayfare`** times and tokens come from `Wayfare Clean` in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
 > - **MCP text** counts only the tool result (`boxes: false`, `o200k_base`), not the agent's own turn. VLM totals are full input and output. [Method](./docs/BENCHMARKS.md#mcp-text-tokens).
-> - **iOS** has no published numbers yet. The repo includes Simulator capture (`capture ios`) and two live scripts, [`bench-ios-stack.mjs`](./benchmarks/bench-ios-stack.mjs) and [`bench-ios-wayfare-live.mjs`](./benchmarks/bench-ios-wayfare-live.mjs), to [measure it on your own Xcode host](./docs/BENCHMARKS.md#reproduce-ios).
+> - **Live iOS 27.3 Safari** (`iPhone 17` Simulator, guided `Wayfare`, seed `50001`): `agent-device snapshot -i` returned `15` nodes in `680 ms`, with `0/7` `<canvas>` controls. `xcrun simctl` + `uilens` + `agent-device press` finished all **`7/7` taps in `7.71 s`**, with `0` wrong taps and a `55.7 ms` median ONNX observe. That costs `0` tokens via the SDK, or `1,715` as MCP text (`245` per step). [Full iOS results](./docs/BENCHMARKS.md#native-ios).
 
 ---
 
