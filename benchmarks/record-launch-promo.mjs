@@ -322,11 +322,10 @@ function loupe({ id, x, y, r, k, t, target, gap = 4 }) {
     <svg width="${c * 2}" height="${c * 2}" fill="none"><circle cx="${c}" cy="${c}" r="${r}" stroke="#fff" stroke-opacity=".6" stroke-width="1.6"/>${lock(box, t, { arm: 26, w: 3 })}${appear(t, sight)}</svg></div>`;
 }
 
-const mark = (size, id = "") => {
-  const blades = irisEdges(17, 17, 11.5, 5.4, 60).map(([a, b]) => `M${a}L${b}`).join("");
-  return `<svg ${id && `id="${id}"`} class="mark" width="${size}" height="${size}" viewBox="0 0 34 34" fill="none" stroke="${INK}"><circle cx="17" cy="17" r="11.5" stroke-width="1.6"/><path class="iris" d="${blades}" stroke-width="1.3"/>
-    <path d="M17 0V4M17 30V34M0 17H4M30 17H34" stroke-width="1.6"/><circle cx="17" cy="17" r="1.7" fill="${AMBER}" stroke="none"/></svg>`;
-};
+const mark = (size, id = "") =>
+  `<svg ${id && `id="${id}"`} class="mark" width="${size}" height="${size}" viewBox="0 0 64 64"><g class="iris">`
+  + `<path fill="${INK}" d="M18.3 16L15.15 8.4A29 29 0 0 1 60.95 33.67ZM30.04 52.2L27.12 60.59A29 29 0 0 1 12.71 10.35Z"/>`
+  + `<path fill="${AMBER}" d="M52.11 33.25L60.6 36.77A29 29 0 0 1 30.17 60.94L38.13 38.13Z"/></g></svg>`;
 const lockup = (id, y, size) => `<div class="lockup" id="${id}" style="top:${y - size * 0.6}px;height:${size * 1.2}px;font-size:${size}px;gap:${size * 0.17}px">${mark(size * 0.8, `${id}-mark`)}<span>uilens</span></div>`;
 
 const CSS = `
@@ -903,7 +902,7 @@ async function film({ cue, kicks, media, shots, race, scanEase, colors, density 
     // The reticle is on the name on the beat: it snaps in from outside within three frames.
     const spread = 46 * ring(t, focus, 0.022) + 60 * gone;
     drawLock({ el: $("intro-lock").firstElementChild, box: lens.intro.box.map((v, i) => v + (i < 2 ? -spread : spread)), t: focus, arm: 58, w: 5, under: 0, o: 1 }, t);
-    $("intro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-140 * (1 - span(t, name - 0.1, 0.35))} 17 17)`);
+    $("intro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-140 * (1 - span(t, name - 0.1, 0.35))} 32 32)`);
   }
 
   /** The type never moves while it is up, so every frame of it is sharp. */
@@ -931,7 +930,7 @@ async function film({ cue, kicks, media, shots, race, scanEase, colors, density 
     const dive = etched ? 0 : land(t, exit, 0.2, 1);
     const spread = 700 * dive ** 1.5;
     drawLock({ el: reticle, box: lens.intro.box.map((v, i) => v + (i < 2 ? -spread : spread)), t: focus, arm: 58, w: 5, under: 0, o: 1 }, t);
-    $("intro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-140 * (1 - span(t, mark - 0.1, 0.5))} 17 17)`);
+    $("intro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-140 * (1 - span(t, mark - 0.1, 0.5))} 32 32)`);
     if (etched) return;
     const { x, y, scale } = introLens(t);
     set("intro-mark", { transform: dive > 0 ? `translate(${x - lens.intro.x}px,${y - lens.intro.y}px) scale(${scale})` : "", opacity: 1 - land(t, exit - 0.02, 0.1, 1) });
@@ -1100,7 +1099,7 @@ async function film({ cue, kicks, media, shots, race, scanEase, colors, density 
     const { cut } = cue.slate;
     set("slate-cam", { transform: `scale(${1 + 0.012 * (t - cut)})` });
     set("outro", { transform: `scale(${1 + 0.16 * ring(t, cut + 0.02, 0.07)})`, transformOrigin: `960px ${lens.outro.size * 0.75}px` });
-    $("outro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-160 * (1 - span(t, cut, 0.9))} 17 17)`);
+    $("outro-mark").querySelector(".iris").setAttribute("transform", `rotate(${-160 * (1 - span(t, cut, 0.9))} 32 32)`);
     drawLock({ el: $("outro-lock").firstElementChild, box: lens.outro.box, t: cut + 0.1, arm: 66, w: 5.5, under: 0, o: 1 }, t);
   }
 

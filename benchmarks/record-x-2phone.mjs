@@ -127,11 +127,10 @@ async function captureBoards(browser, { opus, uilens, total }) {
 
 // ------------------------------------------------------------------ page
 
-/** Six-blade aperture with viewfinder ticks. */
-const MARK = `<svg class="mark" viewBox="0 0 34 34" fill="none" stroke="${COLORS.ink}" stroke-width="1.8">
-  <circle cx="17" cy="17" r="11.5"/><path d="M17 0V4M17 30V34M0 17H4M30 17H34"/>
-  <path stroke-width="1.4" d="M22.4 17L15.8 28.44M19.7 21.68L6.49 21.68M14.3 21.68L7.7 10.24M11.6 17L18.2 5.56M14.3 12.32L27.51 12.32M19.7 12.32L26.3 23.76"/>
-  <circle cx="17" cy="17" r="1.9" fill="${COLORS.amber}" stroke="none"/></svg>`;
+/** Cursor Iris brand mark: 3 optical blades whose negative space forms a pointer cursor. */
+const MARK = `<svg class="mark" viewBox="0 0 64 64">
+  <path fill="${COLORS.ink}" d="M18.3 16L15.15 8.4A29 29 0 0 1 60.95 33.67ZM30.04 52.2L27.12 60.59A29 29 0 0 1 12.71 10.35Z"/>
+  <path fill="${COLORS.amber}" d="M52.11 33.25L60.6 36.77A29 29 0 0 1 30.17 60.94L38.13 38.13Z"/></svg>`;
 
 /** The context line on top, as [from, bold part, quiet part]. The last entry whose time has come is shown. */
 const captions = ({ opus, uilens, speedup, hidden }) => [
