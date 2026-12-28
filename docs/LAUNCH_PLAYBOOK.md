@@ -21,9 +21,9 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 - [x] **Add `map-booking-clean-lens` to the GitHub release.** Uploaded to `v0.1.0` alongside `map-booking-lens` and both X 2-phone MP4s.
 - [x] **Add the color-shift stress script.** `benchmarks/bench-color-shift-fallback.mjs` reproduces `12/39 → 0/39` and exits with an error if the result changes.
 - [x] **Add the MCP token script.** `benchmarks/bench-wayfare-mcp-tokens.mjs` reproduces `237` tokens per step and `1,659` per ride.
-- [ ] **Push everything the README links to:** the new benchmark scripts, `demos/rive-demo`, the `record` and `routes` commands, and `examples/recipes/playwright-auto-capture.mjs`.
+- [x] **Push everything the README links to:** pushed to `main` (`f5ac78b`) and tagged `v0.2.0` with all 9 clean root-owned lens tarballs (`ios-lens` and `rive-lens` included) and race MP4s.
 - [ ] **Publish `v0.2.0` to npm** from the release machine. Until it is live, no post may suggest a package install, and the README must keep saying "not on npm yet".
-- [ ] **Follow the README from a fresh clone,** starting with "Try a prebuilt lens in 60 seconds". Do it again with the npm packages once they are live.
+- [x] **Follow the README from a fresh clone,** starting with "Try a prebuilt lens in 60 seconds" (verified `webapp_00006.png` -> `modal_dimmed`, `suppressed_occluded: 33`, `40.4 ms` from live `v0.2.0` release). Do it again with the npm packages once they are live.
 
 ### Checklist
 
