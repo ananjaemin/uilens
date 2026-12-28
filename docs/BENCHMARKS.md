@@ -416,7 +416,7 @@ The run had `0` repeated and `0` wrong taps, and a separate final screenshot sho
 
 Every other number on this page is from the CPU, which stays the default everywhere, including the MCP server. `execution: "coreml"` in `UiLensEngine.load()`, `--execution coreml` in both CLIs, or `UILENS_EXECUTION=coreml` for the MCP server turns CoreML on.
 
-Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on an M1 Max with macOS 27.2.1, Node 24.22.1 and `onnxruntime-node` 1.31.1. CPU (4 threads) and CoreML alternate in random order over 100–120 test frames, with other apps open. Values are p50 / p95. The break-even counts loading the lens and compiling, from the median of 5 fresh processes.
+Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on an M1 Max with macOS 27.2.1, Node 24.22.1 and `onnxruntime-node` 1.31.1. CPU (4 threads) and CoreML alternate in random order for 100–120 runs over the test frames, with other apps open. Values are p50 / p95. The break-even counts loading the lens and compiling, from the median of 5 fresh processes.
 
 | Lens, canvas (H×W) | ONNX on CPU | ONNX on CoreML | Speedup (p50) | Whole `observe()`, p50 | First result | Break-even |
 |---|---:|---:|---:|---:|---:|---:|
