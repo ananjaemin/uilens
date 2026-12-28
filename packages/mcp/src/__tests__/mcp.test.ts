@@ -125,14 +125,22 @@ describe('uilens MCP server', () => {
     const coremlError = 'no available backend found';
     const load = vi.spyOn(UiLensEngine, 'load').mockResolvedValue({
       manifest,
-      observe: async () => ({ ...observation, execution: 'cpu', coremlError }),
+      observe: async () => ({
+        ...observation,
+        execution: 'coreml',
+        subLensResult: { ...observation, execution: 'cpu', coremlError },
+      }),
       close: async () => {},
     } as unknown as UiLensEngine);
     try {
       const { call } = await connect({ lensDir: '/lenses/main', execution: 'coreml', loadEngine: undefined });
       const result = await call('observe_screen', { imagePath: 'a.png' });
       expect(load).toHaveBeenCalledWith('/lenses/main', { execution: 'coreml' });
-      expect(result._meta).toMatchObject({ 'uilens/execution': 'cpu', 'uilens/coremlError': coremlError });
+      expect(result._meta).toMatchObject({
+        'uilens/execution': 'coreml',
+        'uilens/subLensExecution': 'cpu',
+        'uilens/subLensCoremlError': coremlError,
+      });
     } finally {
       load.mockRestore();
     }

@@ -50,6 +50,13 @@ async function main(argv: string[]): Promise<void> {
     throw new UsageError('--execution must be cpu or coreml');
   }
 
+  if (execution === 'coreml') {
+    // CoreML's temporary models are deleted on exit, which dying from a signal would skip.
+    for (const [signal, code] of [['SIGHUP', 129], ['SIGINT', 130], ['SIGTERM', 143]] as const) {
+      process.once(signal, () => process.exit(code));
+    }
+  }
+
   const engine = await UiLensEngine.load(values.lens, { threads, execution });
   try {
     if (command === 'bench') {
@@ -98,8 +105,11 @@ compact_tokens: ~${tokens} (${ratio.toFixed(1)}x fewer than a ~${vlmTokens}-toke
 }
 
 /** On stderr, so stdout stays the same whatever ran the model. */
-function warnCoreMlFallback({ coremlError }: ScreenObservation): void {
-  if (coremlError !== undefined) console.error(`uilens: ran on the CPU, not CoreML: ${coremlError}`);
+function warnCoreMlFallback(observation: ScreenObservation): void {
+  for (const obs of [observation, observation.subLensResult]) {
+    if (obs?.coremlError === undefined) continue;
+    console.error(`uilens: ${obs.lens.name} ran on the CPU, not CoreML: ${obs.coremlError}`);
+  }
 }
 
 function parseCliArgs(argv: string[]) {

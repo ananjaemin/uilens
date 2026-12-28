@@ -6,7 +6,6 @@ import { decodeDetections, type RawDetections } from './decode.js';
 import { readManifest } from './manifest.js';
 import { preprocessImage } from './preprocess.js';
 import type {
-  CanvasSpec,
   Execution,
   LensManifest,
   ObserveOptions,
@@ -25,8 +24,8 @@ export interface EngineOptions {
   threads?: number;
   /**
    * `cpu` (default) or `coreml`, which is faster on Apple Silicon only after dozens of frames of the
-   * same canvas size and can shift scores slightly. When CoreML cannot run, the frame uses the CPU;
-   * `ScreenObservation.execution` says what ran.
+   * same canvas size and can shift scores slightly. When CoreML is missing, reports an error or fails
+   * a check against the CPU, frames run on the CPU; `ScreenObservation.execution` says what ran.
    */
   execution?: Execution;
   /** Replaces ONNX session creation, e.g. with a mock in tests. `execution` is then ignored. */
@@ -58,7 +57,7 @@ export class UiLensEngine {
     const modelPath = path.join(dir, 'model.onnx');
     const session = await createSession(modelPath, threads);
     const useCoreMl = execution === 'coreml' && !opts.createSession;
-    const coreml = useCoreMl ? new CoreMlSessions(modelPath, threads) : null;
+    const coreml = useCoreMl ? new CoreMlSessions(modelPath, threads, session) : null;
     return new UiLensEngine(dir, manifest, session, coreml, opts);
   }
 
@@ -126,7 +125,7 @@ export class UiLensEngine {
       manifest.inputStride,
     );
     const input = new ort.Tensor('float32', data, dims);
-    const { outputs, ...run } = await this.infer(input, spec);
+    const { outputs, ...run } = await this.infer(input);
 
     const featW = spec.canvasW / manifest.outputStride;
     const featH = spec.canvasH / manifest.outputStride;
@@ -145,11 +144,11 @@ export class UiLensEngine {
     };
   }
 
-  private async infer(input: ort.Tensor, { canvasH, canvasW }: CanvasSpec): Promise<Inference> {
+  private async infer(input: ort.Tensor): Promise<Inference> {
     let coremlError: string | undefined;
     if (this.coreml) {
       try {
-        const session = await this.coreml.get(canvasH, canvasW);
+        const session = await this.coreml.get(input);
         return { ...(await timedRun(session, input)), execution: 'coreml' };
       } catch (error) {
         coremlError = error instanceof Error ? error.message : String(error);

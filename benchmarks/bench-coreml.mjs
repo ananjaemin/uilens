@@ -38,10 +38,19 @@ if (values["cold-child"]) {
   const png = readFileSync(image);
   const start = performance.now();
   const engine = await UiLensEngine.load(lens, { execution });
-  await engine.observe(png);
+  await observe(engine, execution, png);
   console.log(performance.now() - start);
   await engine.close();
   process.exit();
+}
+
+/** Observes one frame and fails if CoreML handed it to the CPU, so no number is mislabeled. */
+async function observe(engine, execution, png) {
+  const obs = await engine.observe(png);
+  for (const { lens, execution: ran, coremlError } of [obs, obs.subLensResult ?? obs]) {
+    if (ran !== execution) throw new Error(`${lens.name} ran on ${ran}, not ${execution}: ${coremlError}`);
+  }
+  return obs;
 }
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -62,16 +71,17 @@ const agreement = { total: 0, within1px: 0, sameCount: 0, sameScreenStates: 0, m
 const all = (obs) => [...obs.elements, ...obs.occludedElements];
 for (const frame of frames) {
   const png = readFileSync(frame.image);
-  const [cpu, coreml] = [await engines.cpu.observe(png), await engines.coreml.observe(png)];
-  if (coreml.execution !== "coreml") throw new Error(`${frame.id} ran on the CPU: ${coreml.coremlError}`);
+  const [cpu, coreml] = [await observe(engines.cpu, "cpu", png), await observe(engines.coreml, "coreml", png)];
   const { canvasH, canvasW } = computeDynamicCanvas(cpu.image.width, cpu.image.height, engines.cpu.manifest.maxSide, engines.cpu.manifest.inputStride);
   frame.size = `${canvasH}x${canvasW}`;
   agreement.total += Math.max(all(cpu).length, all(coreml).length);
   agreement.sameCount += all(cpu).length === all(coreml).length;
   agreement.sameScreenStates += cpu.activeScreenStates.join() === coreml.activeScreenStates.join();
+  const unmatched = new Set(all(coreml));
   for (const el of all(cpu)) {
-    const twin = all(coreml).find((other) => other.role === el.role && Math.hypot(other.center[0] - el.center[0], other.center[1] - el.center[1]) <= 1);
+    const twin = [...unmatched].find((other) => other.role === el.role && Math.hypot(other.center[0] - el.center[0], other.center[1] - el.center[1]) <= 1);
     if (!twin) continue;
+    unmatched.delete(twin);
     agreement.within1px++;
     agreement.maxScoreDiff = Math.max(agreement.maxScoreDiff, Math.abs(twin.score - el.score));
   }
@@ -100,7 +110,7 @@ if (runs > 0) {
   for (let i = -warmup; i < runs; i++) {
     for (const execution of Math.random() < 0.5 ? EXECUTIONS : EXECUTIONS.toReversed()) {
       if (gap > 0) await sleep(gap);
-      const obs = await engines[execution].observe(timed[(i + warmup) % timed.length]);
+      const obs = await observe(engines[execution], execution, timed[(i + warmup) % timed.length]);
       if (i < 0) continue;
       ort[execution].push(obs.ortLatencyMs);
       e2e[execution].push(obs.totalLatencyMs);

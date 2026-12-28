@@ -93,6 +93,8 @@ export function createUiLensServer(options: UiLensServerOptions = {}): McpServer
           'uilens/totalLatencyMs': observation.totalLatencyMs,
           'uilens/execution': observation.execution,
           'uilens/coremlError': observation.coremlError,
+          'uilens/subLensExecution': observation.subLensResult?.execution,
+          'uilens/subLensCoremlError': observation.subLensResult?.coremlError,
           'uilens/estimatedTokens': tokens,
           'uilens/typicalVlmScreenshotTokens': vlmTokens,
           'uilens/estimatedTokensSaved': savedTokens,

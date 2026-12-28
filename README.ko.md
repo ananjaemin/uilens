@@ -186,7 +186,7 @@ if (element) await page.mouse.click(...element.center);
 else console.log(reason);                                             // "missing_role:modal_close": VLM에 넘기세요
 ```
 
-기본은 CPU 실행입니다. Apple Silicon에서 같은 화면을 오래 반복해서 읽는다면 `UiLensEngine.load(dir, { execution: "coreml" })`로 모델 실행을 `3.8–5.1×` 빠르게 할 수 있습니다. 처음에 약 `0.5초`가 더 걸려 30–45프레임은 돌려야 이득입니다. [언제 쓰면 좋은지](./docs/BENCHMARKS.md#coreml)
+기본은 CPU 실행입니다. Apple Silicon에서 같은 화면을 오래 반복해서 읽는다면 `UiLensEngine.load(dir, { execution: "coreml" })`로 모델 실행을 약 `4–5×` 빠르게 할 수 있습니다. 처음에 약 `0.5초`가 더 걸려 30–41프레임은 돌려야 이득입니다. [언제 쓰면 좋은지](./docs/BENCHMARKS.md#coreml)
 
 실행 예제: [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
 

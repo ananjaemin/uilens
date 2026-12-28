@@ -54,7 +54,10 @@ export interface ScreenObservation {
   image: { width: number; height: number };
   /** Main lens `session.run` time only. */
   ortLatencyMs: number;
-  /** What ran the main lens on this frame. Absent with a custom `createSession`. */
+  /**
+   * What ran the main lens on this frame. With `coreml`, operators it does not support still run on
+   * the CPU. Absent with a custom `createSession`.
+   */
   execution?: Execution;
   /** Set when CoreML was requested but this frame ran on the CPU instead. */
   coremlError?: string;

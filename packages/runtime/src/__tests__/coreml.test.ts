@@ -1,3 +1,4 @@
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -77,8 +78,16 @@ describe('CoreML execution', () => {
   const screen = (width: number, height: number) =>
     sharp({ create: { width, height, channels: 3, background: '#fff' } }).png().toBuffer();
 
+  interface FakeCoreMl {
+    beforeCreate?: () => Promise<void> | void;
+    /** Changes the heatmap, as a broken CoreML would. */
+    distort?: (hm: Float32Array) => void;
+    /** Whether CoreML takes any operator. Default true. */
+    assigned?: boolean;
+  }
+
   /** Runs "CoreML" sessions on the CPU, so these tests behave the same on every platform. */
-  function fakeCoreMl(beforeCreate: () => Promise<void> | void = () => {}) {
+  function fakeCoreMl({ beforeCreate = () => {}, distort = () => {}, assigned = true }: FakeCoreMl = {}) {
     const sessions: { shape: unknown; run: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }[] = [];
     let attempts = 0;
     vi.spyOn(ort.InferenceSession, 'create').mockImplementation((async (
@@ -88,7 +97,21 @@ describe('CoreML execution', () => {
       if (options.executionProviders?.[0] !== 'coreml') return create(model, options);
       attempts++;
       await beforeCreate();
-      const session = await create(model, CPU);
+      const session = await create(model, { ...options, ...CPU });
+      const { run, endProfiling } = session;
+      session.run = (async (...args: Parameters<typeof run>) => {
+        const outputs = await run.apply(session, args);
+        distort(outputs.hm.data as Float32Array);
+        return outputs;
+      }) as typeof run;
+      session.endProfiling = () => {
+        endProfiling.call(session);
+        const [profile] = readdirSync(path.dirname(options.profileFilePrefix!));
+        const file = path.join(path.dirname(options.profileFilePrefix!), profile);
+        const text = readFileSync(file, 'utf8');
+        expect(text).toContain('CPUExecutionProvider');
+        if (assigned) writeFileSync(file, text.replaceAll('CPUExecutionProvider', 'CoreMLExecutionProvider'));
+      };
       const [input] = session.inputMetadata;
       sessions.push({
         shape: input.isTensor && input.shape,
@@ -136,8 +159,10 @@ describe('CoreML execution', () => {
   });
 
   it('falls back to the CPU without retrying when a session cannot be created', async () => {
-    const coreml = fakeCoreMl(() => {
-      throw new Error('no CoreML here');
+    const coreml = fakeCoreMl({
+      beforeCreate: () => {
+        throw new Error('no CoreML here');
+      },
     });
     const engine = await load();
     const image = await screen(640, 320);
@@ -148,6 +173,21 @@ describe('CoreML execution', () => {
       expect(observation.screenStateScores).toEqual(expected.screenStateScores);
     }
     expect(coreml.attempts()).toBe(1);
+  });
+
+  it.each<[string, FakeCoreMl, string]>([
+    ['takes none of the operators', { assigned: false }, 'CoreML supports none of the operators in this model'],
+    ['returns wrong values', { distort: (hm) => (hm[7] += 0.5) }, 'CoreML output "hm" does not match the CPU'],
+    ['returns NaN', { distort: (hm) => (hm[7] = NaN) }, 'CoreML output "hm" does not match the CPU'],
+  ])('uses the CPU when CoreML silently %s', async (_, fake, coremlError) => {
+    const coreml = fakeCoreMl(fake);
+    const engine = await load();
+    const image = await screen(640, 320);
+    for (let i = 0; i < 2; i++) {
+      expect(await engine.observe(image)).toMatchObject({ execution: 'cpu', coremlError });
+    }
+    expect(coreml.attempts()).toBe(1);
+    expect(coreml.sessions[0].release).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to the CPU for a frame CoreML fails to run', async () => {
@@ -163,7 +203,7 @@ describe('CoreML execution', () => {
   it('lets a frame that is still compiling finish before close releases everything', async () => {
     let finishCreate = () => {};
     const blocked = new Promise<void>((resolve) => (finishCreate = resolve));
-    const coreml = fakeCoreMl(() => blocked);
+    const coreml = fakeCoreMl({ beforeCreate: () => blocked });
     const engine = await load();
     const frame = engine.observe(await screen(640, 320));
     await vi.waitFor(() => expect(coreml.attempts()).toBe(1));
