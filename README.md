@@ -183,7 +183,7 @@ if (element) await page.mouse.click(...element.center);
 else console.log(reason);                                             // "missing_role:modal_close": ask a VLM
 ```
 
-It runs on the CPU. In long loops on Apple Silicon, `UiLensEngine.load(dir, { execution: "coreml" })` runs the model about `4–5×` faster after `0.5 s` of setup, which takes 30–41 frames to earn back. [When it helps](./docs/BENCHMARKS.md#coreml).
+It runs on the CPU. In long loops on Apple Silicon, `UiLensEngine.load(dir, { execution: "coreml" })` runs the model about `4–5×` faster after `0.5 s` of setup, which takes 31–43 frames to earn back. [When it helps](./docs/BENCHMARKS.md#coreml).
 
 Working code: [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
 

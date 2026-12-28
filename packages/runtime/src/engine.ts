@@ -6,6 +6,7 @@ import { decodeDetections, type RawDetections } from './decode.js';
 import { readManifest } from './manifest.js';
 import { preprocessImage } from './preprocess.js';
 import type {
+  CanvasSpec,
   Execution,
   LensManifest,
   ObserveOptions,
@@ -125,16 +126,8 @@ export class UiLensEngine {
       manifest.inputStride,
     );
     const input = new ort.Tensor('float32', data, dims);
-    const { outputs, ...run } = await this.infer(input);
-
-    const featW = spec.canvasW / manifest.outputStride;
-    const featH = spec.canvasH / manifest.outputStride;
-    const decoded = decodeDetections(
-      readOutputs(outputs, manifest, featW, featH),
-      manifest,
-      spec,
-      opts,
-    );
+    const { raw, ...run } = await this.infer(input, spec);
+    const decoded = decodeDetections(raw, manifest, spec, opts);
     return {
       lens: { name: manifest.name, version: manifest.version },
       image: { width: spec.origW, height: spec.origH },
@@ -144,20 +137,31 @@ export class UiLensEngine {
     };
   }
 
-  private async infer(input: ort.Tensor): Promise<Inference> {
+  private async infer(input: ort.Tensor, spec: CanvasSpec): Promise<Inference> {
     let coremlError: string | undefined;
     if (this.coreml) {
       try {
-        const session = await this.coreml.get(input);
-        return { ...(await timedRun(session, input)), execution: 'coreml' };
+        const result = await this.run(await this.coreml.get(input), input, spec);
+        if (!isFiniteOutput(result.raw)) throw new Error('CoreML returned NaN or infinite values');
+        return { ...result, execution: 'coreml' };
       } catch (error) {
         coremlError = error instanceof Error ? error.message : String(error);
       }
     }
-    const result = await timedRun(this.session, input);
+    const result = await this.run(this.session, input, spec);
     // Only the caller knows what a custom session runs on.
     if (this.opts.createSession) return result;
     return { ...result, execution: 'cpu', ...(coremlError !== undefined && { coremlError }) };
+  }
+
+  private async run(session: LensSession, input: ort.Tensor, spec: CanvasSpec): Promise<Inference> {
+    const { manifest } = this;
+    const start = performance.now();
+    const outputs = await session.run({ image: input });
+    const ortLatencyMs = performance.now() - start;
+    const featW = spec.canvasW / manifest.outputStride;
+    const featH = spec.canvasH / manifest.outputStride;
+    return { raw: readOutputs(outputs, manifest, featW, featH), ortLatencyMs };
   }
 
   private loadSubLens(rule: SubLensRule): Promise<UiLensEngine> {
@@ -174,13 +178,16 @@ export class UiLensEngine {
 }
 
 type Inference = Pick<ScreenObservation, 'ortLatencyMs' | 'execution' | 'coremlError'> & {
-  outputs: Awaited<ReturnType<LensSession['run']>>;
+  raw: RawDetections;
 };
 
-async function timedRun(session: LensSession, input: ort.Tensor): Promise<Inference> {
-  const start = performance.now();
-  const outputs = await session.run({ image: input });
-  return { outputs, ortLatencyMs: performance.now() - start };
+/** The decoder would silently drop NaN scores. NaN and infinity times zero are NaN. */
+function isFiniteOutput({ hm, wh, reg, elemState, screenState }: RawDetections): boolean {
+  let sum = 0;
+  for (const data of [hm, wh, reg, elemState, screenState]) {
+    for (let i = 0; i < data.length; i++) sum += data[i] * 0;
+  }
+  return sum === 0;
 }
 
 async function createOrtSession(modelPath: string, threads: number): Promise<LensSession> {

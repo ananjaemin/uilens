@@ -420,16 +420,16 @@ Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on an M1 Max 
 
 | Lens, canvas (H×W) | ONNX on CPU | ONNX on CoreML | Speedup (p50) | Whole `observe()`, p50 | First result | Break-even |
 |---|---:|---:|---:|---:|---:|---:|
-| `webapp-lens`, `384×640` | `20.1 / 22.7 ms` | **`3.7 / 4.5 ms`** | **`5.4×`** | `28.2 → 11.8 ms` | `62 → 531 ms` | 30 frames |
-| `map-booking-clean-lens`, `640×320` | `17.8 / 19.9 ms` | **`3.5 / 4.3 ms`** | **`5.0×`** | `24.6 → 9.9 ms` | `59 → 559 ms` | 35 frames |
-| `ios-lens`, `640×320` | `16.7 / 19.0 ms` | **`3.5 / 4.1 ms`** | **`4.8×`** | `31.6 → 18.6 ms` | `69 → 569 ms` | 39 frames |
-| `android-lens`, `640×288` | `15.4 / 17.0 ms` | **`3.5 / 4.1 ms`** | **`4.4×`** | `26.9 → 15.4 ms` | `62 → 521 ms` | 41 frames |
+| `webapp-lens`, `384×640` | `19.6 / 21.5 ms` | **`3.8 / 5.0 ms`** | **`5.1×`** | `28.0 → 11.8 ms` | `64 → 548 ms` | 31 frames |
+| `ios-lens`, `640×320` | `17.3 / 20.4 ms` | **`3.4 / 4.1 ms`** | **`5.1×`** | `30.5 → 17.4 ms` | `67 → 612 ms` | 43 frames |
+| `map-booking-clean-lens`, `640×320` | `16.9 / 20.2 ms` | **`3.5 / 4.2 ms`** | **`4.9×`** | `23.5 → 10.1 ms` | `58 → 566 ms` | 39 frames |
+| `android-lens`, `640×288` | `15.1 / 17.2 ms` | **`3.4 / 4.0 ms`** | **`4.5×`** | `26.7 → 15.3 ms` | `63 → 518 ms` | 41 frames |
 
 - **One screenshot is slower on CoreML.** It pays off in long loops: streams, large test suites, batch checks.
-- **Agents gain little.** With `1.5 s` between frames, as between MCP calls, `webapp-lens` goes from `21.9` to `8.3 ms` (`2.6×`, 12 frames each). That is about `14 ms` per call next to seconds of model time, so the MCP server does not turn it on by itself.
+- **Agents gain little.** With `1.5 s` between frames, as between MCP calls, `webapp-lens` goes from `22.0` to `7.9 ms` (`2.8×`, 12 frames each). That is about `14 ms` per call next to seconds of model time, so the MCP server does not turn it on by itself.
 - **Results are close, not identical.** On all 111 test frames of these four lenses, control F1 and center F1 did not change, and `2,208` of `2,209` detections stayed within `1 px`. Scores moved by up to `0.007`, so a control right at a threshold can flip: `Wayfare Clean` accepted `110` map pins instead of `111`, still with `0` wrong.
 - **One session per canvas size.** CoreML is only fast on fixed shapes, so each size compiles on its first frame, which blocks the event loop for about `0.5 s`. A lens compiles at most 4 sizes and runs any others on the CPU. No extra model files are needed.
-- **The first frame of each size is checked against the CPU.** CoreML can return wrong values without an error on some macOS versions ([onnxruntime#34688](https://github.com/microsoft/onnxruntime/issues/34688)). If any output is off by more than `0.1` (or `10%` for values above 1), that size stays on the CPU. Over the 111 frames the largest difference was `0.02`. The check covers one frame, so measure again after a macOS or ONNX Runtime upgrade.
+- **The first frame of each size is checked against the CPU.** CoreML can return wrong values without an error on some macOS versions ([onnxruntime#34688](https://github.com/microsoft/onnxruntime/issues/34688)). If any output is off by more than `0.1` (or `10%` for values above 1), that size stays on the CPU. Over the 111 frames the largest difference was `0.02`. Later frames are only checked for NaN and infinite values, so measure again after a macOS or ONNX Runtime upgrade.
 - **It falls back to the CPU** on Linux and Windows, or when CoreML reports an error, fails that check or takes none of the model's operators. `observation.execution` says what ran and `observation.coremlError` says why it was not CoreML. Over MCP they are `uilens/execution` and `uilens/coremlError` in `_meta`. A few operators (`ReduceMax`, `Concat`, `Softplus`) always run on the CPU, and a crash or hang inside CoreML cannot be caught.
 - **Intel Macs cannot run `uilens` at all**, on either setting: `onnxruntime-node` 1.31.1 ships no x64 macOS binary.
 - **Close the engine.** CoreML keeps about `12 MB` per session in the temp directory. `close()` and a normal process exit delete it. A process killed by a signal leaves it behind unless you handle the signal, as both CLIs do for `SIGINT`, `SIGTERM` and `SIGHUP`.

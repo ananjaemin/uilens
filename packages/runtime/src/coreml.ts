@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import * as ort from 'onnxruntime-node';
@@ -63,7 +64,15 @@ async function createCoreMlSession(
 ): Promise<ort.InferenceSession> {
   const [, , height, width] = input.dims;
   const model = fixInputSize(await readFile(modelPath), height, width);
-  const profileDir = await mkdtemp(path.join(tmpdir(), 'uilens-coreml-'));
+  const profileDir = mkdtempSync(path.join(tmpdir(), 'uilens-coreml-'));
+  const removeProfile = () => {
+    try {
+      rmSync(profileDir, { recursive: true, force: true });
+    } catch {
+      // A leftover temporary file is no reason to give up a working session.
+    }
+  };
+  process.once('exit', removeProfile);
   let session: ort.InferenceSession | undefined;
   try {
     session = await ort.InferenceSession.create(model, {
@@ -84,7 +93,8 @@ async function createCoreMlSession(
     if (session) await releaseSession(session);
     throw error;
   } finally {
-    await rm(profileDir, { recursive: true, force: true });
+    process.off('exit', removeProfile);
+    removeProfile();
   }
 }
 

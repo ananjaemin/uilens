@@ -47,7 +47,8 @@ if (values["cold-child"]) {
 /** Observes one frame and fails if CoreML handed it to the CPU, so no number is mislabeled. */
 async function observe(engine, execution, png) {
   const obs = await engine.observe(png);
-  for (const { lens, execution: ran, coremlError } of [obs, obs.subLensResult ?? obs]) {
+  if (obs.subLensError) throw new Error(`Sub-lens failed: ${obs.subLensError}`);
+  for (const { lens, execution: ran, coremlError } of [obs, obs.subLensResult].filter(Boolean)) {
     if (ran !== execution) throw new Error(`${lens.name} ran on ${ran}, not ${execution}: ${coremlError}`);
   }
   return obs;

@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -16,6 +16,8 @@ const create = ort.InferenceSession.create.bind(ort.InferenceSession) as (
   model: string | Uint8Array,
   options: ort.InferenceSession.SessionOptions,
 ) => Promise<ort.InferenceSession>;
+
+const values = (tensor: ort.Tensor) => tensor.data as Float32Array;
 
 describe('fixInputSize', () => {
   it('pins the input shape and changes nothing else', async () => {
@@ -80,8 +82,8 @@ describe('CoreML execution', () => {
 
   interface FakeCoreMl {
     beforeCreate?: () => Promise<void> | void;
-    /** Changes the heatmap, as a broken CoreML would. */
-    distort?: (hm: Float32Array) => void;
+    /** Changes the outputs of a session's nth run, as a broken CoreML would. Run 0 is its check. */
+    distort?: (outputs: Record<string, ort.Tensor>, run: number) => void;
     /** Whether CoreML takes any operator. Default true. */
     assigned?: boolean;
   }
@@ -99,9 +101,10 @@ describe('CoreML execution', () => {
       await beforeCreate();
       const session = await create(model, { ...options, ...CPU });
       const { run, endProfiling } = session;
+      let runs = 0;
       session.run = (async (...args: Parameters<typeof run>) => {
-        const outputs = await run.apply(session, args);
-        distort(outputs.hm.data as Float32Array);
+        const outputs = { ...(await run.apply(session, args)) };
+        distort(outputs as Record<string, ort.Tensor>, runs++);
         return outputs;
       }) as typeof run;
       session.endProfiling = () => {
@@ -177,8 +180,8 @@ describe('CoreML execution', () => {
 
   it.each<[string, FakeCoreMl, string]>([
     ['takes none of the operators', { assigned: false }, 'CoreML supports none of the operators in this model'],
-    ['returns wrong values', { distort: (hm) => (hm[7] += 0.5) }, 'CoreML output "hm" does not match the CPU'],
-    ['returns NaN', { distort: (hm) => (hm[7] = NaN) }, 'CoreML output "hm" does not match the CPU'],
+    ['returns wrong values', { distort: ({ hm }) => (values(hm)[7] += 0.5) }, 'CoreML output "hm" does not match the CPU'],
+    ['returns NaN', { distort: ({ hm }) => (values(hm)[7] = NaN) }, 'CoreML output "hm" does not match the CPU'],
   ])('uses the CPU when CoreML silently %s', async (_, fake, coremlError) => {
     const coreml = fakeCoreMl(fake);
     const engine = await load();
@@ -198,6 +201,46 @@ describe('CoreML execution', () => {
     coreml.sessions[0].run.mockRejectedValueOnce(new Error('prediction failed'));
     expect(await engine.observe(image)).toMatchObject({ execution: 'cpu', coremlError: 'prediction failed' });
     expect((await engine.observe(image)).execution).toBe('coreml');
+  });
+
+  it.each<[string, (outputs: Record<string, ort.Tensor>) => void, RegExp]>([
+    ['NaN', ({ hm }) => (values(hm)[7] = NaN), /NaN or infinite/],
+    ['infinity', ({ wh }) => (values(wh)[7] = -Infinity), /NaN or infinite/],
+    ['another shape', (outputs) => (outputs.hm = outputs.elem_state), /"hm" has shape/],
+  ])('falls back to the CPU for a later frame that comes back with %s', async (_, distort, message) => {
+    fakeCoreMl({ distort: (outputs, run) => run === 2 && distort(outputs) });
+    const engine = await load();
+    const image = await screen(640, 320);
+    expect((await engine.observe(image)).execution).toBe('coreml');
+    const expected = await (await load({ execution: 'cpu' })).observe(image);
+    const observation = await engine.observe(image);
+    expect(observation).toMatchObject({ execution: 'cpu', coremlError: expect.stringMatching(message) });
+    expect(observation.screenStateScores).toEqual(expected.screenStateScores);
+    expect((await engine.observe(image)).execution).toBe('coreml');
+  });
+
+  it('removes the profile of a session that is still compiling when the process exits', async () => {
+    let finishCreate = () => {};
+    const blocked = new Promise<void>((resolve) => (finishCreate = resolve));
+    const before = process.listeners('exit');
+    const coreml = fakeCoreMl({ beforeCreate: () => blocked });
+    const engine = await load();
+    const frame = engine.observe(await screen(640, 320));
+    await vi.waitFor(() => expect(coreml.attempts()).toBe(1));
+
+    const { profileFilePrefix } = vi.mocked(ort.InferenceSession.create).mock.lastCall![1] as {
+      profileFilePrefix: string;
+    };
+    const profileDir = path.dirname(profileFilePrefix);
+    expect(existsSync(profileDir)).toBe(true);
+    for (const listener of process.listeners('exit')) if (!before.includes(listener)) listener(0);
+    expect(existsSync(profileDir)).toBe(false);
+
+    finishCreate();
+    // The profile is gone, so this frame falls back; nothing may be left behind.
+    await frame;
+    await engine.close();
+    expect(process.listeners('exit')).toEqual(before);
   });
 
   it('lets a frame that is still compiling finish before close releases everything', async () => {

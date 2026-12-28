@@ -64,7 +64,7 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     const observation = await engine.observe(imagePath, { threshold });
-    warnCoreMlFallback(observation);
+    for (const warning of coreMlFallbacks(observation)) console.error(warning);
     console.log(
       format === 'json'
         ? formatJson(observation)
@@ -86,14 +86,17 @@ async function bench(
   const totalMs: number[] = [];
   let summary = '';
   const executions = new Set<string>();
+  const warnings = new Set<string>();
   for (let i = 0; i < opts.runs; i++) {
     const observation = await engine.observe(image, { threshold });
     ortMs.push(observation.ortLatencyMs);
     totalMs.push(observation.totalLatencyMs);
     summary = formatCompactSummary(observation);
-    executions.add(observation.execution ?? 'unknown');
-    if (i === 0) warnCoreMlFallback(observation);
+    executions.add(observation.execution!);
+    if (observation.subLensResult) executions.add(observation.subLensResult.execution!);
+    for (const warning of coreMlFallbacks(observation)) warnings.add(warning);
   }
+  for (const warning of warnings) console.error(warning);
   const { tokens, vlmTokens, ratio } = compareToVlmScreenshot(summary);
   const { name, version } = engine.manifest;
   console.log(`lens: ${name}@${version}
@@ -104,12 +107,13 @@ e2e_ms: median ${percentile(totalMs, 50)}, p95 ${percentile(totalMs, 95)}
 compact_tokens: ~${tokens} (${ratio.toFixed(1)}x fewer than a ~${vlmTokens}-token screenshot)`);
 }
 
-/** On stderr, so stdout stays the same whatever ran the model. */
-function warnCoreMlFallback(observation: ScreenObservation): void {
-  for (const obs of [observation, observation.subLensResult]) {
-    if (obs?.coremlError === undefined) continue;
-    console.error(`uilens: ${obs.lens.name} ran on the CPU, not CoreML: ${obs.coremlError}`);
-  }
+/** Warnings for stderr, so stdout stays the same whatever ran the model. */
+function coreMlFallbacks(observation: ScreenObservation): string[] {
+  return [observation, observation.subLensResult].flatMap((obs) =>
+    obs?.coremlError === undefined
+      ? []
+      : [`uilens: ${obs.lens.name} ran on the CPU, not CoreML: ${obs.coremlError}`],
+  );
 }
 
 function parseCliArgs(argv: string[]) {
