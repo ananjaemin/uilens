@@ -10,6 +10,41 @@ export async function withBrowser<T>(run: (browser: Browser) => Promise<T>): Pro
   }
 }
 
+/** Sizes and colour schemes for pages that are captured without a script of their own. */
+export const PAGE_VARIANTS: readonly { colorScheme: "light" | "dark"; viewport: Viewport }[] = (["light", "dark"] as const).flatMap((colorScheme) => [
+  { colorScheme, viewport: { width: 1280, height: 720 } },
+  { colorScheme, viewport: { width: 1024, height: 640 } },
+  { colorScheme, viewport: { width: 390, height: 844 } },
+]);
+
+export function httpUrl(value: string, base?: URL): URL {
+  let url: URL;
+  try {
+    url = new URL(value, base);
+  } catch {
+    throw new Error(`"${value}" is not a valid URL`);
+  }
+  if (!/^https?:$/.test(url.protocol)) throw new Error(`Only http and https URLs are supported, got ${url.protocol}`);
+  return url;
+}
+
+/** Open a page that has no ready signal and wait until it looks loaded. */
+export async function openPublicPage(page: Page, url: URL): Promise<void> {
+  const response = await page.goto(url.href, { waitUntil: "load", timeout: 45_000 });
+  if (response && !response.ok()) throw new Error(`${url.href} returned HTTP ${response.status()}`);
+  // Pages with polling or sockets never go idle, so this wait is best effort.
+  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+}
+
+/** Scroll the document to `top` and wait for it to repaint. */
+export async function scrollPage(page: Page, top: number): Promise<void> {
+  await page.evaluate((y) => window.scrollTo({ top: y, behavior: "instant" }), top);
+  await page.waitForTimeout(150);
+}
+
+export const maxPageScroll = (page: Page): Promise<number> =>
+  page.evaluate(() => Math.max(0, document.documentElement.scrollHeight - innerHeight));
+
 /** A demo page that turns any script error into a failed capture. */
 export async function openDemoPage(browser: Browser): Promise<{ page: Page; load(url: URL, viewport: Viewport): Promise<void> }> {
   const page = await browser.newPage({ deviceScaleFactor: 1 });

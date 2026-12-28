@@ -1,0 +1,45 @@
+import { describe, expect, it } from "vitest";
+import { parseCli } from "../cli.js";
+
+const parse = (line: string) => parseCli(line.split(" "));
+
+describe("parseCli", () => {
+  it("reads the routes options", () => {
+    expect(parse("routes --url http://localhost:3000 --routes /,/settings,,/billing --out data/app --count 30 --overwrite")).toMatchObject({
+      name: "routes",
+      options: { url: "http://localhost:3000", routes: ["/", "/settings", "/billing"], out: "data/app", count: 30, overwrite: true },
+    });
+    expect(parse("routes --routes-file routes.txt --storybook http://localhost:6006")).toMatchObject({
+      options: { routesFile: "routes.txt", storybook: "http://localhost:6006", out: "data/routes", count: 120, overwrite: false },
+    });
+  });
+
+  it("reads the record options", () => {
+    expect(parse("record --url http://localhost:3000 --viewport 390x844")).toMatchObject({
+      name: "record", options: { url: "http://localhost:3000", viewport: { width: 390, height: 844 }, out: "data/record", count: 60 },
+    });
+    expect(parse("record --url http://localhost:3000")!.options.viewport).toBeUndefined();
+  });
+
+  it("keeps the defaults of the other commands", () => {
+    expect(parse("generic --url http://localhost")).toMatchObject({ options: { count: 24, seedStart: 0, explore: true } });
+    expect(parse("webapp --seed-start 10")).toMatchObject({ options: { count: 600, seedStart: 10 } });
+    expect(parse("--help")).toBeNull();
+  });
+
+  it.each([
+    ["routes", /routes needs --routes, --routes-file or --storybook/],
+    ["routes --url http://localhost", /--url needs --routes or --routes-file/],
+    ["routes --url http://localhost --routes ,", /at least one path/],
+    ["routes --storybook http://localhost --seed-start 1", /--seed-start does not apply to routes/],
+    ["routes --routes / --count 0", /--count must be a whole number/],
+    ["routes --routes / --viewport 1280x720", /--viewport only applies to record/],
+    ["record", /record needs --url/],
+    ["record --url http://localhost --viewport 000x600", /--viewport must look like 1280x720/],
+    ["record --url http://localhost --viewport big", /--viewport must look like 1280x720/],
+    ["record --url http://localhost --routes /", /only apply to routes/],
+    ["generic --storybook http://localhost", /only apply to routes/],
+    ["record --url http://localhost --explore", /only apply to android and ios/],
+    ["nothing", /Expected one command: .*routes, record/],
+  ])("rejects %s", (line, message) => expect(() => parse(line)).toThrow(message));
+});

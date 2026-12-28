@@ -20,6 +20,11 @@ export interface FrameInput extends PageGroundTruth {
   meta?: FrameMeta;
 }
 
+/** Validate before creating or replacing any dataset files. */
+export function validatePrefix(prefix: string): void {
+  if (!/^\w[\w-]*$/.test(prefix)) throw new Error(`prefix "${prefix}" may only contain letters, digits, "_" and "-"`);
+}
+
 /** Writes images as they arrive and `dataset.jsonl` once, when the run is complete. */
 export class DatasetWriter {
   private readonly frames: DatasetFrame[] = [];
@@ -32,6 +37,7 @@ export class DatasetWriter {
   ) {}
 
   static async create(out: string, prefix: string, roles: readonly string[], overwrite = false): Promise<DatasetWriter> {
+    validatePrefix(prefix);
     const root = resolve(out);
     const images = join(root, "images");
     const manifest = join(root, "dataset.jsonl");

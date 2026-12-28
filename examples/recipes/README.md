@@ -32,7 +32,7 @@ Two limits to plan for:
 
 ## Recipes
 
-Build the packages and compile the demo lenses first (see the [main README](../../README.md#quick-start)). Run the commands below from the repo root.
+Build the packages first, then download or compile the demo lenses (see the [main README](../../README.md#quick-start)). Run the commands below from the repo root.
 
 ### Playwright: [`playwright-hybrid.mjs`](./playwright-hybrid.mjs)
 
@@ -40,6 +40,23 @@ Clicks through the DOM, then asserts `modal_dimmed`, `toast_visible` and `suppre
 
 ```bash
 node examples/recipes/playwright-hybrid.mjs
+```
+
+### Capture from Playwright: [`playwright-auto-capture.mjs`](./playwright-auto-capture.mjs)
+
+Turns a Playwright flow you already have into a labeled dataset. The test body stays the same: create a collector, `attach(page)`, then `finish()`. The recipe runs on the `PulseBoard` demo and needs no lens.
+
+```bash
+node examples/recipes/playwright-auto-capture.mjs data/playwright
+```
+
+It captures after page loads, clicks, changed form fields, Enter and Escape, and keeps the frames of one screen in the same split. Call `collector.capture(page)` for a state you cannot miss. In a `@playwright/test` file, use `--workers=1 --retries=0` and `slowMo: 400`; the comments at the top of the recipe show the setup.
+
+No tests yet? `record` captures while you click around, and `routes` covers a list of routes or a Storybook:
+
+```bash
+node packages/capture/dist/cli.js record --url http://localhost:3000 --out data/my-app
+node packages/capture/dist/cli.js routes --storybook http://localhost:6006 --out data/my-app
 ```
 
 ### Mobile: [`agent-device-loop.sh`](./agent-device-loop.sh)

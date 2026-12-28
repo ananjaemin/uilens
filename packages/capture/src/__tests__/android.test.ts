@@ -278,7 +278,7 @@ describe("captureAndroid", () => {
       ]);
     }
     const splitsOf = new Map<string, Set<string>>();
-    for (const { meta, split } of frames) splitsOf.set(meta!.title, (splitsOf.get(meta!.title) ?? new Set()).add(split));
+    for (const { meta, split } of frames) splitsOf.set(meta!.title!, (splitsOf.get(meta!.title!) ?? new Set()).add(split));
     for (const [title, splits] of splitsOf) expect(splits.size, title).toBe(1);
 
     const dialog = frames.find(({ screen_states }) => screen_states.includes("modal_dimmed"))!;
