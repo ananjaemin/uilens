@@ -22,8 +22,8 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 - [x] **Add the color-shift stress script.** `benchmarks/bench-color-shift-fallback.mjs` reproduces `12/39 → 0/39` and exits with an error if the result changes.
 - [x] **Add the MCP token script.** `benchmarks/bench-wayfare-mcp-tokens.mjs` reproduces `237` tokens per step and `1,659` per ride.
 - [x] **Push everything the README links to:** pushed to `main` (`f5ac78b`) and tagged `v0.2.0` with all 9 clean root-owned lens tarballs (`ios-lens` and `rive-lens` included) and race MP4s.
-- [ ] **Publish `v0.2.0` to npm** from the release machine. Until it is live, no post may suggest a package install, and the README must keep saying "not on npm yet".
-- [x] **Follow the README from a fresh clone,** starting with "Try a prebuilt lens in 60 seconds" (verified `webapp_00006.png` -> `modal_dimmed`, `suppressed_occluded: 33`, `40.4 ms` from live `v0.2.0` release). Do it again with the npm packages once they are live.
+- [x] **Publish `v0.2.0` to npm** (`@uilens/runtime@0.2.0`, `@uilens/mcp@0.2.0`, `@uilens/capture@0.2.0` all live under `@uilens`, verified via anonymous public `npm install` + CLI execution).
+- [x] **Follow the README from a fresh clone and from npm,** starting with "Try a prebuilt lens in 60 seconds" (verified both fresh clone `webapp_00006.png` -> `modal_dimmed`, `suppressed_occluded: 33`, `40.4 ms` and anonymous `npm install @uilens/runtime@0.2.0 @uilens/mcp@0.2.0 @uilens/capture@0.2.0` + `uilens observe`).
 
 ### Checklist
 

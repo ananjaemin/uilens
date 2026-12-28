@@ -146,32 +146,32 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 
 ## 빠른 시작
 
-Node 20 이상과 `pnpm`이 필요합니다. 아직 npm에 배포하지 않았으므로 저장소를 클론해서 실행하세요.
+Node 20 이상이 필요합니다. npm에서 패키지를 설치하거나(`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`) `npx`로 바로 실행할 수 있습니다.
 
 ```bash
-git clone https://github.com/ananjaemin/uilens.git && cd uilens
-pnpm install && pnpm build
-pnpm --filter @uilens/capture exec playwright install chromium
+npm install @uilens/runtime @uilens/capture
+npx playwright install chromium   # 웹 캡처에 필요
 ```
 
 ### 0. 미리 학습된 렌즈를 60초 만에 써 보기
 
-Python도 학습도 필요 없습니다. [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 `PulseBoard` 렌즈를 받고, 데모 스크린샷을 몇 장 찍어 모달이 열린 화면을 읽어 보세요.
+Python도, 클론도, 학습도 필요 없습니다. [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 `PulseBoard` 렌즈를 받아 스크린샷을 바로 읽어 보세요.
 
 ```bash
 mkdir -p runs && curl -L https://github.com/ananjaemin/uilens/releases/download/v0.2.0/webapp-lens.tar.gz | tar xz -C runs
-node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009
-node packages/runtime/dist/cli.js observe data/try/images/webapp_00006.png --lens runs/webapp-lens --no-boxes
+npx -y @uilens/runtime observe path/to/screenshot.png --lens runs/webapp-lens --no-boxes
 ```
+
+<sub>`PulseBoard` 모달 데모 스크린샷으로 바로 해 보고 싶다면 이 저장소를 클론해 `pnpm install && pnpm build` 후 `node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009`를 실행하고 `data/try/images/webapp_00006.png`를 읽어 보세요.</sub>
 
 ### 1. 에이전트에 연결
 
-아래 내용을 `.mcp.json`(Claude Code), `.cursor/mcp.json`(Cursor) 또는 Codex 설정에 추가하세요. 클라이언트가 다른 폴더에서 서버를 띄운다면 절대 경로를 쓰세요. `runs/my-lens`는 2단계에서 만들어집니다. 그전에는 `runs/webapp-lens`로 데모를 읽어 볼 수 있습니다.
+아래 내용을 `.mcp.json`(Claude Code), `.cursor/mcp.json`(Cursor) 또는 Codex 설정에 추가하세요. `runs/my-lens`는 2단계에서 만들어지며, 그전에는 `runs/webapp-lens`로 데모를 읽어 볼 수 있습니다.
 
 ```json
 {
   "mcpServers": {
-    "uilens": { "command": "node", "args": ["packages/mcp/dist/index.js", "--lens", "runs/my-lens"] }
+    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "runs/my-lens"] }
   }
 }
 ```
@@ -185,7 +185,7 @@ node packages/runtime/dist/cli.js observe data/try/images/webapp_00006.png --len
 3. **라우트가 많거나 Storybook, 모바일 앱이라면:** `routes`는 모든 페이지를 열고 스크롤하지만 클릭은 하지 않습니다. 모달은 1번이나 2번으로 캡처하세요. `ios`에는 Xcode, 부팅된 시뮬레이터, `agent-device`가 필요합니다.
 
 ```js
-import { createPlaywrightCollector } from "./packages/capture/dist/index.js";
+import { createPlaywrightCollector } from "@uilens/capture";
 const collector = createPlaywrightCollector({ out: "data/my-app" });   // 방법 1
 collector.attach(page);                                                // 페이지 로드, 클릭, 폼 변경을 캡처
 // ...기존 테스트 그대로...
@@ -193,21 +193,23 @@ await collector.finish();                                              // data/m
 ```
 
 ```bash
-node packages/capture/dist/cli.js record --url http://localhost:3000 --out data/my-app                          # 방법 2
-node packages/capture/dist/cli.js routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # 방법 3: 웹 라우트
-node packages/capture/dist/cli.js routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
-node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60                # Android
-node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
+npx -y @uilens/capture record --url http://localhost:3000 --out data/my-app                          # 방법 2
+npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # 방법 3: 웹 라우트
+npx -y @uilens/capture routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
+npx -y @uilens/capture android --package com.example.app --out data/my-app --count 60                # Android
+npx -y @uilens/capture ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
 
-# MPS, CUDA, CPU 중 하나로 컴파일. uv(docs.astral.sh/uv) 필요. <canvas>, Rive, Android, iOS에는 --no-rare-aug를 추가하세요.
+# 이 저장소의 trainer/로 MPS, CUDA, CPU 중 하나에서 컴파일 (uv 필요: docs.astral.sh/uv).
+# <canvas>, Rive, Android, iOS에는 --no-rare-aug를 추가하세요.
+git clone https://github.com/ananjaemin/uilens.git && cd uilens
 uv sync --project trainer --python 3.12
-uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+uv run --project trainer python -m uilens_trainer.train --dataset /path/to/data/my-app --out runs/my-lens --preset webapp
 ```
 
 ### 3. 내 루프에서 사용
 
 ```js
-import { UiLensEngine, selectTarget } from "./packages/runtime/dist/index.js";
+import { UiLensEngine, selectTarget } from "@uilens/runtime";
 
 const lens = await UiLensEngine.load("runs/my-lens");                 // 한 번만 로드해 매 스텝 재사용
 const role = "modal_close";

@@ -146,32 +146,32 @@ Every control in this demo is a real `@rive-app/canvas` state machine. Results o
 
 ## Quickstart
 
-You need Node 20+ and `pnpm`. The packages are not on npm yet, so run from a clone.
+You need Node 20+. Install the packages from npm (`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`), or run them directly with `npx`:
 
 ```bash
-git clone https://github.com/ananjaemin/uilens.git && cd uilens
-pnpm install && pnpm build
-pnpm --filter @uilens/capture exec playwright install chromium
+npm install @uilens/runtime @uilens/capture
+npx playwright install chromium   # needed for web capture
 ```
 
 ### 0. Try a prebuilt lens in 60 seconds
 
-No Python and no training. Download the `PulseBoard` lens from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0), take a few demo screenshots, and read one with an open modal:
+No Python, no clone, and no training. Download the `PulseBoard` lens from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0) and read any screenshot locally:
 
 ```bash
 mkdir -p runs && curl -L https://github.com/ananjaemin/uilens/releases/download/v0.2.0/webapp-lens.tar.gz | tar xz -C runs
-node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009
-node packages/runtime/dist/cli.js observe data/try/images/webapp_00006.png --lens runs/webapp-lens --no-boxes
+npx -y @uilens/runtime observe path/to/screenshot.png --lens runs/webapp-lens --no-boxes
 ```
+
+<sub>Want the matching `PulseBoard` modal screenshot first? Clone this repo, run `pnpm install && pnpm build`, then `node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009` and observe `data/try/images/webapp_00006.png`.</sub>
 
 ### 1. Connect your agent
 
-Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex equivalent. Use absolute paths if your client starts servers elsewhere. Step 2 creates `runs/my-lens`. Until then, `runs/webapp-lens` works on the demo.
+Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex equivalent. Step 2 creates `runs/my-lens`; until then, `runs/webapp-lens` works on the demo.
 
 ```json
 {
   "mcpServers": {
-    "uilens": { "command": "node", "args": ["packages/mcp/dist/index.js", "--lens", "runs/my-lens"] }
+    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "runs/my-lens"] }
   }
 }
 ```
@@ -185,7 +185,7 @@ Pick the capture path that fits. Each one writes its own labels.
 3. **You have many routes, a Storybook or a mobile app:** `routes` loads and scrolls every page but never clicks, so capture modals with path 1 or 2. `ios` needs Xcode, a booted simulator and `agent-device`.
 
 ```js
-import { createPlaywrightCollector } from "./packages/capture/dist/index.js";
+import { createPlaywrightCollector } from "@uilens/capture";
 const collector = createPlaywrightCollector({ out: "data/my-app" });   // path 1
 collector.attach(page);                                                // captures page loads, clicks and form changes
 // ...your existing test, unchanged...
@@ -193,21 +193,23 @@ await collector.finish();                                              // writes
 ```
 
 ```bash
-node packages/capture/dist/cli.js record --url http://localhost:3000 --out data/my-app                          # path 2
-node packages/capture/dist/cli.js routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # path 3: web routes
-node packages/capture/dist/cli.js routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
-node packages/capture/dist/cli.js android --package com.example.app --out data/my-app --count 60                # Android
-node packages/capture/dist/cli.js ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
+npx -y @uilens/capture record --url http://localhost:3000 --out data/my-app                          # path 2
+npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # path 3: web routes
+npx -y @uilens/capture routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
+npx -y @uilens/capture android --package com.example.app --out data/my-app --count 60                # Android
+npx -y @uilens/capture ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
 
-# Compile on MPS, CUDA or CPU. Needs uv (docs.astral.sh/uv). Add --no-rare-aug for <canvas>, Rive, Android and iOS.
+# Compile on MPS, CUDA or CPU using trainer/ from this repo (needs uv: docs.astral.sh/uv).
+# Add --no-rare-aug for <canvas>, Rive, Android and iOS.
+git clone https://github.com/ananjaemin/uilens.git && cd uilens
 uv sync --project trainer --python 3.12
-uv run --project trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+uv run --project trainer python -m uilens_trainer.train --dataset /path/to/data/my-app --out runs/my-lens --preset webapp
 ```
 
 ### 3. Use it in your loop
 
 ```js
-import { UiLensEngine, selectTarget } from "./packages/runtime/dist/index.js";
+import { UiLensEngine, selectTarget } from "@uilens/runtime";
 
 const lens = await UiLensEngine.load("runs/my-lens");                 // load once, reuse every step
 const role = "modal_close";
