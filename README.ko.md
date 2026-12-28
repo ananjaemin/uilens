@@ -12,7 +12,7 @@
 <a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, iOS, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20iOS%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
 
-[빠른 시작](#quickstart) · [벤치마크](#live-benchmarks) · [수동 라벨링 0건](#zero-hand-labeling) · [모바일](#mobile) · [아키텍처](#architecture) · [전체 벤치마크](./docs/BENCHMARKS.md) · [English](./README.md)
+[데모 영상](#demo-video) · [빠른 시작](#quickstart) · [벤치마크](#live-benchmarks) · [수동 라벨링 0건](#zero-hand-labeling) · [모바일](#mobile) · [아키텍처](#architecture) · [전체 벤치마크](./docs/BENCHMARKS.md) · [English](./README.md)
 
 </div>
 
@@ -123,7 +123,11 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 - <a id="needs-fallback"></a>**추측하지 않고 멈춥니다.** 가이드 모드의 강조색을 학습하지 않은 파란색으로 바꿔 봤습니다(`#F59E0B → #0B9EF5`). `needsFallback` 검사와 `selectTarget()`을 쓰자 조용히 잘못 누르는 탭이 줄었습니다(**`12/39` → `0/39`**). 나머지는 정답 `27`, 안전한 폴백 `12`입니다. 초록, 마젠타, 회색에서도 잘못된 탭은 `0`회였습니다.
 - **학습은 `111초`** 걸렸습니다. Apple Silicon MPS에서 `360`장으로 학습했습니다(검증 F1 `0.993`, 테스트 F1 `0.991`).
 
-[Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 [2-phone 레이스 영상](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-16x9.mp4)을 볼 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.
+<a id="demo-video"></a>
+
+https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+
+<sub>`Wayfare Clean`, 시드 `50001` (양쪽 모두 1배속 실행 후 `uilens`만 0.25배속 슬로우 리플레이, 사운드 포함). 원본 MP4는 [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 받을 수 있습니다. [전체 벤치마크](./docs/BENCHMARKS.md)(영문)에는 [`OpticFlow`와 `NodeTrail`](./docs/BENCHMARKS.md#opticflow), Android 16 라이브로 측정한 [가이드 모드 `Wayfare`와 `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare)도 있습니다.</sub>
 
 <a id="rive"></a>
 

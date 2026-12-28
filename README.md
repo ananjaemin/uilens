@@ -12,7 +12,7 @@
 <a href="#zero-hand-labeling"><img alt="Surfaces: Web, Canvas, iOS, Android" src="https://img.shields.io/badge/Surfaces-Web%20%C2%B7%20Canvas%20%C2%B7%20iOS%20%C2%B7%20Android-F59E0B?style=flat-square&labelColor=18181B"></a>
 <a href="#quickstart"><img alt="Protocol: MCP Ready" src="https://img.shields.io/badge/Protocol-MCP%20Ready-F59E0B?style=flat-square&labelColor=18181B"></a>
 
-[Quickstart](#quickstart) · [Benchmarks](#live-benchmarks) · [Zero-Hand-Labeling](#zero-hand-labeling) · [Mobile](#mobile) · [Architecture](#architecture) · [Full Benchmarks](./docs/BENCHMARKS.md) · [한국어](./README.ko.md)
+[Demo Video](#demo-video) · [Quickstart](#quickstart) · [Benchmarks](#live-benchmarks) · [Zero-Hand-Labeling](#zero-hand-labeling) · [Mobile](#mobile) · [Architecture](#architecture) · [Full Benchmarks](./docs/BENCHMARKS.md) · [한국어](./README.ko.md)
 
 </div>
 
@@ -123,7 +123,11 @@ The color filter is a control check: it scores `39/39` on guided mode, where the
 - <a id="needs-fallback"></a>**It stops instead of guessing.** We repainted the guided highlight from amber to blue (`#F59E0B → #0B9EF5`), a color it never trained on. With `needsFallback` checks and `selectTarget()`, silent wrong taps fell from **`12/39` to `0/39`**: `27` hits, `12` safe fallbacks. Green, magenta and gray also gave `0` wrong taps.
 - **Training took `111 s`** on Apple Silicon MPS, from `360` frames (validation F1 `0.993`, test F1 `0.991`).
 
-Watch the [two-phone race](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-16x9.mp4) from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.
+<a id="demo-video"></a>
+
+https://github.com/user-attachments/assets/9f47b0ac-6d7e-4738-8309-cc1ed34a57e4
+
+<sub>`Wayfare Clean`, seed `50001` (both phones at 1×, followed by a labeled `0.25×` replay of `uilens`; sound on). Download the MP4 from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0). The [full benchmarks](./docs/BENCHMARKS.md) add [`OpticFlow` and `NodeTrail`](./docs/BENCHMARKS.md#opticflow), plus [guided `Wayfare` and `PulseFlow Mobile`](./docs/BENCHMARKS.md#guided-wayfare) live on Android 16.</sub>
 
 <a id="rive"></a>
 
