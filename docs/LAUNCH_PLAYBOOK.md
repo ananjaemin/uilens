@@ -246,7 +246,7 @@ One subreddit per day, with a post written for that community. Say you are the a
 
 ### 2순위: Threads와 LinkedIn
 
-- 영상: `node benchmarks/record-x-2phone.mjs --lang ko`로 렌더링한 한국어 자막 버전(`runs/x-wayfare-2phone-4x5-ko.mp4`, `16x9-ko.mp4`)을 사용합니다.
+- 영상: 영문 원본 `runs/x-wayfare-2phone-4x5.mp4`를 그대로 사용하고, 포스트 본문만 한국어로 작성합니다.
 - **Threads:** 두세 문장과 영상. "AI가 지도 위 버튼을 못 누르는 이유"처럼 상황으로 시작합니다.
 - **LinkedIn:** 색상 필터에 진 첫 벤치마크를 어떻게 고쳤는지 씁니다. 숫자 자랑보다 과정이 읽힙니다.
 - 둘 다 완주율 `19/45`를 함께 적습니다.
@@ -264,7 +264,7 @@ D0 is a Monday. All times are KST.
 
 | Day | 🇺🇸 US / Global | 🇰🇷 Korea |
 |---|---|---|
-| D-3 to D-1 | Clear every blocker. Message `@thymikee`. | Make the Korean-subtitle video |
+| D-3 to D-1 | Clear every blocker. Message `@thymikee`. | Prepare Korean copy (reuse English 4:5 video) |
 | **D0 Mon** | `09:00` Show HN. `23:00` X thread with the 16:9 video. | – |
 | D1 Tue | Answer comments. Post in `r/computervision`. | – |
 | **D2 Wed** | Fix what people reported | GeekNews `Show GN` in the morning |
