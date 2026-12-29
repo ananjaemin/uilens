@@ -30,7 +30,8 @@ Record them first with benchmarks/bench-vlm-map-booking-clean.mjs.
 
 Options:
   --format <name>   16x9 (1920x1080), 4x5 (1080x1350) or all (default: all)
-  --out <file>      default: runs/x-wayfare-2phone-<format>.mp4. Needs one --format.
+  --lang <code>     en or ko (default: en)
+  --out <file>      default: runs/x-wayfare-2phone-<format>[-ko].mp4. Needs one --format.
   --no-audio        leave the soundtrack out
   --still <s>       write one PNG at this video time to --out instead of a video
   --help`;
@@ -86,11 +87,16 @@ function loadRace() {
     opus, uilens, total,
     speedup: `${(opus.boardTotalMs / uilens.boardTotalMs).toFixed(1)}×`,
     modelSize: `${(uilens.modelBytes / 1e6).toFixed(2)} MB`,
-    hidden: { tree: `${tree.controlsFound} of ${total}`, color: `${color.stepsCleared}/${total}` },
+    hidden: { tree: `${tree.controlsFound} of ${total}`, treeRatio: `${tree.controlsFound}/${total}`, color: `${color.stepsCleared}/${total}` },
     footer: [
       `Unseen seed ${SEED} · Pure <canvas>, 0 DOM/ARIA, no highlight hints (color filter: ${score("color", "stepsCleared")}).`,
       `uilens trained on this app (${score("uilens")} seeds, ${fallbackSteps} safe fallback, ${wrongClicks} wrong); ` +
       `Opus zero-shot${opus.customEndpoint ? " via custom endpoint" : ""} (${score(opus.player)}).`,
+    ],
+    footerKo: [
+      `미학습 시드 ${SEED} · 순수 <canvas>, DOM/ARIA 0개, 힌트 없음 (색상 필터: ${score("color", "stepsCleared")}).`,
+      `uilens 앱 전용 학습 (${score("uilens")} 성공, 안전 폴백 ${fallbackSteps}, 오클릭 ${wrongClicks}) · ` +
+      `Opus 제로샷${opus.customEndpoint ? "·커스텀 엔드포인트" : ""} (${score(opus.player)}).`,
     ],
   };
 }
@@ -133,15 +139,22 @@ const MARK = `<svg class="mark" viewBox="0 0 64 64">
   <path fill="${COLORS.amber}" d="M52.11 33.25L60.6 36.77A29 29 0 0 1 30.17 60.94L38.13 38.13Z"/></svg>`;
 
 /** The context line on top, as [from, bold part, quiet part]. The last entry whose time has come is shown. */
-const captions = ({ opus, uilens, speedup, hidden }) => [
+const captions = ({ opus, uilens, speedup, hidden }, lang = "en") => (lang === "ko" ? [
+  [0, "같은 화면, 같은 7번 탭.", "단일 <canvas> 차량 호출 앱 · 1× 실시간"],
+  [uilens.boardTotalMs, `접근성 트리 노출 컨트롤 ${hidden.treeRatio}개`, `하이라이트 힌트 없음 · 색상 필터: ${hidden.color}`],
+  [REPLAY.fromMs, `오른쪽: ${seconds(uilens.boardTotalMs)}초 실행 ${REPLAY.speed}× 슬로모션`, "왼쪽: 1× 실시간 진행 중"],
+  [REPLAY.untilMs, "같은 화면, 같은 7번 탭.", "단일 <canvas> 차량 호출 앱 · 1× 실시간"],
+  [opus.boardTotalMs, `uilens가 ${speedup} 더 빠름`, `${seconds(opus.boardTotalMs)}초 · ${count(opus.totalTokens)} 토큰 vs ${seconds(uilens.boardTotalMs)}초 · ${uilens.totalTokens} 토큰`],
+] : [
   [0, "Same app. Same 7 taps.", "Ride booking on one <canvas> · 1× real time"],
   [uilens.boardTotalMs, `${hidden.tree} controls in accessibility tree`, `No highlight hints · Color filter: ${hidden.color}`],
   [REPLAY.fromMs, `Right: ${REPLAY.speed}× replay of the ${seconds(uilens.boardTotalMs)} s run`, "Left: still live at 1×"],
   [REPLAY.untilMs, "Same app. Same 7 taps.", "Ride booking on one <canvas> · 1× real time"],
   [opus.boardTotalMs, `uilens finished ${speedup} faster`, `${seconds(opus.boardTotalMs)} s · ${count(opus.totalTokens)} tok vs ${seconds(uilens.boardTotalMs)} s · ${uilens.totalTokens} tok`],
-];
+]);
 
-function buildHtml(race, format) {
+function buildHtml(race, format, lang = "en") {
+  const isKo = lang === "ko";
   const { width, height, screenWidth } = FORMATS[format];
   const { viewport } = race.uilens;
   const scale = screenWidth / viewport.width;
@@ -154,23 +167,23 @@ function buildHtml(race, format) {
         <h2>${name}</h2>
         <p class="sub"><span>${sub[0]}</span><i> · </i><span>${sub[1]}</span></p>
         <p class="timer"><b></b><span>s</span></p>
-        <p class="taps"><b></b><span>taps</span></p>
+        <p class="taps"><b></b><span>${isKo ? "탭" : "taps"}</span></p>
         <div class="segments">${"<i></i>".repeat(race.total)}</div>
-        <p class="tokens"><b></b><span>LLM tokens</span></p>
+        <p class="tokens"><b></b><span>${isKo ? "LLM 토큰" : "LLM tokens"}</span></p>
         <div class="slot">${slot}</div>
       </div>
       <div class="phone"><div class="screen">
         <canvas width="${screenWidth}" height="${screenHeight}"></canvas>
-        <p class="done">DONE · ${seconds(boardTotalMs)} s</p>
+        <p class="done">${isKo ? "완료" : "DONE"} · ${seconds(boardTotalMs)} s</p>
         ${extra}
       </div></div>
     </section>`;
 
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><style>
+  return `<!doctype html><html lang="${lang}"><meta charset="utf-8"><style>
   :root {
     --stage: ${COLORS.stage}; --ink: ${COLORS.ink}; --soft: #B4B4BB; --quiet: #92929B; --amber: ${COLORS.amber};
-    --sans: "Helvetica Neue", "Avenir Next", sans-serif;
-    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", monospace;
+    --sans: ${isKo ? '"Apple SD Gothic Neo", "Helvetica Neue", "Avenir Next", sans-serif' : '"Helvetica Neue", "Avenir Next", sans-serif'};
+    --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "SF Mono", "Apple SD Gothic Neo", monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; background: var(--stage); color: var(--ink);
@@ -242,15 +255,15 @@ function buildHtml(race, format) {
 </style><body class="f${format}">
   <div class="caption"><b></b><span></span></div>
   ${lane({
-    id: "opus", name: "Claude Opus 5.6", sub: ["Zero-shot VLM", `effort: ${race.opus.effort}`], boardTotalMs: race.opus.boardTotalMs,
-    extra: `<p class="wait"><i></i><span>WAITING FOR VLM</span></p>`,
+    id: "opus", name: "Claude Opus 5.6", sub: [isKo ? "제로샷 VLM" : "Zero-shot VLM", `effort: ${race.opus.effort}`], boardTotalMs: race.opus.boardTotalMs,
+    extra: `<p class="wait"><i></i><span>${isKo ? "VLM 응답 대기 중" : "WAITING FOR VLM"}</span></p>`,
   })}
   ${lane({
-    id: "uilens", name: `${MARK}uilens`, sub: [`${race.modelSize} CPU ONNX`, "semantic slots"], boardTotalMs: race.uilens.boardTotalMs,
-    extra: `<p class="banner">${REPLAY.speed}× REPLAY</p>`,
-    slot: `<p class="speedup">${race.speedup} faster</p><div class="replay"><p class="rate">${REPLAY.speed}× REPLAY</p><p class="role"></p></div>`,
+    id: "uilens", name: `${MARK}uilens`, sub: [`${race.modelSize} CPU ONNX`, isKo ? "시맨틱 슬롯" : "semantic slots"], boardTotalMs: race.uilens.boardTotalMs,
+    extra: `<p class="banner">${REPLAY.speed}× ${isKo ? "리플레이" : "REPLAY"}</p>`,
+    slot: `<p class="speedup">${race.speedup} ${isKo ? "빠름" : "faster"}</p><div class="replay"><p class="rate">${REPLAY.speed}× ${isKo ? "리플레이" : "REPLAY"}</p><p class="role"></p></div>`,
   })}
-  <footer>${race.footer.map((line) => `<p>${escapeHtml(line)}</p>`).join("")}</footer>
+  <footer>${(isKo ? race.footerKo : race.footer).map((line) => `<p>${escapeHtml(line)}</p>`).join("")}</footer>
 </body></html>`;
 }
 
@@ -699,11 +712,11 @@ function startEncoder(path, wav) {
 
 // ------------------------------------------------------------------ main
 
-async function openPage(browser, race, boards, format) {
+async function openPage(browser, race, boards, format, lang) {
   const { width, height } = FORMATS[format];
   const page = await browser.newPage({ viewport: { width, height } });
-  await page.setContent(buildHtml(race, format));
-  await page.evaluate(setup, { opus: race.opus, uilens: race.uilens, boards, captions: captions(race), replay: REPLAY, colors: COLORS, tapMs: TAP_MS });
+  await page.setContent(buildHtml(race, format, lang));
+  await page.evaluate(setup, { opus: race.opus, uilens: race.uilens, boards, captions: captions(race, lang), replay: REPLAY, colors: COLORS, tapMs: TAP_MS });
   const show = (t) => page.evaluate((ms) => void window.setTime(ms), t);
   const replayed = race.uilens.steps.map((step) => REPLAY.startMs + (step.tClickMs + 1) / REPLAY.speed);
   for (const t of [0, 300, 1000, ...replayed, ...race.opus.steps.map((step) => step.tEndMs + 200), REPLAY.untilMs + 200, LENGTH_MS]) {
@@ -714,11 +727,11 @@ async function openPage(browser, race, boards, format) {
   return { page, frameAt: async (t) => (await show(t), page.screenshot({ type: "png" })) };
 }
 
-async function render(browser, race, boards, format, out, wav) {
+async function render(browser, race, boards, format, lang, out, wav) {
   const partial = `${out}.partial.mp4`;
   const startedAt = Date.now();
   const totalFrames = (LENGTH_MS / 1000) * FPS;
-  const { page, frameAt } = await openPage(browser, race, boards, format);
+  const { page, frameAt } = await openPage(browser, race, boards, format, lang);
   const encoder = startEncoder(partial, wav);
   let sound = "no sound";
   try {
@@ -740,9 +753,10 @@ async function render(browser, race, boards, format, out, wav) {
 
 async function main() {
   const { values: args } = parseArgs({
-    options: { format: { type: "string", default: "all" }, out: { type: "string" }, still: { type: "string" }, "no-audio": { type: "boolean", default: false }, help: { type: "boolean", default: false } },
+    options: { format: { type: "string", default: "all" }, lang: { type: "string", default: "en" }, out: { type: "string" }, still: { type: "string" }, "no-audio": { type: "boolean", default: false }, help: { type: "boolean", default: false } },
   });
   if (args.help) return console.log(USAGE);
+  if (args.lang !== "en" && args.lang !== "ko") throw new Error(`Unknown --lang ${args.lang}. Use en or ko.`);
   const formats = args.format === "all" ? Object.keys(FORMATS) : [args.format];
   if (!formats.every((format) => Object.hasOwn(FORMATS, format))) throw new Error(`Unknown --format ${args.format}. Use ${Object.keys(FORMATS).join(", ")} or all.`);
   if (args.out && formats.length > 1) throw new Error("--out needs one --format");
@@ -759,10 +773,11 @@ async function main() {
     if (wav) writeFileSync(wav, renderSound(race));
     const boards = await captureBoards(browser, race);
     await Promise.all(formats.map(async (format) => {
-      const out = resolve(args.out ?? join(ROOT, `runs/x-wayfare-2phone-${format}.mp4`));
+      const suffix = args.lang === "ko" ? "-ko" : "";
+      const out = resolve(args.out ?? join(ROOT, `runs/x-wayfare-2phone-${format}${suffix}.mp4`));
       mkdirSync(dirname(out), { recursive: true });
-      if (args.still === undefined) await render(browser, race, boards, format, out, wav);
-      else writeFileSync(out, await (await openPage(browser, race, boards, format)).frameAt(Number(args.still) * 1000));
+      if (args.still === undefined) await render(browser, race, boards, format, args.lang, out, wav);
+      else writeFileSync(out, await (await openPage(browser, race, boards, format, args.lang)).frameAt(Number(args.still) * 1000));
     }));
   } finally {
     await browser.close();

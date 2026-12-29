@@ -246,7 +246,7 @@ One subreddit per day, with a post written for that community. Say you are the a
 
 ### 2순위: Threads와 LinkedIn
 
-- 영상: `runs/x-wayfare-2phone-4x5.mp4`에 **한국어 자막**을 넣은 버전을 따로 만듭니다.
+- 영상: `node benchmarks/record-x-2phone.mjs --lang ko`로 렌더링한 한국어 자막 버전(`runs/x-wayfare-2phone-4x5-ko.mp4`, `16x9-ko.mp4`)을 사용합니다.
 - **Threads:** 두세 문장과 영상. "AI가 지도 위 버튼을 못 누르는 이유"처럼 상황으로 시작합니다.
 - **LinkedIn:** 색상 필터에 진 첫 벤치마크를 어떻게 고쳤는지 씁니다. 숫자 자랑보다 과정이 읽힙니다.
 - 둘 다 완주율 `19/45`를 함께 적습니다.
