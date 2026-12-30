@@ -15,8 +15,11 @@ import {
   preprocessImage,
   selectTarget,
   unmapBox,
+  type EngineOptions,
   type LensSession,
+  type ObserveOptions,
   type RawDetections,
+  type RawImageInput,
   type ScreenObservation,
 } from '../index.js';
 import { TINY_LENS_MANIFEST, TINY_LENS_ONNX_BASE64 } from './tiny-lens.js';
@@ -47,6 +50,21 @@ function solidPng(width: number, height: number, background: Rgb): Promise<Buffe
     .png()
     .toBuffer();
 }
+
+/** Random pixels, so any shift, channel swap or blending shows. */
+function noise(width: number, height: number, channels: 3 | 4): RawImageInput {
+  let seed = 1;
+  const data = Buffer.from(
+    Array.from({ length: width * height * channels }, () => (seed = (seed * 48271) % 2147483647) >> 8 & 255),
+  );
+  return { data, width, height, channels };
+}
+
+/** Exact and, unlike `toEqual`, fast on whole tensors. */
+const sameBytes = (a: ArrayBufferView, b: ArrayBufferView) =>
+  Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(Buffer.from(b.buffer, b.byteOffset, b.byteLength));
+
+const toPng = ({ data, ...raw }: RawImageInput) => sharp(data, { raw }).png().toBuffer();
 
 interface Cell {
   role: string;
@@ -107,6 +125,13 @@ describe('unmapBox', () => {
     expect(unmapBox(320, 180, 100, 40, spec)).toEqual([540, 320, 740, 400]);
     expect(unmapBox(630, 5, 100, 40, spec)).toEqual([1160, 0, 1280, 50]);
   });
+
+  it('adds the crop offset and clamps to the crop, not to its padding', () => {
+    const spec = { ...computeDynamicCanvas(1280, 640), crop: [100, 200, 500, 400] as [number, number, number, number] };
+    expect(unmapBox(50, 50, 20, 10, spec)).toEqual([180, 290, 220, 310]);
+    expect(unmapBox(195, 95, 20, 20, spec)).toEqual([470, 370, 500, 400]);
+    expect(unmapBox(400, 200, 20, 20, spec)).toEqual([500, 400, 500, 400]);
+  });
 });
 
 describe('preprocessImage', () => {
@@ -145,6 +170,105 @@ describe('preprocessImage', () => {
     const image = await preprocessImage(png, 8, 8);
     // Expected values are PIL's own output for this row.
     [0, 25, 75, 125, 175, 160, 80, 40].forEach((v, x) => expectPixel(pixel(image, x, 0), [v, v, v]));
+  });
+
+  describe('raw pixels', () => {
+    it.each([
+      ['RGB downscale', 900, 500, 3],
+      ['RGBA downscale', 900, 500, 4],
+      ['RGB upscale', 130, 211, 3],
+      ['RGBA upscale', 130, 211, 4],
+      ['RGB at 1:1', 640, 333, 3],
+    ] as const)('matches the PNG bit for bit: %s', async (_, width, height, channels) => {
+      const raw = noise(width, height, channels);
+      const before = Buffer.from(raw.data);
+      const actual = await preprocessImage(raw);
+      const expected = await preprocessImage(await toPng(raw));
+      expect(actual.spec).toEqual(expected.spec);
+      expect(actual.dims).toEqual(expected.dims);
+      expect(sameBytes(actual.data, expected.data)).toBe(true);
+      expect(before.equals(raw.data)).toBe(true);
+    });
+
+    it.each([3, 4] as const)('reads a Uint8Array view at an offset, %i channels', async (channels) => {
+      const raw = noise(40, 30, channels);
+      const bytes = new Uint8Array(raw.data.length + 14).fill(255);
+      bytes.set(raw.data, 7);
+      const view = bytes.subarray(7, 7 + raw.data.length);
+      const { data } = await preprocessImage({ ...raw, data: view });
+      expect(sameBytes(data, (await preprocessImage(raw)).data)).toBe(true);
+    });
+
+    it.each([
+      [{ width: 0 }, /positive integers, got 0x3/],
+      [{ height: -3 }, /positive integers/],
+      [{ width: 4.5 }, /positive integers/],
+      [{ height: NaN }, /positive integers/],
+      [{ channels: 1 }, /channels must be 3 or 4, got 1/],
+      [{ channels: 4 }, /Expected 48 bytes for a 4x3 raw image with 4 channels, got 36/],
+      [{ data: Buffer.alloc(37) }, /Expected 36 bytes/],
+    ])('rejects %j', async (override, message) => {
+      const raw = { ...noise(4, 3, 3), ...override } as RawImageInput;
+      await expect(preprocessImage(raw)).rejects.toThrow(message);
+    });
+  });
+
+  describe('roi', () => {
+    const source = noise(1000, 800, 3);
+    const sourcePixel = (x: number, y: number) => [...source.data.subarray((y * 1000 + x) * 3, (y * 1000 + x) * 3 + 3)];
+
+    it('never enlarges a small crop by default', async () => {
+      const image = await preprocessImage(source, 640, 32, { roi: [100, 200, 430, 420] });
+      expect(image.dims).toEqual([1, 3, 640, 640]);
+      expect(image.spec).toMatchObject({ resizedW: 640, origW: 640, crop: [100, 200, 430, 420] });
+      expect(image.image).toEqual({ width: 1000, height: 800 });
+      expectPixel(pixel(image, 0, 0), sourcePixel(100, 200));
+      expectPixel(pixel(image, 329, 219), sourcePixel(429, 419));
+      expectPixel(pixel(image, 330, 219), [114, 114, 114]);
+      expectPixel(pixel(image, 329, 220), [114, 114, 114]);
+    });
+
+    it('pads to roiMinSize before scaling, to keep the training scale', async () => {
+      const roi: [number, number, number, number] = [100, 200, 430, 420];
+      const { spec } = await preprocessImage(source, 640, 32, { roi, roiMinSize: [960, 640] });
+      expect(spec).toMatchObject({ origW: 960, origH: 640, resizedW: 640, resizedH: 427 });
+      // A crop larger than the minimum is not padded, and an explicit small minimum may enlarge it.
+      const small = await preprocessImage(source, 640, 32, { roi, roiMinSize: [320, 1] });
+      expect(small.spec).toMatchObject({ origW: 330, origH: 220, resizedW: 640 });
+    });
+
+    it('gives the same tensor for PNG and raw input, and for the whole image', async () => {
+      const png = await toPng(source);
+      const roi: [number, number, number, number] = [33, 41, 900, 750];
+      const [fromPng, fromRaw] = [await preprocessImage(png, 640, 32, { roi }), await preprocessImage(source, 640, 32, { roi })];
+      expect(sameBytes(fromPng.data, fromRaw.data)).toBe(true);
+      const whole = await preprocessImage(source, 640, 32, { roi: [0, 0, 1000, 800] });
+      const plain = await preprocessImage(source);
+      expect(sameBytes(whole.data, plain.data)).toBe(true);
+    });
+
+    it('clamps to the image and widens to whole pixels', async () => {
+      const cropOf = async (roi: [number, number, number, number]) =>
+        (await preprocessImage(source, 640, 32, { roi })).spec.crop;
+      expect(await cropOf([-50, -10, 5000, 300])).toEqual([0, 0, 1000, 300]);
+      expect(await cropOf([10.6, 20.2, 99.1, 40])).toEqual([10, 20, 100, 40]);
+    });
+
+    it.each([
+      ['outside', [1000, 0, 1200, 100]],
+      ['inverted', [200, 100, 100, 200]],
+      ['empty', [10, 10, 10, 50]],
+      ['NaN', [NaN, 0, 100, 100]],
+    ])('rejects a roi that is %s', async (_, roi) => {
+      const opts = { roi: roi as [number, number, number, number] };
+      await expect(preprocessImage(source, 640, 32, opts)).rejects.toThrow(/has no area inside the 1000x800 image/);
+    });
+
+    it('rejects a bad roiMinSize, and ignores it without a roi', async () => {
+      const roiMinSize: [number, number] = [640, 0];
+      await expect(preprocessImage(source, 640, 32, { roi: [0, 0, 9, 9], roiMinSize })).rejects.toThrow(/roiMinSize/);
+      expect((await preprocessImage(source, 640, 32, { roiMinSize })).spec).toEqual(computeDynamicCanvas(1000, 800));
+    });
   });
 });
 
@@ -385,6 +509,26 @@ sub_lens:
     );
   });
 
+  it('says why a fallback is needed, for each lens on its own', () => {
+    const weak = { needsFallback: true, fallbackReasons: ['low_mean_confidence', 'missing_role:tab'] };
+    const strong = formatCompactSummary(observation({ subLensResult: observation(weak) }));
+    expect(strong).toContain(`sub_lens:
+  lens: pulseboard-webapp@0.1.0
+  needs_fallback: true
+  fallback_reasons: [low_mean_confidence, missing_role:tab]
+  elements:
+`);
+    expect(strong.match(/fallback/g)).toHaveLength(2);
+    expect(formatCompactSummary(observation(weak))).toContain(`suppressed_occluded: 6
+needs_fallback: true
+fallback_reasons: [low_mean_confidence, missing_role:tab]
+elements:
+`);
+    const plain = formatCompactSummary(observation());
+    expect(plain).not.toContain('fallback');
+    expect(formatCompactSummary(observation({ fallbackReasons: ['ignored'] }))).toBe(plain);
+  });
+
   it('stays small on a realistic 10-element screen', () => {
     const roles = ['button', 'icon_button', 'link', 'text_input', 'tab', 'tab', 'card', 'card', 'menu_item', 'badge_chip'];
     const elements = roles.map((role, i) => {
@@ -423,6 +567,8 @@ describe('parseManifest', () => {
     [{ roles: [] }, /roles/],
     [{ defaultThreshold: 35 }, /defaultThreshold/],
     [{ subLenses: [{ triggerScreenState: 'typo', lensDir: '../x' }] }, /typo/],
+    [{ subLenses: [{ triggerScreenState: 'toast_visible', lensDir: '../x', roiMinSize: [960] }] }, /roiMinSize/],
+    [{ subLenses: [{ triggerScreenState: 'toast_visible', lensDir: '../x', roiMinSize: [960, 0] }] }, /roiMinSize/],
   ])('rejects %j', (override, message) => {
     expect(() => parseManifest({ ...WEBAPP, ...override })).toThrow(message);
   });
@@ -467,8 +613,9 @@ describe('UiLensEngine', () => {
       subLenses: [{ triggerScreenState: 'embedded_canvas', lensDir }],
     });
 
-    async function loadCascade(screenStates: string[]) {
-      await writeLens('main', withSubLens(WEBAPP, '../canvas'));
+    async function loadCascade(screenStates: string[], opts: EngineOptions = {}, rule: object = {}) {
+      const { subLenses, ...lens } = withSubLens(WEBAPP, '../canvas');
+      await writeLens('main', { ...lens, subLenses: [{ ...subLenses[0], ...rule }] });
       await writeLens('canvas', withSubLens(CANVAS, '../main'));
       const main = mockSession(rawOutputs([{ role: 'button', gx: 80, gy: 40, score: 0.9 }], screenStates));
       const canvas = mockSession(
@@ -477,7 +624,7 @@ describe('UiLensEngine', () => {
       const createSession = vi.fn(async (modelPath: string) =>
         modelPath === path.join(root, 'canvas', 'model.onnx') ? canvas : main,
       );
-      return { engine: await UiLensEngine.load(mainDir(), { createSession }), createSession, main, canvas };
+      return { engine: await UiLensEngine.load(mainDir(), { ...opts, createSession }), createSession, main, canvas };
     }
 
     it('loads the sub-lens on first trigger, reuses it, and releases it', async () => {
@@ -513,6 +660,191 @@ describe('UiLensEngine', () => {
       expect(observation.elements).toHaveLength(1);
       expect(observation.subLensError).toMatch(/ENOENT/);
     });
+
+    // The mock outputs are for a 640x352 canvas, which 1280x704 maps to at half size.
+    const roiMinSize: [number, number] = [1280, 704];
+
+    it('sends subLensRoi to the sub-lens only', async () => {
+      const { engine, main, canvas } = await loadCascade(['embedded_canvas']);
+      const full = await engine.observe(screenshot);
+      const { subLensResult: sub, ...rest } = await engine.observe(screenshot, {
+        subLensRoi: [600, 100, 930, 360],
+        subLensRoiMinSize: roiMinSize,
+      });
+      expect(rest.elements).toEqual(full.elements);
+      const inputs = (session: typeof main) => session.run.mock.calls.map(([feeds]) => feeds.image.data as Float32Array);
+      expect(sameBytes(inputs(main)[1], inputs(main)[0])).toBe(true);
+      expect(sameBytes(inputs(canvas)[1], inputs(canvas)[0])).toBe(false);
+      const [before] = full.subLensResult!.elements;
+      expect(before).toMatchObject({ bbox: [204, 224, 284, 264], center: [244, 244] });
+      // Same place on the crop, moved by its corner and cut off at its bottom edge.
+      expect(sub!.elements[0]).toMatchObject({ bbox: [804, 324, 884, 360], center: [844, 342] });
+      expect(sub!.image).toEqual({ width: 1280, height: 704 });
+    });
+
+    it('uses roiMinSize from the sub-lens rule, unless the caller sets one', async () => {
+      const { engine, canvas } = await loadCascade(['embedded_canvas'], {}, { roiMinSize });
+      const subLensRoi: [number, number, number, number] = [600, 100, 930, 420];
+      const canvasDims = () => canvas.run.mock.lastCall![0].image.dims;
+      expect((await engine.observe(screenshot, { subLensRoi })).subLensError).toBeUndefined();
+      expect(canvasDims()).toEqual([1, 3, 352, 640]);
+      await engine.observe(screenshot, { subLensRoi, subLensRoiMinSize: [640, 640] });
+      expect(canvasDims()).toEqual([1, 3, 640, 640]);
+    });
+
+    it('gives the sub-lens the main roi, but not its roiMinSize', async () => {
+      const { engine, canvas } = await loadCascade(['embedded_canvas']);
+      await engine.observe(screenshot, { roi: [600, 100, 930, 420], roiMinSize });
+      const { data, dims } = canvas.run.mock.lastCall![0].image;
+      const crop = await preprocessImage(screenshot, 640, 32, { roi: [600, 100, 930, 420] });
+      expect(dims).toEqual(crop.dims);
+      expect(sameBytes(data as Float32Array, crop.data)).toBe(true);
+    });
+
+    it('keeps the main result when subLensRoi is outside the image', async () => {
+      const { engine } = await loadCascade(['embedded_canvas']);
+      const observation = await engine.observe(screenshot, { subLensRoi: [2000, 0, 2100, 100] });
+      expect(observation.elements).toHaveLength(1);
+      expect(observation.subLensError).toMatch(/has no area/);
+    });
+
+    it('skips an identical frame with its sub-lens, but retries a failed sub-lens', async () => {
+      const { engine, main, canvas } = await loadCascade(['embedded_canvas'], { skipIdentical: true });
+      const manifestFile = path.join(root, 'canvas', 'lens.json');
+      await rm(manifestFile);
+      expect((await engine.observe(screenshot)).subLensError).toMatch(/ENOENT/);
+      await writeLens('canvas', CANVAS);
+      const first = await engine.observe(screenshot);
+      expect(first.frameSkipped).toBeUndefined();
+      expect(first.subLensResult?.elements).toHaveLength(1);
+      const second = await engine.observe(screenshot);
+      const skipped = { frameSkipped: true, ortLatencyMs: 0 };
+      expect(second).toMatchObject({ ...skipped, subLensResult: { ...skipped, totalLatencyMs: 0 } });
+      expect(second.subLensResult!.elements).toEqual(first.subLensResult!.elements);
+      expect(main.run).toHaveBeenCalledTimes(2);
+      expect(canvas.run).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('skipIdentical', () => {
+    async function loadMain(opts: EngineOptions = { skipIdentical: true }) {
+      await writeLens('main', WEBAPP);
+      const session = mockSession(rawOutputs([{ role: 'button', gx: 80, gy: 40, score: 0.9 }]));
+      const engine = await UiLensEngine.load(mainDir(), { ...opts, createSession: async () => session });
+      return { engine, run: session.run };
+    }
+
+    it('is off by default', async () => {
+      const { engine, run } = await loadMain({});
+      await engine.observe(screenshot);
+      expect(await engine.observe(screenshot)).not.toHaveProperty('frameSkipped');
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns the earlier result for the same bytes, from a buffer or a file', async () => {
+      const { engine, run } = await loadMain();
+      const file = path.join(root, 'screen.png');
+      await writeFile(file, screenshot);
+      const first = await engine.observe(screenshot);
+      expect(first).not.toHaveProperty('frameSkipped');
+      for (const input of [Buffer.from(screenshot), file]) {
+        const { totalLatencyMs, ...second } = await engine.observe(input, { threshold: undefined });
+        const { totalLatencyMs: _, ...expected } = first;
+        expect(second).toEqual({ ...expected, ortLatencyMs: 0, frameSkipped: true });
+        expect(totalLatencyMs).toBeGreaterThan(0);
+      }
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
+    it('runs again when a pixel or the raw image shape changes', async () => {
+      const { engine, run } = await loadMain();
+      const raw = { data: Buffer.alloc(1280 * 704 * 3), width: 1280, height: 704, channels: 3 as const };
+      await engine.observe(raw);
+      expect((await engine.observe({ ...raw })).frameSkipped).toBe(true);
+      raw.data[12345] = 1;
+      expect((await engine.observe(raw)).frameSkipped).toBeUndefined();
+      expect(run).toHaveBeenCalledTimes(2);
+      // Same bytes, read as 960x704 RGBA: a 640x480 canvas, which the mock does not fit.
+      await expect(engine.observe({ ...raw, width: 960, channels: 4 })).rejects.toThrow(/"hm" has shape/);
+    });
+
+    it.each([
+      { threshold: 0.2 },
+      { threshold: Infinity },
+      { fallbackThreshold: 0.95 },
+      { maxDetections: 1 },
+      { iouThreshold: 0.1 },
+      { suppressOccluded: false },
+      { requiredRoles: ['link'] },
+      { requiredStates: ['disabled'] },
+      { uniqueRoles: ['button'] },
+      { minTargetScore: 0.95 },
+      { roi: [0, 0, 1280, 700], roiMinSize: [1280, 704] },
+      { roiMinSize: [1280, 704] },
+      { subLensRoi: [0, 0, 10, 10] },
+      { subLensRoiMinSize: [960, 640] },
+    ] as ObserveOptions[])('runs again with %j', async (opts) => {
+      const { engine, run } = await loadMain();
+      await engine.observe(screenshot);
+      expect((await engine.observe(screenshot, opts)).frameSkipped).toBeUndefined();
+      expect((await engine.observe(screenshot, opts)).frameSkipped).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+    });
+
+    it('is not affected by changes to a returned result', async () => {
+      const { engine } = await loadMain();
+      const first = await engine.observe(screenshot);
+      const elements = structuredClone(first.elements);
+      for (let i = 0; i < 2; i++) {
+        first.elements[0].bbox[0] = -1;
+        first.elements.push(first.elements[0]);
+        const next = await engine.observe(screenshot);
+        expect(next.elements).toEqual(elements);
+        Object.assign(first, next);
+      }
+    });
+
+    it('forgets the least recently seen of more than four frames, and errors', async () => {
+      const { engine } = await loadMain();
+      const see = async (threshold: number) =>
+        (await engine.observe(screenshot, { threshold })).frameSkipped ?? false;
+      for (const threshold of [0.1, 0.2, 0.3, 0.4]) expect(await see(threshold)).toBe(false);
+      expect(await see(0.1)).toBe(true);
+      expect(await see(0.5)).toBe(false);
+      expect(await see(0.1)).toBe(true);
+      expect(await see(0.2)).toBe(false);
+      const bad = { roi: [0, 0, 0, 0] as [number, number, number, number] };
+      for (let i = 0; i < 2; i++) await expect(engine.observe(screenshot, bad)).rejects.toThrow(/no area/);
+      await engine.close();
+      await expect(engine.observe(screenshot, { threshold: 0.1 })).rejects.toThrow(/closed/);
+    });
+  });
+
+  it('maps boxes found in a roi back to the full screen', async () => {
+    await writeLens('main', TINY_LENS_MANIFEST);
+    await writeFile(path.join(mainDir(), 'model.onnx'), Buffer.from(TINY_LENS_ONNX_BASE64, 'base64'));
+    const image = { data: Buffer.alloc(1600 * 1200 * 3), width: 1600, height: 1200, channels: 3 as const };
+    const paint = (left: number, top: number, size: number, channel: number) => {
+      for (let y = top; y < top + size; y++) {
+        for (let x = left; x < left + size; x++) image.data[(y * 1600 + x) * 3 + channel] = 255;
+      }
+    };
+    paint(1000, 700, 4, 0);
+    paint(1200, 804, 4, 2);
+    const engine = await UiLensEngine.load(mainDir(), { threads: 1 });
+    const observation = await engine.observe(image, { roi: [900, 600, 1230, 820] });
+    // At half size, an aligned 8 px square fills one 4 px cell and boxes come out twice as large.
+    paint(996, 696, 8, 0);
+    const half = await engine.observe(image, { roi: [900, 600, 1230, 820], roiMinSize: [1280, 640] });
+    await engine.close();
+
+    // Offsets as in the test below, except where the crop cuts the box off.
+    const byRole = Object.fromEntries(observation.elements.map((el) => [el.role, el]));
+    expect(byRole.button).toMatchObject({ bbox: [982, 692, 1022, 712], center: [1002, 702] });
+    expect(byRole.link).toMatchObject({ bbox: [1182, 796, 1222, 816], center: [1202, 806] });
+    expect(observation.image).toEqual({ width: 1600, height: 1200 });
+    const button = half.elements.find((el) => el.role === 'button');
+    expect(button?.bbox).toEqual([960, 680, 1040, 720]);
   });
 
   it('rejects a model whose outputs do not match the manifest', async () => {

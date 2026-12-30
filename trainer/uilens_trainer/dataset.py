@@ -20,6 +20,15 @@ from .preprocess import OUTPUT_STRIDE, CanvasSpec, compute_dynamic_canvas, prepr
 from .presets import ELEM_STATES, SCREEN_STATES
 
 
+def iter_split_records(root: str | Path, split: str) -> Iterator[tuple[int, dict[str, Any]]]:
+    with (Path(root) / "dataset.jsonl").open(encoding="utf-8-sig") as source:
+        for line_no, line in enumerate(source, 1):
+            if line.strip():
+                rec = json.loads(line)
+                if rec["split"] == split:
+                    yield line_no, rec
+
+
 def load_records(
     root: str | Path,
     split: str,
@@ -30,12 +39,7 @@ def load_records(
     """Read one split and reject records that break the data contract."""
     path = Path(root) / "dataset.jsonl"
     records = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if rec["split"] != split:
-            continue
+    for line_no, rec in iter_split_records(root, split):
         where = f"{path}:{line_no}"
         w, h = rec["width"], rec["height"]
         rec["screen_states"] = rec.get("screen_states") or []
@@ -160,7 +164,9 @@ class UiLensDataset(Dataset):
             # Seeded from torch, which gives every DataLoader worker its own stream.
             rng = random.Random(int(torch.randint(2**31, (1,))))
             if self.rare_aug:
-                img, elements, screen = rare_state_augment(img, elements, screen, rng)
+                img, elements, screen = rare_state_augment(
+                    img, elements, screen, rng, roles=self.roles
+                )
             img = photometric(img, rng)
         tensor, spec = preprocess_pil(img, self.max_side)
         targets = build_targets(elements, screen, spec, self.roles)

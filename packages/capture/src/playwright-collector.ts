@@ -20,7 +20,7 @@ export interface PlaywrightCollectorOptions {
   prefix?: string;
   /** Roles the dataset may contain. Default `WEBAPP_ROLES`. */
   roles?: readonly string[];
-  /** Replace a dataset that already exists in `out`. */
+  /** Replace a dataset that already exists in `out`, once `finish` has the new one. */
   overwrite?: boolean;
   /**
    * Labels come from `window.__UILENS_CANVAS_GT__()` on pages that define it, and
@@ -28,6 +28,11 @@ export interface PlaywrightCollectorOptions {
    * error. Default false.
    */
   canvasHook?: boolean;
+  /**
+   * On pages with the hook, keep the labels from the HTML around the canvas too. `roles` then has to
+   * cover both. Default false.
+   */
+  mergeCanvasHook?: boolean;
   /** Ignore further captures once the dataset has this many frames. */
   maxFrames?: number;
   /** Called after each new frame. */
@@ -85,6 +90,8 @@ export interface PlaywrightCollector {
   attach(page: Page, options?: CollectorAttachOptions): CollectorAttachment;
   /** Wait for open captures, assign splits and write `dataset.jsonl`. Fails when there are no frames. */
   finish(): Promise<CaptureSummary>;
+  /** Stop without writing a dataset. With `overwrite`, the previous one stays as it was. */
+  abort(): Promise<void>;
 }
 
 /** `/users/42?tab=billing` and `/users/7?tab=team` are the same screen: `/users/:id?tab`. */
@@ -136,6 +143,15 @@ export function planSplits(frames: readonly { screenGroup: string; split?: Split
 /** Errors that only mean the page moved on or closed during a capture. */
 export const isNavigationAbort = (error: unknown) =>
   /context was destroyed|cannot find context|has been closed|target closed|target crashed|frame (was|has been|got) detached|because of a navigation|interrupted by another navigation/i.test(String(error));
+
+/** Labels from several sources for one page, in order. */
+export function mergeTruth(...truths: (PageGroundTruth | null | undefined)[]): PageGroundTruth {
+  const found = truths.filter((truth) => truth != null);
+  return {
+    screen_states: [...new Set(found.flatMap(({ screen_states }) => screen_states))],
+    elements: found.flatMap(({ elements }) => elements),
+  };
+}
 
 type Signal = "act" | "force";
 
@@ -301,9 +317,18 @@ class Collector implements PlaywrightCollector {
   }
 
   finish(): Promise<CaptureSummary> {
-    return (this.finished ??= (async () => {
+    return (this.finished ??= this.end());
+  }
+
+  async abort(): Promise<void> {
+    await (this.finished ??= this.end(new Error("This collector was aborted"))).catch(() => {});
+  }
+
+  private async end(aborted?: Error): Promise<CaptureSummary> {
+    try {
       await Promise.all([...this.attachments].map((attachment) => attachment.detach()));
       await this.queue;
+      if (aborted) throw aborted;
       if (this.failure) throw this.failure.error;
       if (!this.size) throw new Error(`No frames were captured${this.skipped && `. ${this.skipped}`}`);
 
@@ -311,8 +336,11 @@ class Collector implements PlaywrightCollector {
       const splits = planSplits(this.frames);
       let index = 0;
       writer.assignSplits(() => splits[index++]!);
-      return writer.finish();
-    })());
+      return await writer.finish();
+    } catch (error) {
+      await this.writer?.then((writer) => writer.abort(), () => {});
+      throw error;
+    }
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -357,8 +385,8 @@ class Collector implements PlaywrightCollector {
       return { href: location.href, viewport: { width: innerWidth, height: innerHeight }, hook };
     });
     if (!hook && this.options.canvasHook) throw new Error(`${view.href} does not define window.__UILENS_CANVAS_GT__()`);
-    const { screen_states, elements } = hook ?? (await page.evaluate(labelPage));
-    return { ...view, screen_states, elements };
+    const dom = hook && !this.options.mergeCanvasHook ? null : await page.evaluate(labelPage);
+    return { ...view, ...mergeTruth(dom, hook) };
   }
 
   /** A picture and labels that belong together, or null when the page keeps moving. */

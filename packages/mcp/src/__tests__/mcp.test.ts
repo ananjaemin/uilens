@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -7,7 +10,7 @@ import {
   parseManifest,
   type ScreenObservation,
 } from '@uilens/runtime';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createUiLensServer, type UiLensServerOptions } from '../server.js';
 
 const manifest = parseManifest({
@@ -72,8 +75,17 @@ describe('uilens MCP server', () => {
       format: { enum: ['compact', 'json'] },
       boxes: { type: 'boolean' },
       threshold: { type: 'number', minimum: 0, maximum: 1 },
+      roi: { type: 'array', minItems: 4, maxItems: 4 },
+      subLensRoi: { type: 'array', minItems: 4, maxItems: 4 },
       lensDir: { type: 'string' },
     });
+    const properties = tools[0].inputSchema.properties as Record<string, Record<string, unknown>>;
+    expect(properties).not.toHaveProperty('roiMinSize');
+    expect(properties).not.toHaveProperty('subLensRoiMinSize');
+    // JSON Schema 2020-12 rejects tuple-style array `items`.
+    for (const prop of Object.values(properties)) {
+      expect(Array.isArray(prop.items)).toBe(false);
+    }
   });
 
   it('returns the compact summary (boxes omitted by default), with latency and savings in _meta', async () => {
@@ -144,6 +156,167 @@ describe('uilens MCP server', () => {
     } finally {
       load.mockRestore();
     }
+  });
+
+  it('passes the target checks to the lens only when they are set', async () => {
+    const { call, engine } = await connect();
+    const checks = {
+      requiredRoles: ['button'],
+      requiredStates: ['disabled'],
+      uniqueRoles: ['link'],
+      minTargetScore: 0.6,
+      fallbackThreshold: 0.3,
+    };
+    await call('observe_screen', { imagePath: 'a.png', ...checks, target: { role: 'button' } });
+    await call('observe_screen', { imagePath: 'a.png', uniqueRoles: ['link'] });
+    await call('observe_screen', { imagePath: 'a.png' });
+    expect(engine.observe.mock.calls.map((args: unknown[]) => args[1])).toStrictEqual([
+      { threshold: undefined, ...checks },
+      { threshold: undefined, uniqueRoles: ['link'] },
+      { threshold: undefined },
+    ]);
+    const invalid = await call('observe_screen', { imagePath: 'a.png', requiredRoles: [''] });
+    expect(invalid.isError).toBe(true);
+    expect(invalid.text).toMatch(/requiredRoles/);
+  });
+
+  it('adds the selected target, or the reason for refusing, to the result', async () => {
+    const { call } = await connect();
+    const summary = formatCompactSummary(observation, { boxes: false });
+    const found = await call('observe_screen', { imagePath: 'a.png', target: { role: 'button' } });
+    expect(found.text).toBe(`${summary}\ntarget: e1 button @(20,30) 0.90`);
+    expect(found._meta).toMatchObject({
+      'uilens/targetConfident': true,
+      'uilens/targetReason': null,
+    });
+
+    const missing = await call('observe_screen', {
+      imagePath: 'a.png',
+      target: { role: 'button', minScore: 0.95 },
+    });
+    expect(missing.text).toBe(`${summary}\ntarget: none (missing_role:button)`);
+    expect(missing._meta).toMatchObject({
+      'uilens/targetConfident': false,
+      'uilens/targetReason': 'missing_role:button',
+    });
+
+    const json = { imagePath: 'a.png', format: 'json' };
+    const selected = await call('observe_screen', { ...json, target: { role: 'button' } });
+    expect(JSON.parse(selected.text)).toMatchObject({
+      elements: [{ id: 'e1' }],
+      targetSelection: { element: { id: 'e1' }, confident: true, reason: null },
+    });
+    const plain = await call('observe_screen', json);
+    expect(JSON.parse(plain.text)).not.toHaveProperty('targetSelection');
+    expect(plain._meta).not.toHaveProperty('uilens/targetConfident');
+  });
+
+  it('selects from the sub-lens on request and never falls back to the main lens', async () => {
+    const { call, engine } = await connect();
+    const target = { role: 'node_1', source: 'sub_lens' };
+    const node = { ...observation.elements[0], role: 'node_1', center: [7, 8] as [number, number] };
+    engine.observe.mockResolvedValueOnce({
+      ...observation,
+      subLensResult: { ...observation, elements: [node, { ...node, id: 'e2', score: 0.8 }] },
+    });
+    const best = await call('observe_screen', {
+      imagePath: 'a.png',
+      target: { ...target, allowMultiple: true },
+    });
+    expect(best.text).toMatch(/\ntarget: e1 node_1 @\(7,8\) 0\.90$/);
+    const absent = await call('observe_screen', {
+      imagePath: 'a.png',
+      target: { ...target, role: 'button' },
+    });
+    expect(absent.text).toMatch(/\ntarget: none \(missing_role:button\)$/);
+  });
+
+  describe('with lens files on disk', () => {
+    let lensDir: string;
+    beforeEach(async () => {
+      lensDir = await mkdtemp(path.join(tmpdir(), 'uilens-mcp-'));
+      await writeFile(path.join(lensDir, 'model.onnx'), 'first');
+      await writeFile(path.join(lensDir, 'lens.json'), '{}');
+    });
+    afterEach(() => rm(lensDir, { recursive: true, force: true }));
+
+    /** Like a real engine, it refuses to observe once it is closed. */
+    function fakeEngine(version: string) {
+      const close = vi.fn(async () => {});
+      const observe = async () => {
+        if (close.mock.calls.length > 0) throw new Error('closed');
+        return { ...observation, lens: { name: 'lens', version } };
+      };
+      return { manifest: { ...manifest, version }, observe, close };
+    }
+
+    it.each([
+      ['model.onnx', 'second model'],
+      ['lens.json', '{ "version": 2 }'],
+    ])('reloads once after %s changed and closes the old lens', async (file, content) => {
+      const engines = [fakeEngine('1'), fakeEngine('2')];
+      const loadEngine = vi.fn(async () => engines[loadEngine.mock.calls.length - 1]);
+      const { call } = await connect({ lensDir, loadEngine });
+      const observe = async () => (await call('observe_screen', { imagePath: 'a.png' })).text;
+      expect(await observe()).toContain('lens: lens@1');
+      expect(await observe()).toContain('lens: lens@1');
+      expect(loadEngine).toHaveBeenCalledTimes(1);
+
+      await writeFile(path.join(lensDir, file), content);
+      for (const text of await Promise.all([observe(), observe(), observe()])) {
+        expect(text).toContain('lens: lens@2');
+      }
+      expect(loadEngine).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(engines[0].close).toHaveBeenCalledTimes(1));
+      expect(engines[1].close).not.toHaveBeenCalled();
+      expect(JSON.parse((await call('list_lenses')).text).lenses).toMatchObject([{ version: '2' }]);
+    });
+
+    it('does not close a lens under a call that waited for it to load', async () => {
+      const engines = [fakeEngine('1'), fakeEngine('2')];
+      let loaded = () => {};
+      const loading = new Promise<void>((resolve) => (loaded = resolve));
+      const loadEngine = vi.fn(async () => {
+        const engine = engines[loadEngine.mock.calls.length - 1];
+        if (engine === engines[0]) await loading;
+        return engine;
+      });
+      const { call } = await connect({ lensDir, loadEngine });
+      const waiting = call('observe_screen', { imagePath: 'a.png' });
+      await vi.waitFor(() => expect(loadEngine).toHaveBeenCalledTimes(1));
+      await writeFile(path.join(lensDir, 'model.onnx'), 'second model');
+      expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@2');
+      loaded();
+      expect((await waiting).text).toContain('lens@1');
+      await vi.waitFor(() => expect(engines[0].close).toHaveBeenCalledTimes(1));
+    });
+
+    it('keeps the loaded lens when its files are gone', async () => {
+      const { call, engine, loadEngine } = await connect({ lensDir });
+      await call('observe_screen', { imagePath: 'a.png' });
+      await rm(path.join(lensDir, 'model.onnx'));
+      expect((await call('observe_screen', { imagePath: 'a.png' })).isError).toBeFalsy();
+      expect(loadEngine).toHaveBeenCalledTimes(1);
+      expect(engine.close).not.toHaveBeenCalled();
+    });
+
+    it('keeps the previous lens open if a reload fails and retries cleanly', async () => {
+      const first = fakeEngine('1');
+      const second = fakeEngine('2');
+      const loadEngine = vi
+        .fn()
+        .mockResolvedValueOnce(first)
+        .mockRejectedValueOnce(new Error('half-written export'))
+        .mockResolvedValueOnce(second);
+      const { call } = await connect({ lensDir, loadEngine });
+      expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@1');
+      await writeFile(path.join(lensDir, 'model.onnx'), 'broken');
+      expect((await call('observe_screen', { imagePath: 'a.png' })).isError).toBe(true);
+      expect(first.close).not.toHaveBeenCalled();
+      expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@2');
+      await vi.waitFor(() => expect(first.close).toHaveBeenCalledTimes(1));
+      expect(loadEngine).toHaveBeenCalledTimes(3);
+    });
   });
 
   it('explains how to configure a lens when none is set', async () => {

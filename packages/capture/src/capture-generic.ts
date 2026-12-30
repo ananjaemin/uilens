@@ -1,6 +1,7 @@
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, screenshot, scrollPage, withBrowser } from "./browser.js";
 import { DatasetWriter } from "./dataset.js";
 import { labelPage } from "./label-page.js";
+import { mergeTruth } from "./playwright-collector.js";
 import { splitForSeed } from "./random.js";
 import { WEBAPP_ROLES, type CaptureOptions, type CaptureSummary } from "./types.js";
 
@@ -16,7 +17,7 @@ export async function captureGeneric(options: CaptureOptions): Promise<CaptureSu
   if (!options.url) throw new Error("The generic capture needs --url");
   const url = httpUrl(options.url);
 
-  const writer = await DatasetWriter.create(options.out, "generic", WEBAPP_ROLES, options.overwrite);
+  const writer = await DatasetWriter.create(options.out, "generic", options.roles ?? WEBAPP_ROLES, options.overwrite);
 
   await withBrowser(async (browser) => {
     for (const [index, { colorScheme, viewport }] of PAGE_VARIANTS.entries()) {
@@ -32,12 +33,16 @@ export async function captureGeneric(options: CaptureOptions): Promise<CaptureSu
       const stops = maxScroll === 0 ? 1 : quota;
       for (let stop = 0; stop < stops; stop++) {
         await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-        const truth = await page.evaluate(labelPage);
+        const hook = options.mergeCanvasHook ? await page.evaluate(() => window.__UILENS_CANVAS_GT__?.() ?? null) : null;
+        const truth = mergeTruth(await page.evaluate(labelPage), hook);
         const split = splitForSeed(options.seedStart + writer.size);
         await writer.add({ ...truth, split, viewport, png: await screenshot(page) });
       }
       await context.close();
     }
+  }).catch(async (error: unknown) => {
+    writer.abort();
+    throw error;
   });
   return writer.finish();
 }

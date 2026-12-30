@@ -45,7 +45,13 @@ Options
                        the paths for routes; for webapp, canvas and studio, use a
                        running demo server instead of starting one
   --seed-start <n>     First seed (default 0). Seeds ending in 8 are val, in 9 test
-  --overwrite          Replace an existing dataset in --out
+  --overwrite          Replace an existing dataset in --out once the new one is complete
+
+Generic, routes and record options
+  --roles <a,b,c>      Every role the dataset may contain (default: the 12 web roles).
+                       Any other role on a page stops the capture
+  --merge-canvas-hook  On pages that define window.__UILENS_CANVAS_GT__(), keep the
+                       labels from the HTML as well as those from the hook
 
 Routes options
   --routes <a,b,c>     Paths below --url, or full URLs, separated by commas
@@ -85,6 +91,8 @@ function viewportSize(value: string): Viewport {
   return { width: Number(width), height: Number(height) };
 }
 
+const list = (value?: string) => value?.split(",").map((item) => item.trim()).filter(Boolean);
+
 const counts = (record: Record<string, number>) =>
   Object.entries(record).map(([name, count]) => `${name} ${count}`).join(", ");
 
@@ -99,6 +107,8 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       url: { type: "string" },
       "seed-start": { type: "string" },
       overwrite: { type: "boolean", default: false },
+      roles: { type: "string" },
+      "merge-canvas-hook": { type: "boolean", default: false },
       routes: { type: "string" },
       "routes-file": { type: "string" },
       storybook: { type: "string" },
@@ -125,7 +135,11 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
   if (name !== "android" && (values.serial || values.package)) throw new Error("--serial and --package only apply to android");
   if (name !== "ios" && (values.udid || values.bundle)) throw new Error("--udid and --bundle only apply to ios");
 
-  const routes = values.routes?.split(",").map((route) => route.trim()).filter(Boolean);
+  const roles = list(values.roles);
+  if (!["generic", "routes", "record"].includes(name) && (roles || values["merge-canvas-hook"])) throw new Error("--roles and --merge-canvas-hook only apply to generic, routes and record");
+  if (roles && !roles.length) throw new Error("--roles must list at least one role, such as button,link");
+
+  const routes = list(values.routes);
   const listed = values.routes !== undefined || values["routes-file"] !== undefined;
   if (name !== "routes" && (listed || values.storybook !== undefined)) throw new Error("--routes, --routes-file and --storybook only apply to routes");
   if (name === "routes") {
@@ -145,6 +159,8 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       seedStart: integer("seed-start", values["seed-start"] ?? "0", 0),
       url: values.url,
       overwrite: values.overwrite,
+      roles,
+      mergeCanvasHook: values["merge-canvas-hook"],
       routes,
       routesFile: values["routes-file"],
       storybook: values.storybook,

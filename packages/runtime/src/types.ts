@@ -1,8 +1,24 @@
+/**
+ * Decoded pixels, row by row without padding, so no PNG or JPEG has to be decoded. Alpha is ignored.
+ * Do not change `data` until `observe` resolves: it is read in place.
+ */
+export interface RawImageInput {
+  data: Buffer | Uint8Array;
+  width: number;
+  height: number;
+  channels: 3 | 4;
+}
+
+/** Encoded image bytes, an image file path, or raw pixels. */
+export type ImageInput = Buffer | string | RawImageInput;
+
 /** Routes a frame to a second lens when a screen state is active on the main lens. */
 export interface SubLensRule {
   triggerScreenState: string;
   /** Directory of the sub-lens, resolved relative to the parent lens directory. */
   lensDir: string;
+  /** Default `subLensRoiMinSize` for this sub-lens, normally the image size it was trained on. */
+  roiMinSize?: [width: number, height: number];
 }
 
 /** Contents of `lens.json` (docs/SPEC.md, Section 4). */
@@ -23,7 +39,10 @@ export interface LensManifest {
   subLenses: SubLensRule[];
 }
 
-/** Geometry linking the original image, the resized image and the padded model canvas. */
+/**
+ * Geometry linking the original image, the resized image and the padded model canvas. With a `roi`,
+ * `origW` and `origH` are the size of the padded crop instead.
+ */
 export interface CanvasSpec {
   origW: number;
   origH: number;
@@ -31,6 +50,8 @@ export interface CanvasSpec {
   resizedH: number;
   canvasW: number;
   canvasH: number;
+  /** The part of the original image that was cropped out. Absent when all of it was used. */
+  crop?: BBox;
 }
 
 /** `[x1, y1, x2, y2]` in original image pixels. */
@@ -80,6 +101,8 @@ export interface ScreenObservation {
   subLensResult?: ScreenObservation;
   /** Set when a sub-lens was triggered but failed; the main result is still valid. */
   subLensError?: string;
+  /** Set when `skipIdentical` returned an earlier result for the same frame. No model ran. */
+  frameSkipped?: boolean;
 }
 
 export interface ObserveOptions {
@@ -104,4 +127,19 @@ export interface ObserveOptions {
   uniqueRoles?: string[];
   /** Minimum element score for the three checks above. Defaults to `fallbackThreshold`. */
   minTargetScore?: number;
+  /**
+   * Looks only at this part of the image, clamped to it and widened to whole pixels. Results stay in
+   * full image pixels. A sub-lens uses the same region unless `subLensRoi` is set.
+   */
+  roi?: BBox;
+  /**
+   * Pads the `roi` crop to at least this size before it is scaled to the lens's `maxSide`. Pass the
+   * image size the lens was trained on to keep elements at their training scale. Defaults to
+   * `maxSide` on both sides, which never enlarges the crop.
+   */
+  roiMinSize?: [width: number, height: number];
+  /** The `roi` of the sub-lens only, in full image pixels. */
+  subLensRoi?: BBox;
+  /** The `roiMinSize` of the sub-lens only. Defaults to `roiMinSize` of its rule in `lens.json`. */
+  subLensRoiMinSize?: [width: number, height: number];
 }

@@ -28,7 +28,8 @@ export type BBox = [number, number, number, number];
 
 export interface DatasetElement {
   bbox: BBox;
-  role: WebappRole | CanvasRole;
+  /** One of the built-in roles, or a role of your own that the dataset was created with. */
+  role: WebappRole | CanvasRole | (string & {});
   states: ElementState[];
   text: string;
 }
@@ -76,8 +77,15 @@ export interface CaptureOptions {
   seedStart: number;
   /** Page or server to capture. Demo captures start their own server without it. */
   url?: string;
-  /** Replace a dataset that already exists in `out`. */
+  /** Replace a dataset that already exists in `out`, once the new one is complete. */
   overwrite?: boolean;
+  /** Generic, routes and record only: every role the dataset may contain. Default `WEBAPP_ROLES`. */
+  roles?: readonly string[];
+  /**
+   * Generic, routes and record only: on pages that define `window.__UILENS_CANVAS_GT__()`, keep the
+   * labels from the HTML as well as those from the hook. Default false.
+   */
+  mergeCanvasHook?: boolean;
 }
 
 export interface AndroidCaptureOptions extends CaptureOptions {

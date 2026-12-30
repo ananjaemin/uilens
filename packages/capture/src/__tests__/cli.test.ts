@@ -21,6 +21,13 @@ describe("parseCli", () => {
     expect(parse("record --url http://localhost:3000")!.options.viewport).toBeUndefined();
   });
 
+  it("reads custom roles and the canvas merge", () => {
+    for (const command of ["generic", "routes --routes /", "record"]) {
+      expect(parse(`${command} --url http://localhost --roles button,,port --merge-canvas-hook`)).toMatchObject({ options: { roles: ["button", "port"], mergeCanvasHook: true } });
+    }
+    expect(parse("generic --url http://localhost")!.options).toMatchObject({ roles: undefined, mergeCanvasHook: false });
+  });
+
   it("keeps the defaults of the other commands", () => {
     expect(parse("generic --url http://localhost")).toMatchObject({ options: { count: 24, seedStart: 0, explore: true } });
     expect(parse("webapp --seed-start 10")).toMatchObject({ options: { count: 600, seedStart: 10 } });
@@ -40,6 +47,9 @@ describe("parseCli", () => {
     ["record --url http://localhost --routes /", /only apply to routes/],
     ["generic --storybook http://localhost", /only apply to routes/],
     ["record --url http://localhost --explore", /only apply to android and ios/],
+    ["webapp --roles button", /only apply to generic, routes and record/],
+    ["ios --merge-canvas-hook", /only apply to generic, routes and record/],
+    ["generic --url http://localhost --roles ,", /at least one role/],
     ["nothing", /Expected one command: .*routes, record/],
   ])("rejects %s", (line, message) => expect(() => parse(line)).toThrow(message));
 });

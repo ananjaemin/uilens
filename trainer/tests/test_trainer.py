@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+from functools import partial
 
 import numpy as np
 import onnx
@@ -11,11 +12,14 @@ import torch
 from PIL import Image
 from synth import draw_frame, write_dataset
 
+from uilens_trainer import dataset as dataset_module
+from uilens_trainer import train as train_module
 from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rare_state_augment
 from uilens_trainer.dataset import CanvasBucketSampler, UiLensDataset, build_targets, load_records
 from uilens_trainer.decode import decode
 from uilens_trainer.eval import evaluate_lens
-from uilens_trainer.export_onnx import check_parity, export_onnx, make_session, run_session
+from uilens_trainer.export_onnx import PARITY_SHAPES, check_parity, export_lens, export_onnx
+from uilens_trainer.export_onnx import make_session, run_session
 from uilens_trainer.losses import UiLensLoss
 from uilens_trainer.metrics import MetricAccumulator
 from uilens_trainer.model import OUTPUT_NAMES, UiLensNet, count_parameters
@@ -25,8 +29,9 @@ from uilens_trainer.preprocess import (
     preprocess_pil,
     unmap_box,
 )
-from uilens_trainer.presets import WEBAPP_ROLES, build_manifest
-from uilens_trainer.train import build_parser, train
+from uilens_trainer.presets import ELEM_STATES, SCREEN_STATES, WEBAPP_ROLES, build_manifest
+from uilens_trainer.quantize import quantize_onnx_model
+from uilens_trainer.train import build_parser, lr_at, train
 
 MANIFEST = build_manifest("test", WEBAPP_ROLES)
 
@@ -123,6 +128,68 @@ def test_onnx_dynamic_axes_and_parity(net, tmp_path):
         for name in ("hm", "reg", "elem_state", "screen_state"):
             assert ((out[name] >= 0) & (out[name] <= 1)).all()
     assert max(check_parity(net, path).values()) < 1e-4
+
+
+def test_export_lens_int8(net, tmp_path):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 5})
+    source, out = tmp_path / "source", tmp_path / "lens"
+    source.mkdir()
+    checkpoint = source / "best.pt"
+    torch.save({
+        "model": net.state_dict(),
+        "config": {
+            "name": "mixed-int8", "roles": WEBAPP_ROLES, "max_side": 256, "fpn_channels": 64,
+            "elem_states": ELEM_STATES, "screen_states": SCREEN_STATES,
+        },
+    }, checkpoint)
+
+    report = export_lens(checkpoint, out, quantize="int8", calib_dataset=root, calib_split="val",
+                         calib_samples=3, parity_image=root / "images/val_0000.png")
+    assert report["quantization"] == "int8"
+    assert report["quantize_level"] == "balanced"
+    assert "fp32_parity_max_abs_diff" in report and "parity_max_abs_diff" not in report
+    assert report["calib_samples"] == 3
+    assert report["sensitive_backbone_convs"] == []
+    assert report["onnx_size_mb"] < report["fp32_size_mb"] * 0.6
+    excluded = report["excluded_nodes"]
+    assert {"/net/lateral.0/lateral.0.0/Conv", "/net/hm/hm.1/Conv"} <= set(excluded)
+    assert all(not n.startswith(("/net/backbone/", "/net/screen_state/")) for n in excluded)
+    assert (out / "parity_fixture.json").is_file()
+    assert json.loads((out / "lens.json").read_text()) == build_manifest(
+        "mixed-int8", WEBAPP_ROLES, max_side=256
+    )
+
+    path = out / "model.onnx"
+    model = onnx.load(path)
+    onnx.checker.check_model(model)
+    ops = {n.op_type for n in model.graph.node}
+    assert {"QuantizeLinear", "DequantizeLinear"} <= ops
+    initializers = {item.name: item.data_type for item in model.graph.initializer}
+    assert onnx.TensorProto.INT8 in initializers.values()
+    assert onnx.TensorProto.UINT8 in initializers.values()
+    for node in model.graph.node:
+        if node.name in excluded and node.op_type == "Conv":
+            assert initializers[node.input[1]] == onnx.TensorProto.FLOAT
+    session = make_session(path)
+    for h, w in PARITY_SHAPES:
+        output = run_session(session, np.zeros((1, 3, h, w), dtype=np.float32))
+        assert output["hm"].shape == (1, len(WEBAPP_ROLES), h // 4, w // 4)
+        assert all(v.dtype == np.float32 and np.isfinite(v).all() for v in output.values())
+    assert set(p.name for p in source.iterdir()) == {"best.pt"}
+    assert set(p.name for p in out.iterdir()) == {"model.onnx", "lens.json", "parity_fixture.json"}
+
+    fp32 = source / "model.onnx"
+    export_onnx(net, fp32)
+    accurate = quantize_onnx_model(fp32, out / "accurate.onnx", root, level="accurate",
+                                  calib_samples=2, max_side=128)
+    sensitive = accurate["sensitive_backbone_convs"]
+    assert len(set(sensitive)) == 5 and all(n.startswith("/net/backbone/") for n in sensitive)
+    assert set(accurate["excluded_nodes"]) == set(excluded) | set(sensitive)
+    assert accurate["onnx_size_mb"] < accurate["fp32_size_mb"]
+    assert set(p.name for p in source.iterdir()) == {"best.pt", "model.onnx"}
+    assert set(p.name for p in out.iterdir()) == {
+        "model.onnx", "lens.json", "parity_fixture.json", "accurate.onnx",
+    }
 
 
 # --- targets and decoding ----------------------------------------------------------------------
@@ -275,6 +342,22 @@ def test_each_overlay():
     assert [e["role"] for e in out] == ["button", "toast"]
 
 
+@pytest.mark.parametrize(("roles", "synthetic", "states"), [
+    (["slider", "knob"], set(), []),
+    ({"modal_close", "spinner", "toast"}, {"toast"}, ["toast_visible"]),
+    ({"button", "spinner"}, {"spinner"}, []),
+    ({"button", "modal_close"}, {"modal_close", "button"}, ["modal_dimmed"]),
+])
+def test_rare_state_augmentation_only_adds_supported_roles(roles, synthetic, states):
+    image = Image.new("RGB", (640, 384), "white")
+    button = element([10, 10, 130, 50])
+    _, result, screen = rare_state_augment(
+        image, [button], [], random.Random(0), 1.0, 1.0, 1.0, roles=roles
+    )
+    assert {el["role"] for el in result if el["bbox"] != button["bbox"]} == synthetic
+    assert screen == states
+
+
 # --- data loading and training -----------------------------------------------------------------
 
 
@@ -306,6 +389,47 @@ def test_contract_violations_are_rejected(tmp_path, bad):
     (tmp_path / "dataset.jsonl").write_text(json.dumps(rec))
     with pytest.raises(ValueError, match="dataset.jsonl:1"):
         load_records(tmp_path, "train", WEBAPP_ROLES)
+
+
+@pytest.mark.parametrize("roles", ["", "  ", "slider, ,knob", "slider, slider"])
+def test_roles_cli_rejects_empty_or_duplicate_names(roles):
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(["--dataset", "data", "--out", "lens", "--roles", roles])
+    assert error.value.code == 2
+
+
+def test_custom_roles_train_and_export_a_bom_dataset(tmp_path, monkeypatch):
+    roles = ["slider", "knob", "play_btn"]
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    path = root / "dataset.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for rec in records:
+        for index, el in enumerate(rec["elements"]):
+            el["role"] = roles[index % len(roles)]
+    path.write_text("".join(json.dumps(rec) + "\n" for rec in records), encoding="utf-8-sig")
+    assert load_records(root, "train", roles)[0]["id"] == "train_0000"
+
+    # With rare augmentation explicitly on, none of the unsupported overlays may reach targets.
+    monkeypatch.setattr(dataset_module, "rare_state_augment", partial(
+        rare_state_augment, p_modal=1.0, p_spinner=1.0, p_toast=1.0
+    ))
+    sample = UiLensDataset(root, "train", roles, 128, augment=True, rare_aug=True)[0]
+    assert sample["hm"].shape[0] == len(roles)
+    assert not sample["screen_state"].any()
+
+    out = tmp_path / "lens"
+    args = build_parser().parse_args([
+        "--dataset", str(root), "--out", str(out), "--roles", " slider, knob, play_btn ",
+        "--steps", "1", "--batch-size", "2", "--max-side", "128",
+        "--device", "cpu", "--workers", "0", "--no-pretrained",
+    ])
+    report = train(args)
+    assert report["config"]["roles"] == roles
+    assert report["rare_aug"] is False
+    manifest = json.loads((out / "lens.json").read_text())
+    assert manifest["roles"] == roles
+    output = run_session(make_session(out / "model.onnx"), np.zeros((1, 3, 96, 128), np.float32))
+    assert output["hm"].shape == (1, len(roles), 24, 32)
 
 
 def test_five_steps_reduce_loss(tmp_path):
@@ -342,7 +466,7 @@ def test_heatmap_scores_escape_the_bias_prior(tmp_path):
     assert out["hm"][batch["hm"] == 1].sigmoid().mean() > 0.5
 
 
-def test_train_resume_export_eval_end_to_end(tmp_path):
+def test_train_resume_export_eval_end_to_end(tmp_path, monkeypatch):
     root = write_dataset(tmp_path / "data", {"train": 4, "val": 2, "test": 2})
     out = tmp_path / "lens"
 
@@ -351,10 +475,36 @@ def test_train_resume_export_eval_end_to_end(tmp_path):
         argv += ["--device", "cpu", "--workers", 0, "--no-pretrained", *extra]
         return train(build_parser().parse_args([str(a) for a in argv]))
 
-    run("--steps", 2)
-    sub_lens = ["--sub-lens", "embedded_canvas=../canvas-nodetrail"]
-    report = run("--steps", 3, "--resume", out / "last.pt", *sub_lens)
-    assert report["history"][-1]["step"] == 3
+    first = run("--steps", 2)
+    assert first["adapt_schedule"] == "global" and first["reset_optimizer"] is False
+    # An unreachable score simulates resuming onto a harder dataset in the same directory.
+    resume = out / "best.pt"
+    checkpoint = torch.load(resume, map_location="cpu", weights_only=True)
+    checkpoint["best_score"] = 2.0
+    torch.save(checkpoint, resume)
+    start = checkpoint["step"]
+    local_lrs = []
+
+    def record_lr(step, total, base):
+        rate = lr_at(step, total, base)
+        local_lrs.append((step, total, rate))
+        return rate
+
+    monkeypatch.setattr(train_module, "lr_at", record_lr)
+    sub_lens = ["--sub-lens", "embedded_canvas=../canvas-nodetrail@960x640"]
+    report = run("--steps", start + 4, "--resume", resume, "--adapt-schedule", "local",
+                 "--reset-optimizer", *sub_lens)
+    assert report["history"][:len(checkpoint["history"])] == checkpoint["history"]
+    assert report["history"][-1]["step"] == start + 4
+    assert report["best_score"] < 2.0 and report["exported_checkpoint"] == "best.pt"
+    selected_step = torch.load(resume, map_location="cpu", weights_only=True)["step"]
+    assert selected_step >= start
+    assert report["adapt_schedule"] == "local" and report["reset_optimizer"] is True
+    assert json.loads((out / "metrics.json").read_text())["reset_optimizer"] is True
+    assert local_lrs == [(i, 4, lr_at(i, 4, report["lr"])) for i in range(4)]
+    assert local_lrs[0][2] > lr_at(start, start + 4, report["lr"])
+    last_optimizer = torch.load(out / "last.pt", map_location="cpu", weights_only=True)["optimizer"]
+    assert {state["step"].item() for state in last_optimizer["state"].values()} == {4}
     for name in ("best.pt", "last.pt", "metrics.json", "model.onnx", "lens.json"):
         assert (out / name).exists(), name
 
@@ -362,7 +512,11 @@ def test_train_resume_export_eval_end_to_end(tmp_path):
     assert manifest["maxSide"] == 256
     assert manifest["roles"] == WEBAPP_ROLES
     assert manifest["subLenses"] == [
-        {"triggerScreenState": "embedded_canvas", "lensDir": "../canvas-nodetrail"}
+        {
+            "triggerScreenState": "embedded_canvas",
+            "lensDir": "../canvas-nodetrail",
+            "roiMinSize": [960, 640],
+        }
     ]
     fixture = json.loads((out / "parity_fixture.json").read_text())
     assert (out / fixture["image"]).resolve() == (root / "images/val_0000.png").resolve()
@@ -373,3 +527,16 @@ def test_train_resume_export_eval_end_to_end(tmp_path):
     assert metrics["images"] == 2
     assert metrics["ort_latency_ms"]["median"] > 0
     assert {"control_f1", "role_accuracy", "behind_modal_fp", "onnx_size_mb"} <= set(metrics)
+
+    # Same-dir resume preserves a better existing best.pt when resumed steps score lower.
+    previous_best = resume.read_bytes()
+    scores = iter([0.95, 0.50])
+    monkeypatch.setattr(train_module, "selection_score", lambda _: next(scores))
+    preserved = run("--steps", start + 5, "--resume", out / "last.pt", *sub_lens)
+    assert preserved["best_score"] == pytest.approx(0.95)
+    assert preserved["exported_checkpoint"] == "best.pt"
+    assert resume.read_bytes() == previous_best
+    assert preserved["adapt_schedule"] == "global" and preserved["reset_optimizer"] is False
+    assert local_lrs[4:] == [(start + 4, start + 5, lr_at(start + 4, start + 5, preserved["lr"]))]
+    last_optimizer = torch.load(out / "last.pt", map_location="cpu", weights_only=True)["optimizer"]
+    assert {state["step"].item() for state in last_optimizer["state"].values()} == {5}

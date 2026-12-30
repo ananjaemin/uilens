@@ -54,6 +54,16 @@ export function parseManifest(json: unknown, source = 'lens.json'): LensManifest
     if (!manifest.screenStates.includes(rule.triggerScreenState)) {
       fail(`sub-lens trigger "${rule.triggerScreenState}" is not one of "screenStates"`);
     }
+    if (rule.roiMinSize !== undefined && !isSize(rule.roiMinSize)) {
+      fail('sub-lens "roiMinSize" must be two positive integers');
+    }
   }
   return manifest;
+}
+
+/** Whether `value` is a `[width, height]` in whole pixels. */
+export function isSize(value: unknown): value is [width: number, height: number] {
+  return (
+    Array.isArray(value) && value.length === 2 && value.every((v) => Number.isInteger(v) && v > 0)
+  );
 }

@@ -32,6 +32,18 @@ export function labelPage(): PageGroundTruth {
     return false;
   };
 
+  const isModal = (el: Element) => el instanceof HTMLDialogElement && el.matches(":modal");
+  /** Drawn above the page, so its ancestors neither clip nor fade it. */
+  const inTopLayer = (el: Element) => isModal(el) || (el.hasAttribute("popover") && el.matches(":popover-open"));
+  const isInert = (el: Element): boolean => {
+    for (let node: Element | null = el; node; node = parentOf(node)) {
+      if (node.hasAttribute("inert")) return true;
+      // A modal dialog stays usable inside an inert parent. A popover does not.
+      if (isModal(node)) return false;
+    }
+    return false;
+  };
+
   /** Walk every element, including open shadow roots, in document order. */
   const all: Element[] = [];
   const walk = (root: Document | ShadowRoot) => {
@@ -83,9 +95,11 @@ export function labelPage(): PageGroundTruth {
     let rect = clip(full, viewport);
     let opacity = ignoreOpacity ? 1 : Number(style.opacity);
     let position = style.position;
-    for (let parent = parentOf(el); parent && parent !== document.body && parent !== document.documentElement; parent = parentOf(parent)) {
+    for (let node = el, parent = parentOf(el); parent && !inTopLayer(node); node = parent, parent = parentOf(parent)) {
       const parentStyle = getComputedStyle(parent);
       opacity *= Number(parentStyle.opacity);
+      // The page itself scrolls through <html> and <body>, but can still be faded out with them.
+      if (parent === document.body || parent === document.documentElement) continue;
       // Fixed elements escape the scroll containers around them.
       if (position !== "fixed" && !/^(visible|contents)$/.test(parentStyle.overflow)) rect = clip(rect, rectOf(parent));
       if (position !== "fixed" && parentStyle.position === "fixed") position = "fixed";
@@ -119,7 +133,7 @@ export function labelPage(): PageGroundTruth {
   }
 
   const isDialog = (el: Element) =>
-    attr(el, "aria-modal") === "true" || (el instanceof HTMLDialogElement && el.matches(":modal"));
+    attr(el, "aria-modal") === "true" || isModal(el);
   const isFloating = (el: Element) => {
     for (let node: Element | null = el; node && node !== document.body; node = parentOf(node)) {
       if (getComputedStyle(node).position === "fixed") return true;
@@ -174,14 +188,16 @@ export function labelPage(): PageGroundTruth {
 
   function statesOf(el: Element, role: WebappRole): ElementState[] {
     const states: ElementState[] = [];
-    if (el.matches(":disabled") || attr(el, "aria-disabled") === "true") states.push("disabled");
+    const behindModal = openDialogs.length > 0 && !openDialogs.some((dialog) => contains(dialog, el));
+    // Pages often make everything behind a modal inert. That is occluded, not disabled.
+    if (el.matches(":disabled") || attr(el, "aria-disabled") === "true" || (!behindModal && isInert(el))) states.push("disabled");
     const current = attr(el, "aria-current");
     const on = ["aria-selected", "aria-checked", "aria-pressed"].some((name) => attr(el, name) === "true");
     if (on || (current && current !== "false") || (el instanceof HTMLInputElement && role === "checkbox_toggle" && el.checked)) {
       states.push("active_selected");
     }
     if (/button/.test(role) && (attr(el, "aria-busy") === "true" || [...el.querySelectorAll("*")].some(isSpinner))) states.push("loading_inline");
-    if (openDialogs.length && !openDialogs.some((dialog) => contains(dialog, el))) states.push("occluded_behind_modal");
+    if (behindModal) states.push("occluded_behind_modal");
     return states;
   }
 

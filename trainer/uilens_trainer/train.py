@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -71,8 +72,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
     preset = PRESETS[args.preset]
-    roles = preset["roles"]
-    rare_aug = preset["rare_aug"] if args.rare_aug is None else args.rare_aug
+    custom_roles = args.roles
+    adapt_schedule = args.adapt_schedule
+    reset_optimizer = args.reset_optimizer
+    roles = preset["roles"] if custom_roles is None else custom_roles
+    rare_aug = args.rare_aug
+    if rare_aug is None:
+        rare_aug = (
+            preset["rare_aug"] if custom_roles is None
+            else {"button", "modal_close", "toast", "spinner"}.issubset(roles)
+        )
     config = {
         "name": args.name or f"uilens-{args.preset}",
         "preset": args.preset,
@@ -98,6 +107,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         len(roles), fpn_channels=args.fpn_channels, pretrained=args.pretrained and not args.resume
     )
     start, best = 0, -1.0
+    best_written = False
     history: list[dict[str, Any]] = []
     ckpt = None
     if args.resume:
@@ -105,14 +115,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         for key in ("roles", "elem_states", "screen_states", "fpn_channels", "max_side"):
             if ckpt["config"][key] != config[key]:
                 raise ValueError(f"--resume checkpoint has a different {key}")
-        net.load_state_dict(ckpt["model"])
-        start, best, history = ckpt["step"], ckpt["best_score"], ckpt["history"]
+        start, history = ckpt["step"], list(ckpt["history"])
         if start >= args.steps:
             raise ValueError(f"checkpoint is at step {start}, --steps must be larger")
+        prior_best = out / "best.pt"
+        if prior_best.is_file():
+            prior = torch.load(prior_best, map_location="cpu", weights_only=True)
+            if all(
+                prior["config"][k] == config[k]
+                for k in ("roles", "elem_states", "screen_states", "fpn_channels", "max_side")
+            ):
+                net.load_state_dict(prior["model"])
+                net.to(device)
+                prior_score = selection_score(
+                    validate(net, val_set, manifest, device, args.eval_limit)
+                )
+                if math.isfinite(prior_score):
+                    best = prior_score
+                    best_written = True
+        net.load_state_dict(ckpt["model"])
     net.to(device).train()
     criterion = UiLensLoss().to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
-    if ckpt:
+    if ckpt and not reset_optimizer:
         optimizer.load_state_dict(ckpt["optimizer"])
 
     sampler = CanvasBucketSampler(train_set, args.batch_size, args.steps - start, args.seed + start)
@@ -130,25 +155,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     def save(name: str, step: int) -> None:
-        torch.save(
-            {
-                "model": net.state_dict(),
-                "optimizer": optimizer.state_dict(),
-                "step": step,
-                "best_score": best,
-                "history": history,
-                "config": config,
-            },
-            out / name,
-        )
+        with tempfile.TemporaryDirectory(prefix=".uilens-checkpoint-", dir=out) as tmp:
+            checkpoint = Path(tmp) / name
+            torch.save(
+                {
+                    "model": net.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "step": step,
+                    "best_score": best,
+                    "history": history,
+                    "config": config,
+                },
+                checkpoint,
+            )
+            checkpoint.replace(out / name)
 
     eval_every = args.eval_every or max(1, args.steps // 6)
     began = time.perf_counter()
     running: dict[str, torch.Tensor] = {}
     since = 0
+    schedule_start = start if adapt_schedule == "local" else 0
     for step, batch in enumerate(tqdm(loader, desc="train", mininterval=2), start + 1):
         for group in optimizer.param_groups:
-            group["lr"] = lr_at(step - 1, args.steps, args.lr)
+            group["lr"] = lr_at(step - schedule_start - 1, args.steps - schedule_start, args.lr)
         batch = {k: v.to(device) for k, v in batch.items()}
         losses = criterion(net(batch["image"]), batch)
         optimizer.zero_grad(set_to_none=True)
@@ -174,12 +203,11 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if score >= best:
                 best = score
                 save("best.pt", step)
+                best_written = True
             save("last.pt", step)
 
     seconds = time.perf_counter() - began
-    best_ckpt = out / "best.pt"
-    if not best_ckpt.exists():  # resumed into a new directory without beating the old score
-        best_ckpt = out / "last.pt"
+    best_ckpt = out / ("best.pt" if best_written else "last.pt")
     parity_image = val_set.root / val_set.records[0]["image"]
     export = export_lens(best_ckpt, out, parity_image=parity_image)
     report = {
@@ -188,6 +216,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "steps": args.steps,
         "batch_size": args.batch_size,
         "lr": args.lr,
+        "adapt_schedule": adapt_schedule,
+        "reset_optimizer": reset_optimizer,
         "rare_aug": rare_aug,
         "selection_split": val_split,
         "best_score": best,
@@ -200,11 +230,21 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def parse_roles(value: str) -> list[str]:
+    roles = [role.strip() for role in value.split(",")]
+    if not all(roles):
+        raise argparse.ArgumentTypeError("expected a comma-separated list of non-empty roles")
+    if len(set(roles)) != len(roles):
+        raise argparse.ArgumentTypeError("roles must be unique")
+    return roles
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train a uilens lens and export it to ONNX.")
     p.add_argument("--dataset", required=True, help="directory containing dataset.jsonl")
     p.add_argument("--out", required=True, help="output lens directory")
     p.add_argument("--preset", choices=[*PRESETS], default="webapp")
+    p.add_argument("--roles", type=parse_roles, help="comma-separated roles overriding the preset")
     p.add_argument("--name", help="lens name (default: uilens-<preset>)")
     p.add_argument("--steps", type=int, default=1200, help="total steps, including resumed ones")
     p.add_argument("--batch-size", type=int, default=8)
@@ -213,10 +253,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fpn-channels", type=int, default=64)
     p.add_argument("--resume", help="checkpoint to continue from, usually last.pt")
     p.add_argument(
+        "--adapt-schedule", choices=["global", "local"], default="global",
+        help="learning rate schedule over all steps or just the resumed run (default: global)",
+    )
+    p.add_argument(
+        "--reset-optimizer", action="store_true", help="start fresh AdamW moments when resuming"
+    )
+    p.add_argument(
         "--rare-aug",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="synthetic modal, toast and spinner states (default: on for webapp, off for canvas)",
+        help="synthetic modal, toast and spinner states (custom roles default on if all are supported)",
     )
     p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--sub-lens", type=parse_sub_lens, action="append", metavar="STATE=DIR")

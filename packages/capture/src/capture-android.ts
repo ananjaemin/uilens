@@ -396,6 +396,9 @@ export async function captureAndroid(options: AndroidCaptureOptions, adb: Adb = 
     log(`Capturing ${pkg} on ${serial}`);
     const explorer = new Explorer(device, writer, pkg, options.count, log);
     await (explore ? explorer.exploreApp() : explorer.captureCurrent());
+  } catch (error) {
+    writer.abort();
+    throw error;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

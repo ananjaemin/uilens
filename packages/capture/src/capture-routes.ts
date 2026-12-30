@@ -93,11 +93,11 @@ async function waitForStory(page: Page): Promise<void> {
  * share a split. A target that does not load is reported and left out.
  */
 export async function captureRoutes(options: RoutesCaptureOptions): Promise<CaptureSummary> {
-  const { out, overwrite, count = 120, log = () => {} } = options;
+  const { out, overwrite, roles, mergeCanvasHook, count = 120, log = () => {} } = options;
   const targets = await findTargets(options);
   if (count < targets.length) log(`${targets.length} pages found, but only ${count} frames requested: the last ${targets.length - count} pages are left out`);
 
-  const collector = createPlaywrightCollector({ out, overwrite, prefix: "routes", maxFrames: count, log });
+  const collector = createPlaywrightCollector({ out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count, log });
   await collector.ready();
 
   // Each round visits every target once, and neighbours get different variants.
@@ -129,6 +129,9 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
         await context.close();
       }
     }
+  }).catch(async (error: unknown) => {
+    await collector.abort();
+    throw error;
   });
   return collector.finish();
 }

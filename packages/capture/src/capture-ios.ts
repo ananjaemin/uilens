@@ -295,6 +295,9 @@ export async function captureIos(options: IosCaptureOptions, run: Run = execRun)
     log(`Capturing ${bundle} on ${simulator.name} (${simulator.udid})`);
     const explorer = new Explorer(device, writer, bundle, options.count, log);
     await (explore ? explorer.exploreApp() : explorer.captureCurrent());
+  } catch (error) {
+    writer.abort();
+    throw error;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

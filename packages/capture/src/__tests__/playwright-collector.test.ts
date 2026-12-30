@@ -211,6 +211,26 @@ describe("createPlaywrightCollector", () => {
     await expect(required.finish()).rejects.toThrow(/does not define/);
   });
 
+  it("keeps the HTML labels next to the canvas hook when asked to", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["link", "node_1"] });
+    await page.goto(`${app.url}/canvas`);
+    await collector.capture(page);
+    const { roles } = await collector.finish();
+    expect(roles).toEqual({ link: 3, node_1: 1 });
+    expect((await readFrames(out))[0]).toMatchObject({
+      screen_states: ["embedded_canvas"], elements: [{ text: "Home" }, { text: "Settings" }, { text: "User" }, { role: "node_1", bbox: [10, 20, 60, 70] }],
+    });
+  });
+
+  it("does not repeat a screen state that the HTML and the hook both report", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["port"] });
+    await page.setContent(`<canvas width="700" height="500"></canvas><script>window.__UILENS_CANVAS_GT__ = () => ({
+      screen_states: ["embedded_canvas", "empty_state"], elements: [{ bbox: [10, 20, 60, 70], role: "port", states: [], text: "" }] })</script>`);
+    await collector.capture(page, { screenGroup: "canvas" });
+    await collector.finish();
+    expect((await readFrames(out))[0]).toMatchObject({ screen_states: ["embedded_canvas", "empty_state"], elements: [{ role: "port" }] });
+  });
+
   it("reports the original broken label even when the error callback throws", async () => {
     const collector = createPlaywrightCollector({ out, onError: () => { throw new Error("reporter failed"); } });
     collector.attach(page, { settleMs: 0 });
@@ -227,7 +247,8 @@ describe("createPlaywrightCollector", () => {
     await expect(DatasetWriter.create(out, ".*", [], true)).rejects.toThrow(/prefix/);
     expect(await readFrames(out)).toHaveLength(1);
     await createPlaywrightCollector({ out, overwrite: true }).ready();
-    expect(await readdir(join(out, "images"))).toEqual([]);
+    expect(await readdir(join(out, "images"))).toEqual(["playwright_00000.png"]);
+    expect(await readFrames(out)).toHaveLength(1);
     expect(() => createPlaywrightCollector({ out, prefix: "../x" })).toThrow(/prefix/);
     expect(() => createPlaywrightCollector({ out, maxFrames: 0 })).toThrow(/maxFrames/);
   });

@@ -14,7 +14,7 @@ const SETTLE_MS = 350;
  * closes, on Ctrl+C or when `signal` aborts, and then writes the dataset.
  */
 export async function captureRecord(options: RecordCaptureOptions): Promise<CaptureSummary> {
-  const { out, overwrite, count = 60, viewport = { width: 1280, height: 720 }, headless = false, signal, log = () => {} } = options;
+  const { out, overwrite, roles, mergeCanvasHook, count = 60, viewport = { width: 1280, height: 720 }, headless = false, signal, log = () => {} } = options;
   if (!options.url) throw new Error("The record capture needs --url");
   const url = httpUrl(options.url);
   signal?.throwIfAborted();
@@ -24,6 +24,8 @@ export async function captureRecord(options: RecordCaptureOptions): Promise<Capt
   const collector = createPlaywrightCollector({
     out,
     overwrite,
+    roles,
+    mergeCanvasHook,
     prefix: "record",
     maxFrames: count,
     log,
@@ -71,6 +73,9 @@ export async function captureRecord(options: RecordCaptureOptions): Promise<Capt
       if (options.browser) await context?.close();
       else await browser.close();
     }
+  } catch (error) {
+    await collector.abort();
+    throw error;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

@@ -19,14 +19,14 @@ export function formatCompactSummary(
     `screen: [${obs.activeScreenStates.join(', ')}]`,
     `suppressed_occluded: ${obs.suppressedOccluded}`,
   ];
-  if (obs.needsFallback) lines.push('needs_fallback: true');
+  lines.push(...formatFallback(obs));
   lines.push(...formatElements(obs.elements, opts));
 
   const sub = obs.subLensResult;
   if (sub) {
     lines.push('sub_lens:', `  lens: ${sub.lens.name}@${sub.lens.version}`);
-    if (sub.needsFallback) lines.push('  needs_fallback: true');
-    lines.push(...formatElements(sub.elements, opts).map((line) => `  ${line}`));
+    const body = [...formatFallback(sub), ...formatElements(sub.elements, opts)];
+    lines.push(...body.map((line) => `  ${line}`));
   } else if (obs.subLensError) {
     lines.push(`sub_lens_error: ${obs.subLensError}`);
   }
@@ -61,6 +61,12 @@ export function compareToVlmScreenshot(
 ): TokenComparison {
   const tokens = estimateTokens(text);
   return { tokens, vlmTokens, savedTokens: vlmTokens - tokens, ratio: vlmTokens / tokens };
+}
+
+function formatFallback({ needsFallback, fallbackReasons }: ScreenObservation): string[] {
+  if (!needsFallback) return [];
+  if (fallbackReasons.length === 0) return ['needs_fallback: true'];
+  return ['needs_fallback: true', `fallback_reasons: [${fallbackReasons.join(', ')}]`];
 }
 
 function formatElements(elements: DetectedElement[], { boxes = true }: CompactFormatOptions) {
