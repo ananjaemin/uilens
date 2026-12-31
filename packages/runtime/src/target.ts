@@ -34,34 +34,46 @@ export function selectTarget(
   // Without criteria every element matches, and the best one would be an arbitrary click.
   if (role === undefined && state === undefined) return refuse('no_criteria');
 
-  const withRole = obs.elements.filter(
-    (el) => el.score >= minScore && (role === undefined || el.role === role),
-  );
-  if (role !== undefined && withRole.length === 0) return refuse(`missing_role:${role}`);
-  const matches = withRole.filter((el) => state === undefined || el.states.includes(state));
-  if (matches.length === 0) return refuse(`missing_state:${state}`);
-  if (matches.length > 1 && !allowMultiple) {
-    return refuse(role === undefined ? `ambiguous_state:${state}` : `ambiguous_role:${role}`);
+  let element: DetectedElement | null = null;
+  let hasRole = false;
+  for (const el of obs.elements) {
+    if (!(el.score >= minScore) || (role !== undefined && el.role !== role)) continue;
+    hasRole = true;
+    if (state !== undefined && !el.states.includes(state)) continue;
+    if (element && !allowMultiple) {
+      return refuse(role === undefined ? `ambiguous_state:${state}` : `ambiguous_role:${role}`);
+    }
+    // On equal scores the first element wins.
+    if (!element || el.score > element.score) element = el;
   }
-  const element = matches.reduce((best, el) => (el.score > best.score ? el : best));
-  return { element, confident: true, reason: null };
+  if (element) return { element, confident: true, reason: null };
+  return refuse(role !== undefined && !hasRole ? `missing_role:${role}` : `missing_state:${state}`);
 }
 
 /** Reasons the caller's required targets cannot be trusted. Empty when nothing was required. */
 export function targetFallbackReasons(elements: DetectedElement[], opts: ObserveOptions): string[] {
+  const { requiredRoles, requiredStates, uniqueRoles } = opts;
+  if (!requiredRoles?.length && !requiredStates?.length && !uniqueRoles?.length) return [];
+
   const minScore = opts.minTargetScore ?? opts.fallbackThreshold ?? DEFAULT_FALLBACK_THRESHOLD;
-  const confident = elements.filter((el) => el.score >= minScore);
-  const countRole = (role: string) => confident.filter((el) => el.role === role).length;
-  const reasons = [
-    ...(opts.requiredRoles ?? [])
-      .filter((role) => countRole(role) === 0)
-      .map((role) => `missing_role:${role}`),
-    ...(opts.requiredStates ?? [])
-      .filter((state) => !confident.some((el) => el.states.includes(state)))
-      .map((state) => `missing_state:${state}`),
-    ...(opts.uniqueRoles ?? [])
-      .filter((role) => countRole(role) > 1)
-      .map((role) => `ambiguous_role:${role}`),
-  ];
-  return [...new Set(reasons)];
+  const roleCounts = new Map<string, number>();
+  const states = new Set<string>();
+  for (const el of elements) {
+    if (!(el.score >= minScore)) continue;
+    roleCounts.set(el.role, (roleCounts.get(el.role) ?? 0) + 1);
+    for (const state of el.states) states.add(state);
+  }
+
+  // A set, because callers may list the same role twice.
+  const reasons = new Set<string>();
+  for (const role of requiredRoles ?? []) {
+    if (!roleCounts.has(role)) reasons.add(`missing_role:${role}`);
+  }
+  for (const state of requiredStates ?? []) {
+    if (!states.has(state)) reasons.add(`missing_state:${state}`);
+  }
+  for (const role of uniqueRoles ?? []) {
+    if ((roleCounts.get(role) ?? 0) > 1) reasons.add(`ambiguous_role:${role}`);
+  }
+  return [...reasons];
 }

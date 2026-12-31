@@ -1,12 +1,16 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { UiLensEngine } from './engine.js';
+// Types only: loading the engine pulls in ONNX Runtime and sharp, which `main` does once it needs them.
+import type { UiLensEngine } from './engine.js';
 import { compareToVlmScreenshot, formatCompactSummary, formatJson } from './format.js';
 import type { ScreenObservation } from './types.js';
 
 const USAGE = `Usage:
   uilens observe <imagePath> --lens <lensDir> [--format compact|json] [--threshold 0.35] [--threads 4] [--execution cpu|coreml] [--no-boxes]
+  uilens observe <imagePath> <imagePath>... --lens <lensDir> [--skip-identical] [same options]
+  uilens observe --batch --lens <lensDir> [--skip-identical] [same options] < imagePaths.txt
   uilens bench <imagePath> --lens <lensDir> [--runs 50] [--warmup 5] [--threads 4] [--execution cpu|coreml]
 
 Options:
@@ -15,9 +19,17 @@ Options:
   --threads    CPU threads (default: 4)
   --execution  cpu (default) or coreml. CoreML needs Apple Silicon and about 0.5 s to start, so it
                pays off in bench or a long-lived process, not for one image
+  --batch      observe the image paths on stdin, one per line, as they arrive. Blank lines are skipped
+  --skip-identical
+               reuse the result of a recent image with exactly the same bytes (default: off)
   --no-boxes   compact only: print click centers without bounding boxes
   --runs       measured runs (default: 50)
-  --warmup     unmeasured runs first (default: 5)`;
+  --warmup     unmeasured runs first (default: 5)
+
+Several images or --batch load the lens once and write one result per image, in order:
+  json         one line per image: {"imagePath": ..., <observation>} or {"imagePath": ..., "error": ...}
+  compact      "image: <path>", then the summary or "error: ...", then a blank line
+An image that fails does not stop the rest, but the exit code is then 1.`;
 
 class UsageError extends Error {}
 
@@ -27,11 +39,23 @@ async function main(argv: string[]): Promise<void> {
     console.log(USAGE);
     return;
   }
-  const [command, imagePath, ...extra] = positionals;
+  const [command, ...imagePaths] = positionals;
   if (command !== 'observe' && command !== 'bench') {
     throw new UsageError(command ? `Unknown command: ${command}` : 'Missing command');
   }
-  if (!imagePath || extra.length > 0) throw new UsageError('Expected exactly one image path');
+  const { batch = false, 'skip-identical': skipIdentical = false } = values;
+  if (command === 'bench') {
+    if (batch || skipIdentical) {
+      throw new UsageError('--batch and --skip-identical only work with observe');
+    }
+    if (imagePaths.length !== 1 || !imagePaths[0]) {
+      throw new UsageError('Expected exactly one image path');
+    }
+  } else if (batch) {
+    if (imagePaths.length > 0) throw new UsageError('--batch reads image paths from stdin only');
+  } else if (imagePaths.length === 0 || imagePaths.includes('')) {
+    throw new UsageError('Expected at least one image path');
+  }
   if (!values.lens) throw new UsageError('Missing --lens <lensDir>');
   const format = values.format ?? 'compact';
   if (format !== 'compact' && format !== 'json') {
@@ -57,22 +81,96 @@ async function main(argv: string[]): Promise<void> {
     }
   }
 
-  const engine = await UiLensEngine.load(values.lens, { threads, execution });
+  const { UiLensEngine } = await import('./engine.js');
+  const engine = await UiLensEngine.load(values.lens, { threads, execution, skipIdentical });
   try {
     if (command === 'bench') {
-      await bench(engine, await readFile(imagePath), { runs, warmup, threads, threshold });
+      await bench(engine, await readFile(imagePaths[0]), { runs, warmup, threads, threshold });
       return;
     }
-    const observation = await engine.observe(imagePath, { threshold });
+    const boxes = !values['no-boxes'];
+    if (batch || imagePaths.length > 1) {
+      const paths = batch ? stdinLines() : imagePaths;
+      const allRead = await observeEach(engine, paths, { format, boxes, threshold });
+      if (!allRead) process.exitCode = 1;
+      return;
+    }
+    const observation = await engine.observe(imagePaths[0], { threshold });
     for (const warning of coreMlFallbacks(observation)) console.error(warning);
     console.log(
       format === 'json'
         ? formatJson(observation)
-        : formatCompactSummary(observation, { boxes: !values['no-boxes'] }),
+        : formatCompactSummary(observation, { boxes }),
     );
   } finally {
     await engine.close();
   }
+}
+
+/**
+ * Writes one result per image as soon as it is ready. Returns false when an image failed. Stops
+ * early, without an error, when nothing reads stdout any more, as with `| head`.
+ */
+async function observeEach(
+  engine: UiLensEngine,
+  imagePaths: Iterable<string> | AsyncIterable<string>,
+  opts: { format: 'compact' | 'json'; boxes: boolean; threshold?: number },
+): Promise<boolean> {
+  const { format, boxes, threshold } = opts;
+  const warned = new Set<string>();
+  let allRead = true;
+  // `write` below reports the same error. Without a listener it would also crash the process.
+  process.stdout.on('error', () => {});
+  for await (const imagePath of imagePaths) {
+    let text: string;
+    try {
+      const observation = await engine.observe(imagePath, { threshold });
+      for (const warning of coreMlFallbacks(observation)) {
+        if (!warned.has(warning)) console.error(warning);
+        warned.add(warning);
+      }
+      text =
+        format === 'json'
+          ? JSON.stringify({ imagePath, ...JSON.parse(formatJson(observation)) })
+          : `image: ${imagePath}\n${formatCompactSummary(observation, { boxes })}`;
+    } catch (cause) {
+      allRead = false;
+      const error = cause instanceof Error ? cause.message.trim() : String(cause);
+      console.error(`uilens: ${imagePath}: ${error}`);
+      text =
+        format === 'json'
+          ? JSON.stringify({ imagePath, error })
+          : `image: ${imagePath}\nerror: ${error}`;
+    }
+    // A blank line ends a compact result, so the result itself, e.g. a long error, must have none.
+    text = format === 'json' ? `${text}\n` : `${text.replace(/\n\s*\n/g, '\n')}\n\n`;
+    try {
+      await write(text);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EPIPE') break;
+      throw error;
+    }
+  }
+  return allRead;
+}
+
+async function* stdinLines(): AsyncGenerator<string> {
+  const { stdin } = process;
+  try {
+    for await (const line of createInterface({ input: stdin, crlfDelay: Infinity })) {
+      if (line.trim()) yield line;
+    }
+  } finally {
+    // After a broken stdout, an open stdin would keep the process alive.
+    stdin.destroy();
+  }
+}
+
+/** Resolves once the text has left this process, so a slow reader slows us down. */
+function write(text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
 }
 
 async function bench(
@@ -130,6 +228,8 @@ function parseCliArgs(argv: string[]) {
         runs: { type: 'string' },
         warmup: { type: 'string' },
         'no-boxes': { type: 'boolean' },
+        batch: { type: 'boolean' },
+        'skip-identical': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     });
