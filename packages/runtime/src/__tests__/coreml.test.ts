@@ -82,14 +82,21 @@ describe('CoreML execution', () => {
 
   interface FakeCoreMl {
     beforeCreate?: () => Promise<void> | void;
-    /** Changes the outputs of a session's nth run, as a broken CoreML would. Run 0 is its check. */
+    /** Changes the outputs of a session's nth run, as a broken CoreML would. Run 0 is its check and first frame. */
     distort?: (outputs: Record<string, ort.Tensor>, run: number) => void;
     /** Whether CoreML takes any operator. Default true. */
     assigned?: boolean;
+    /** How many operators CoreML leaves to the CPU. Default 0. */
+    cpuOperators?: number;
   }
 
   /** Runs "CoreML" sessions on the CPU, so these tests behave the same on every platform. */
-  function fakeCoreMl({ beforeCreate = () => {}, distort = () => {}, assigned = true }: FakeCoreMl = {}) {
+  function fakeCoreMl({
+    beforeCreate = () => {},
+    distort = () => {},
+    assigned = true,
+    cpuOperators = 0,
+  }: FakeCoreMl = {}) {
     const sessions: { shape: unknown; run: ReturnType<typeof vi.fn>; release: ReturnType<typeof vi.fn> }[] = [];
     let attempts = 0;
     vi.spyOn(ort.InferenceSession, 'create').mockImplementation((async (
@@ -113,7 +120,10 @@ describe('CoreML execution', () => {
         const file = path.join(path.dirname(options.profileFilePrefix!), profile);
         const text = readFileSync(file, 'utf8');
         expect(text).toContain('CPUExecutionProvider');
-        if (assigned) writeFileSync(file, text.replaceAll('CPUExecutionProvider', 'CoreMLExecutionProvider'));
+        if (!assigned) return;
+        const events = JSON.parse(text.replaceAll('CPUExecutionProvider', 'CoreMLExecutionProvider'));
+        const onCpu = { args: { provider: 'CPUExecutionProvider' } };
+        writeFileSync(file, JSON.stringify([...events, ...Array(cpuOperators).fill(onCpu)]));
       };
       const [input] = session.inputMetadata;
       sessions.push({
@@ -148,6 +158,28 @@ describe('CoreML execution', () => {
     expect(coreml.attempts()).toBe(2);
   });
 
+  it('uses the run that checked a session as the result of its first frame', async () => {
+    const coreml = fakeCoreMl();
+    const engine = await load();
+    const [image, other] = [await screen(640, 320), await sharp(await screen(640, 320)).negate().png().toBuffer()];
+    const cpu = await load({ execution: 'cpu' });
+    // The second frame waits for the same session but must not get the first frame's result.
+    const [first, second] = await Promise.all([engine.observe(image), engine.observe(other)]);
+    expect(coreml.sessions[0].run).toHaveBeenCalledTimes(2);
+    expect(first.ortLatencyMs).toBeGreaterThan(0);
+    expect(first.ortLatencyMs).toBeLessThan(first.totalLatencyMs);
+    expect(first.screenStateScores).toEqual((await cpu.observe(image)).screenStateScores);
+    expect(second.screenStateScores).toEqual((await cpu.observe(other)).screenStateScores);
+    expect(first.screenStateScores).not.toEqual(second.screenStateScores);
+    await engine.observe(image);
+    expect(coreml.sessions[0].run).toHaveBeenCalledTimes(3);
+  });
+
+  it('accepts a few operators on the CPU, as with every FP32 lens', async () => {
+    fakeCoreMl({ cpuOperators: 32 });
+    expect((await (await load()).observe(await screen(640, 320))).execution).toBe('coreml');
+  });
+
   it('runs further sizes on the CPU once the limit is reached', async () => {
     const coreml = fakeCoreMl();
     const engine = await load();
@@ -180,6 +212,7 @@ describe('CoreML execution', () => {
 
   it.each<[string, FakeCoreMl, string]>([
     ['takes none of the operators', { assigned: false }, 'CoreML supports none of the operators in this model'],
+    ['leaves an INT8 model to the CPU', { cpuOperators: 115 }, 'CoreML leaves 115 operators of this model to the CPU'],
     ['returns wrong values', { distort: ({ hm }) => (values(hm)[7] += 0.5) }, 'CoreML output "hm" does not match the CPU'],
     ['returns NaN', { distort: ({ hm }) => (values(hm)[7] = NaN) }, 'CoreML output "hm" does not match the CPU'],
   ])('uses the CPU when CoreML silently %s', async (_, fake, coremlError) => {
@@ -208,7 +241,7 @@ describe('CoreML execution', () => {
     ['infinity', ({ wh }) => (values(wh)[7] = -Infinity), /NaN or infinite/],
     ['another shape', (outputs) => (outputs.hm = outputs.elem_state), /"hm" has shape/],
   ])('falls back to the CPU for a later frame that comes back with %s', async (_, distort, message) => {
-    fakeCoreMl({ distort: (outputs, run) => run === 2 && distort(outputs) });
+    fakeCoreMl({ distort: (outputs, run) => run === 1 && distort(outputs) });
     const engine = await load();
     const image = await screen(640, 320);
     expect((await engine.observe(image)).execution).toBe('coreml');

@@ -1,10 +1,15 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as ort from 'onnxruntime-node';
-import { CoreMlSessions } from './coreml.js';
+import { CoreMlSessions, timedRun, type TimedRun } from './coreml.js';
 import { decodeDetections, type RawDetections } from './decode.js';
 import { readManifest } from './manifest.js';
-import { isRawImage, preprocessImage } from './preprocess.js';
+import {
+  isRawImage,
+  preprocessImage,
+  sharedPreprocessor,
+  type PreprocessedImage,
+} from './preprocess.js';
 import type {
   CanvasSpec,
   Execution,
@@ -18,6 +23,7 @@ import type {
 
 /** How many observations `skipIdentical` remembers. */
 const MAX_RECENT = 4;
+const DEFAULT_MAX_RECENT_BYTES = 32 * 1024 * 1024;
 
 /** The part of `ort.InferenceSession` the engine uses. */
 export interface LensSession {
@@ -36,9 +42,16 @@ export interface EngineOptions {
   execution?: Execution;
   /**
    * Returns the earlier result, marked `frameSkipped`, when a frame has exactly the same bytes and
-   * options as one of the last few. Default false.
+   * options as one of the last few. Such a frame that arrives while the first is still running waits
+   * for its result, or its error. Default false.
    */
   skipIdentical?: boolean;
+  /**
+   * Most input bytes `skipIdentical` keeps for comparison, counted separately for finished and for
+   * running frames. The oldest finished frames are forgotten first, and a frame larger than this
+   * always runs. Default 32 MiB, which fits one raw 4K RGBA frame.
+   */
+  maxRecentBytes?: number;
   /** Replaces ONNX session creation, e.g. with a mock in tests. `execution` is then ignored. */
   createSession?: (modelPath: string, threads: number) => Promise<LensSession>;
 }
@@ -50,6 +63,9 @@ export class UiLensEngine {
   private readonly frames = new Set<Promise<ScreenObservation>>();
   /** Latest observations, oldest first. Only used with `skipIdentical`. */
   private readonly recent: RecentFrame[] = [];
+  private recentBytes = 0;
+  /** Observations still running that identical frames can wait for. Only used with `skipIdentical`. */
+  private readonly inFlight: RunningFrame[] = [];
   private closing?: Promise<void>;
 
   private constructor(
@@ -66,6 +82,10 @@ export class UiLensEngine {
     const { threads = 4, execution = 'cpu', createSession = createOrtSession } = opts;
     if (execution !== 'cpu' && execution !== 'coreml') {
       throw new Error(`Unknown execution "${execution}", expected cpu or coreml`);
+    }
+    // Written so that NaN fails too.
+    if (opts.maxRecentBytes !== undefined && !(opts.maxRecentBytes >= 0)) {
+      throw new Error(`maxRecentBytes must not be negative, got ${opts.maxRecentBytes}`);
     }
     const modelPath = path.join(dir, 'model.onnx');
     const session = await createSession(modelPath, threads);
@@ -95,6 +115,7 @@ export class UiLensEngine {
   private async release(): Promise<void> {
     await Promise.allSettled(this.frames);
     this.recent.length = 0;
+    this.recentBytes = 0;
     const subLenses = await Promise.allSettled(this.subLenses.values());
     await Promise.all([
       this.session.release(),
@@ -109,26 +130,53 @@ export class UiLensEngine {
   ): Promise<ScreenObservation> {
     const start = performance.now();
     const image = typeof imageInput === 'string' ? await readFile(imageInput) : imageInput;
-    const probe = this.opts.skipIdentical ? frameProbe(image, opts) : null;
-    const hit = probe ? this.findRecent(probe) : null;
-    const observation = hit ? skippedFrame(hit.observation) : await this.observeWithSubLens(image, opts);
-    // A failed sub-lens may work on the next try.
-    if (probe && !hit && observation.subLensError === undefined) {
-      // Copy input bytes so later caller reuse of a raw buffer cannot corrupt cache matching.
-      this.remember({
-        header: probe.header,
-        bytes: Buffer.from(probe.bytes),
-        observation: structuredClone(observation),
-      });
-    }
+    const observation = this.opts.skipIdentical
+      ? await this.observeUnlessKnown(image, opts)
+      : await this.observeWithSubLens(image, opts);
     observation.totalLatencyMs = performance.now() - start;
     return observation;
   }
 
-  private findRecent({ header, bytes }: FrameProbe): RecentFrame | null {
+  private async observeUnlessKnown(
+    image: Buffer | RawImageInput,
+    opts: ObserveOptions,
+  ): Promise<ScreenObservation> {
+    const { maxRecentBytes = DEFAULT_MAX_RECENT_BYTES } = this.opts;
+    const probe = frameProbe(image, opts);
+    const recent = this.findRecent(probe);
+    if (recent) return skippedFrame(recent.observation);
+    const twin = this.inFlight.find((frame) => isSameFrame(frame, probe));
+    if (twin) return skippedFrame(await twin.observation);
+
+    const { header } = probe;
+    const size = probe.bytes.byteLength;
+    if (size > maxRecentBytes) return this.observeWithSubLens(image, opts);
+    const running = this.inFlight.reduce((sum, { bytes }) => sum + bytes.byteLength, 0);
+    if (running + size > maxRecentBytes) {
+      const observation = await this.observeWithSubLens(image, opts);
+      this.remember({ header, bytes: Buffer.from(probe.bytes), observation });
+      return structuredClone(observation);
+    }
+
+    // The model gets the copy too, so a caller that reuses its buffer too early cannot attach the
+    // result of other pixels to these bytes.
+    const bytes = Buffer.from(probe.bytes);
+    const copy = isRawImage(image) ? { ...image, data: bytes } : bytes;
+    const frame = { header, bytes, observation: this.observeWithSubLens(copy, opts) };
+    this.inFlight.push(frame);
+    try {
+      const observation = await frame.observation;
+      this.remember({ header, bytes, observation });
+      return structuredClone(observation);
+    } finally {
+      this.inFlight.splice(this.inFlight.indexOf(frame), 1);
+    }
+  }
+
+  private findRecent(probe: FrameProbe): RecentFrame | null {
     for (let i = this.recent.length - 1; i >= 0; i--) {
       const entry = this.recent[i];
-      if (entry.header === header && entry.bytes.equals(bytes)) {
+      if (isSameFrame(entry, probe)) {
         if (i !== this.recent.length - 1) {
           this.recent.splice(i, 1);
           this.recent.push(entry);
@@ -139,16 +187,29 @@ export class UiLensEngine {
     return null;
   }
 
+  /** Takes over `entry`, which must fit in `maxRecentBytes` and not be changed afterwards. */
   private remember(entry: RecentFrame): void {
+    // A failed sub-lens may work on the next try.
+    if (entry.observation.subLensError !== undefined) return;
+    const { maxRecentBytes = DEFAULT_MAX_RECENT_BYTES } = this.opts;
+    const size = entry.bytes.byteLength;
+    while (this.recent.length >= MAX_RECENT || this.recentBytes + size > maxRecentBytes) {
+      this.recentBytes -= this.recent.shift()!.bytes.byteLength;
+    }
     this.recent.push(entry);
-    if (this.recent.length > MAX_RECENT) this.recent.shift();
+    this.recentBytes += size;
   }
 
   private async observeWithSubLens(
     image: Buffer | RawImageInput,
     opts: ObserveOptions,
   ): Promise<ScreenObservation> {
-    const observation = await this.observeSelf(image, opts);
+    // Keeps the decoded image until the end of the frame, so only for lenses that may need it again.
+    const preprocess: Preprocess =
+      this.manifest.subLenses.length > 0
+        ? sharedPreprocessor(image)
+        : (...args) => preprocessImage(image, ...args);
+    const observation = await this.observeSelf(preprocess, opts);
 
     // One level only: a sub-lens never triggers its own sub-lenses, so lenses cannot loop.
     const rule = this.manifest.subLenses.find((candidate) =>
@@ -157,7 +218,7 @@ export class UiLensEngine {
     if (rule) {
       try {
         const subLens = await this.loadSubLens(rule);
-        observation.subLensResult = await subLens.observeSelf(image, {
+        observation.subLensResult = await subLens.observeSelf(preprocess, {
           ...opts,
           roi: opts.subLensRoi ?? opts.roi,
           // Not `opts.roiMinSize`, which suits the main lens's training size.
@@ -171,17 +232,12 @@ export class UiLensEngine {
   }
 
   private async observeSelf(
-    input: Buffer | RawImageInput,
+    preprocess: Preprocess,
     opts: ObserveOptions,
   ): Promise<ScreenObservation> {
     const { manifest } = this;
     const start = performance.now();
-    const { data, dims, spec, image } = await preprocessImage(
-      input,
-      manifest.maxSide,
-      manifest.inputStride,
-      opts,
-    );
+    const { data, dims, spec, image } = await preprocess(manifest.maxSide, manifest.inputStride, opts);
     const { raw, ...run } = await this.infer(new ort.Tensor('float32', data, dims), spec);
     const decoded = decodeDetections(raw, manifest, spec, opts);
     return {
@@ -197,24 +253,21 @@ export class UiLensEngine {
     let coremlError: string | undefined;
     if (this.coreml) {
       try {
-        const result = await this.run(await this.coreml.get(input), input, spec);
+        const result = this.readRun(await this.coreml.run(input), spec);
         if (!isFiniteOutput(result.raw)) throw new Error('CoreML returned NaN or infinite values');
         return { ...result, execution: 'coreml' };
       } catch (error) {
         coremlError = error instanceof Error ? error.message : String(error);
       }
     }
-    const result = await this.run(this.session, input, spec);
+    const result = this.readRun(await timedRun(this.session, input), spec);
     // Only the caller knows what a custom session runs on.
     if (this.opts.createSession) return result;
     return { ...result, execution: 'cpu', ...(coremlError !== undefined && { coremlError }) };
   }
 
-  private async run(session: LensSession, input: ort.Tensor, spec: CanvasSpec): Promise<Inference> {
+  private readRun({ outputs, ortLatencyMs }: TimedRun, spec: CanvasSpec): Inference {
     const { manifest } = this;
-    const start = performance.now();
-    const outputs = await session.run({ image: input });
-    const ortLatencyMs = performance.now() - start;
     const featW = spec.canvasW / manifest.outputStride;
     const featH = spec.canvasH / manifest.outputStride;
     return { raw: readOutputs(outputs, manifest, featW, featH), ortLatencyMs };
@@ -233,6 +286,12 @@ export class UiLensEngine {
   }
 }
 
+type Preprocess = (
+  maxSide: number,
+  stride: number,
+  opts: ObserveOptions,
+) => Promise<PreprocessedImage>;
+
 type Inference = Pick<ScreenObservation, 'ortLatencyMs' | 'execution' | 'coremlError'> & {
   raw: RawDetections;
 };
@@ -244,6 +303,14 @@ interface FrameProbe {
 
 interface RecentFrame extends FrameProbe {
   observation: ScreenObservation;
+}
+
+interface RunningFrame extends FrameProbe {
+  observation: Promise<ScreenObservation>;
+}
+
+function isSameFrame(a: FrameProbe, b: FrameProbe): boolean {
+  return a.header === b.header && a.bytes.equals(b.bytes);
 }
 
 /** Exact byte view + options signature for `skipIdentical` matching via fast SIMD `Buffer.equals`. */
