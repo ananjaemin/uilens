@@ -12,7 +12,7 @@
  * Output JSON never contains absolute local paths or device serials.
  */
 import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -72,6 +72,61 @@ function compactXml(xml, width, height) {
 }
 
 /**
+ * Splits a stream of concatenated JPEGs, such as ffmpeg's MJPEG image pipe, into frames.
+ *
+ * Every byte is scanned once and a frame is copied once, when it completes. JPEG escapes 0xFF inside image
+ * data, so a new SOI (FF D8) before the EOI (FF D9) means the open frame was cut off: it is dropped and the
+ * new one starts. Frames over `maxFrameBytes` are dropped too.
+ */
+export class JpegFrameParser {
+  constructor(onFrame, { maxFrameBytes = 4 * 1024 * 1024 } = {}) {
+    this.onFrame = onFrame;
+    this.maxFrameBytes = maxFrameBytes;
+    this.parts = []; // chunks of the open frame
+    this.bytes = 0; // their total size, 0 when no frame is open
+    this.endedWithFF = false; // the next chunk may complete a marker
+  }
+
+  push(chunk) {
+    if (chunk.length === 0) return;
+    let start = this.bytes > 0 ? 0 : -1; // where the open frame begins in this chunk
+    let at = this.endedWithFF ? -1 : chunk.indexOf(0xff); // -1 is the last byte of the previous chunk
+    let more = this.endedWithFF || at >= 0;
+    this.endedWithFF = chunk[chunk.length - 1] === 0xff;
+
+    while (more) {
+      const code = chunk[at + 1];
+      if (code === 0xd8) {
+        this.reset();
+        if (at < 0) this.append(Buffer.of(0xff));
+        start = Math.max(at, 0);
+      } else if (code === 0xd9 && start >= 0) {
+        this.append(chunk.subarray(start, at + 2));
+        // `append` empties the parser when the frame is too large.
+        const frame = this.bytes > 0 ? Buffer.concat(this.parts, this.bytes) : null;
+        this.reset();
+        start = -1;
+        if (frame) this.onFrame(frame);
+      }
+      at = chunk.indexOf(0xff, at + 1);
+      more = at >= 0;
+    }
+    if (start >= 0) this.append(chunk.subarray(start));
+  }
+
+  append(part) {
+    this.parts.push(part);
+    this.bytes += part.length;
+    if (this.bytes > this.maxFrameBytes) this.reset();
+  }
+
+  reset() {
+    this.parts = [];
+    this.bytes = 0;
+  }
+}
+
+/**
  * Starts a stock `adb exec-out screenrecord` H.264 stream piped into ffmpeg MJPEG frames.
  * Lets us measure warm per-frame capture + decode + uilens observe latency without extra apps.
  */
@@ -98,32 +153,18 @@ function startStreamReader(serial, streamSize) {
 
   sr.stdout.pipe(ff.stdin);
 
-  let buf = Buffer.alloc(0);
   let latest = null;
   let latestAt = 0;
   let frameCount = 0;
   const waiters = [];
 
-  ff.stdout.on("data", (chunk) => {
-    buf = Buffer.concat([buf, chunk]);
-    while (true) {
-      const soi = buf.indexOf(Buffer.from([0xff, 0xd8]));
-      if (soi < 0) {
-        buf = Buffer.alloc(0);
-        break;
-      }
-      const eoi = buf.indexOf(Buffer.from([0xff, 0xd9]), soi + 2);
-      if (eoi < 0) {
-        if (soi > 0) buf = buf.subarray(soi);
-        break;
-      }
-      latest = Buffer.from(buf.subarray(soi, eoi + 2));
-      latestAt = performance.now();
-      frameCount += 1;
-      buf = buf.subarray(eoi + 2);
-      while (waiters.length) waiters.shift()(latest);
-    }
+  const parser = new JpegFrameParser((frame) => {
+    latest = frame;
+    latestAt = performance.now();
+    frameCount += 1;
+    while (waiters.length) waiters.shift()(latest);
   });
+  ff.stdout.on("data", (chunk) => parser.push(chunk));
 
   return {
     async waitFirstFrame(timeoutMs = 5000) {
@@ -415,7 +456,10 @@ async function main() {
   console.log(JSON.stringify({ device: deviceInfo, summary }, null, 2));
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exitCode = 1;
-});
+// Importing this file for its helpers must not start the benchmark.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}
