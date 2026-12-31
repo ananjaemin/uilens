@@ -1,6 +1,7 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -8,10 +9,31 @@ import {
   UiLensEngine,
   formatCompactSummary,
   parseManifest,
+  type LensSession,
   type ScreenObservation,
 } from '@uilens/runtime';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createUiLensServer, type UiLensServerOptions } from '../server.js';
+
+const fsHooks = vi.hoisted(() => {
+  type Hook = (file: string) => void | Promise<void>;
+  return { stat: undefined as Hook | undefined, readFile: undefined as Hook | undefined };
+});
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    async stat(file: string) {
+      if (fsHooks.stat) await fsHooks.stat(file);
+      return fs.stat(file);
+    },
+    async readFile(file: string, encoding?: BufferEncoding) {
+      if (fsHooks.readFile) await fsHooks.readFile(file);
+      return fs.readFile(file, encoding);
+    },
+  };
+});
 
 const manifest = parseManifest({
   schemaVersion: 1,
@@ -41,6 +63,8 @@ const observation: ScreenObservation = {
 
 const closers: (() => Promise<void>)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
+  fsHooks.stat = fsHooks.readFile = undefined;
   await Promise.all(closers.splice(0).map((close) => close()));
 });
 
@@ -61,8 +85,12 @@ async function connect(options: UiLensServerOptions = { lensDir: '/lenses/main' 
     const [block] = result.content;
     return { ...result, text: block.type === 'text' ? block.text : '' };
   };
-  return { client, call, engine, loadEngine };
+  return { client, server, call, engine, loadEngine };
 }
+
+// Two 2×2 RGB PNGs.
+const redPng = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAE0lEQVQImWP4z8DwnwGM/zMwAAAf7gP9qS/A4gAAAABJRU5ErkJggg==';
+const bluePng = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWNgYPgPRmAKABf2A/38FIMyAAAAAElFTkSuQmCC';
 
 describe('uilens MCP server', () => {
   it('registers both tools with their input schemas', async () => {
@@ -146,8 +174,8 @@ describe('uilens MCP server', () => {
     } as unknown as UiLensEngine);
     try {
       const { call } = await connect({ lensDir: '/lenses/main', execution: 'coreml', loadEngine: undefined });
-      const result = await call('observe_screen', { imagePath: 'a.png' });
-      expect(load).toHaveBeenCalledWith('/lenses/main', { execution: 'coreml' });
+      const result = await call('observe_screen', { imageBase64: redPng });
+      expect(load).toHaveBeenCalledWith('/lenses/main', expect.objectContaining({ execution: 'coreml' }));
       expect(result._meta).toMatchObject({
         'uilens/execution': 'coreml',
         'uilens/subLensExecution': 'cpu',
@@ -272,13 +300,16 @@ describe('uilens MCP server', () => {
       expect(JSON.parse((await call('list_lenses')).text).lenses).toMatchObject([{ version: '2' }]);
     });
 
-    it('does not close a lens under a call that waited for it to load', async () => {
+    it.each([false, true])('preserves a newer lens when an earlier load finishes (failed=%s)', async (fail) => {
       const engines = [fakeEngine('1'), fakeEngine('2')];
       let loaded = () => {};
       const loading = new Promise<void>((resolve) => (loaded = resolve));
       const loadEngine = vi.fn(async () => {
         const engine = engines[loadEngine.mock.calls.length - 1];
-        if (engine === engines[0]) await loading;
+        if (engine === engines[0]) {
+          await loading;
+          if (fail) throw new Error('initial load failed');
+        }
         return engine;
       });
       const { call } = await connect({ lensDir, loadEngine });
@@ -287,8 +318,10 @@ describe('uilens MCP server', () => {
       await writeFile(path.join(lensDir, 'model.onnx'), 'second model');
       expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@2');
       loaded();
-      expect((await waiting).text).toContain('lens@1');
-      await vi.waitFor(() => expect(engines[0].close).toHaveBeenCalledTimes(1));
+      expect((await waiting).text).toContain(fail ? 'initial load failed' : 'lens@1');
+      if (!fail) await vi.waitFor(() => expect(engines[0].close).toHaveBeenCalledTimes(1));
+      expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@2');
+      expect(loadEngine).toHaveBeenCalledTimes(2);
     });
 
     it('keeps the loaded lens when its files are gone', async () => {
@@ -300,24 +333,221 @@ describe('uilens MCP server', () => {
       expect(engine.close).not.toHaveBeenCalled();
     });
 
-    it('keeps the previous lens open if a reload fails and retries cleanly', async () => {
+    it('checks four sub-lenses in parallel and shares checks across both tools', async () => {
+      const subLenses = Array.from({ length: 4 }, (_, index) => ({ lensDir: `sub-${index}` }));
+      await writeFile(path.join(lensDir, 'lens.json'), JSON.stringify({ subLenses }));
+      await Promise.all(subLenses.map(async (rule) => {
+        const subDir = path.join(lensDir, rule.lensDir);
+        await mkdir(subDir);
+        await Promise.all(['model.onnx', 'lens.json'].map((file) => writeFile(path.join(subDir, file), 'first')));
+      }));
+      const stats: string[] = [];
+      let reading = 0;
+      let parallelSubStats = 0;
+      let manifestReads = 0;
+      fsHooks.stat = async (file) => {
+        stats.push(file);
+        const sub = path.dirname(file) !== lensDir;
+        if (sub) parallelSubStats = Math.max(parallelSubStats, ++reading);
+        await delay(5);
+        if (sub) reading--;
+      };
+      fsHooks.readFile = async () => {
+        manifestReads++;
+        await delay(5);
+      };
       const first = fakeEngine('1');
       const second = fakeEngine('2');
-      const loadEngine = vi
-        .fn()
+      const loadEngine = vi.fn()
         .mockResolvedValueOnce(first)
-        .mockRejectedValueOnce(new Error('half-written export'))
-        .mockResolvedValueOnce(second);
+        .mockResolvedValueOnce(second)
+        .mockResolvedValueOnce(fakeEngine('3'));
       const { call } = await connect({ lensDir, loadEngine });
-      expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@1');
-      await writeFile(path.join(lensDir, 'model.onnx'), 'broken');
-      expect((await call('observe_screen', { imagePath: 'a.png' })).isError).toBe(true);
-      expect(first.close).not.toHaveBeenCalled();
+      await call('list_lenses');
+      expect(manifestReads).toBe(1);
+      expect(parallelSubStats).toBe(8);
+
+      stats.length = 0;
+      const results = await Promise.all([
+        ...Array.from({ length: 10 }, () => call('observe_screen', { imagePath: 'a.png' })),
+        ...Array.from({ length: 4 }, () => call('list_lenses')),
+      ]);
+      expect(results.every((result) => !result.isError)).toBe(true);
+      expect(stats).toHaveLength(10);
+      expect(new Set(stats).size).toBe(10);
+      expect(manifestReads).toBe(1);
+      expect(loadEngine).toHaveBeenCalledTimes(1);
+
+      await writeFile(path.join(lensDir, 'sub-3', 'lens.json'), '{"changed":true}');
       expect((await call('observe_screen', { imagePath: 'a.png' })).text).toContain('lens@2');
+      expect(manifestReads).toBe(1);
+      expect(loadEngine).toHaveBeenCalledTimes(2);
+
+      stats.length = 0;
+      await writeFile(path.join(lensDir, 'lens.json'), '{}');
+      await call('list_lenses');
+      expect(stats).toHaveLength(2);
+      expect(manifestReads).toBe(2);
+    });
+
+    it.each(['model.onnx', 'lens.json'])('serves both tools during a broken %s reload and recovers', async (file) => {
+      const first = fakeEngine('1');
+      const second = fakeEngine('2');
+      const model = path.join(lensDir, 'model.onnx');
+      const lens = path.join(lensDir, 'lens.json');
+      const loadEngine = vi.fn(async () => {
+        await delay(10);
+        const version = await readFile(model, 'utf8');
+        const { fixed } = JSON.parse(await readFile(lens, 'utf8'));
+        if (version === 'broken') throw new Error('half-written model');
+        return fixed || version === 'fixed model' ? second : first;
+      });
+      const { call } = await connect({ lensDir, loadEngine });
+      const observe = () => call('observe_screen', { imagePath: 'a.png' });
+      const list = () => call('list_lenses');
+      const burst = async (version: string) => {
+        const results = await Promise.all([
+          ...Array.from({ length: 10 }, observe),
+          ...Array.from({ length: 4 }, list),
+        ]);
+        expect(results.every((result) => !result.isError)).toBe(true);
+        for (const result of results.slice(0, 10)) expect(result.text).toContain(`lens@${version}`);
+        for (const result of results.slice(10)) {
+          expect(JSON.parse(result.text).lenses).toMatchObject([{ version }]);
+        }
+      };
+      expect((await observe()).text).toContain('lens@1');
+      await writeFile(path.join(lensDir, file), file === 'lens.json' ? '{broken' : 'broken');
+      await burst('1');
+      expect(loadEngine).toHaveBeenCalledTimes(2);
+      expect(first.close).not.toHaveBeenCalled();
+      await writeFile(path.join(lensDir, file), file === 'lens.json' ? '{"fixed":true}' : 'fixed model');
+      await burst('2');
       await vi.waitFor(() => expect(first.close).toHaveBeenCalledTimes(1));
       expect(loadEngine).toHaveBeenCalledTimes(3);
     });
+
+    it('releases both engines when the connection closes mid-reload', async () => {
+      const first = fakeEngine('1');
+      const second = fakeEngine('2');
+      let finish = () => {};
+      const pending = new Promise<void>((resolve) => (finish = resolve));
+      const loadEngine = vi.fn().mockResolvedValueOnce(first).mockImplementationOnce(async () => {
+        await pending;
+        return second;
+      });
+      const { call, server } = await connect({ lensDir, loadEngine });
+      await call('list_lenses');
+      await writeFile(path.join(lensDir, 'model.onnx'), 'new model');
+      const burst = Promise.allSettled([
+        call('observe_screen', { imagePath: 'a.png' }),
+        call('list_lenses'),
+      ]);
+      try {
+        await vi.waitFor(() => expect(loadEngine).toHaveBeenCalledTimes(2));
+        await server.close();
+        for (const result of await burst) expect(result.status).toBe('rejected');
+        await vi.waitFor(() => expect(first.close).toHaveBeenCalledTimes(1));
+      } finally {
+        finish();
+      }
+      await vi.waitFor(() => expect(second.close).toHaveBeenCalledTimes(1));
+      expect(first.close).toHaveBeenCalledTimes(1);
+    });
+
+    it('skips exact and alternating frames, preserving data and metadata', async () => {
+      await writeFile(path.join(lensDir, 'lens.json'), JSON.stringify({ ...manifest, maxSide: 32, subLenses: [] }));
+      const realLoad = UiLensEngine.load.bind(UiLensEngine);
+      const run = vi.fn<LensSession['run']>(async ({ image }) => {
+        const tensor = (dims: number[], value: number) => ({
+          data: new Float32Array(dims.reduce((a, b) => a * b)).fill(value),
+          dims,
+        });
+        const isRed = (image.data[0] as number) > 0;
+        return {
+          hm: tensor([1, 2, 8, 8], 0.1),
+          wh: tensor([1, 2, 8, 8], 0),
+          reg: tensor([1, 2, 8, 8], 0),
+          elem_state: tensor([1, 1, 8, 8], 0),
+          screen_state: tensor([1, 1], isRed ? 0.9 : 0.1),
+        };
+      });
+      vi.spyOn(UiLensEngine, 'load').mockImplementation((dir, options) => realLoad(dir, {
+        execution: options?.execution,
+        get skipIdentical() { return options?.skipIdentical; },
+        createSession: async () => ({ run, release: async () => {} }),
+      }));
+      const cached = await connect({ lensDir, loadEngine: undefined });
+      const uncached = await connect({ lensDir, skipIdentical: false, loadEngine: undefined });
+      const args = { format: 'json', requiredRoles: ['button'], target: { role: 'button' } };
+      const observe = (imageBase64: string, client = cached) => client.call('observe_screen', { ...args, imageBase64 });
+      const payload = (result: Awaited<ReturnType<typeof observe>>) => {
+        expect(result.isError).toBeFalsy();
+        const { ortLatencyMs, totalLatencyMs, frameSkipped, ...data } = JSON.parse(result.text);
+        expect(result._meta?.['uilens/estimatedTokens']).toBe(Math.ceil(result.text.length / 4));
+        expect(result._meta?.['uilens/estimatedTokensSaved']).toBe(1500 - Math.ceil(result.text.length / 4));
+        const {
+          'uilens/ortLatencyMs': ort,
+          'uilens/totalLatencyMs': total,
+          'uilens/estimatedTokens': tokens,
+          'uilens/estimatedTokensSaved': savings,
+          ...meta
+        } = result._meta ?? {};
+        return { data, meta, frameSkipped };
+      };
+      const baseline = await Promise.all([observe(redPng, uncached), observe(bluePng, uncached)]);
+      expect(payload(baseline[0]).data).not.toEqual(payload(baseline[1]).data);
+      for (const [index, skipped] of [[0, false], [0, true], [1, false], [0, true], [1, true]] as const) {
+        const result = await observe(index === 0 ? redPng : bluePng);
+        const { frameSkipped, ...actual } = payload(result);
+        const { frameSkipped: baselineSkip, ...expected } = payload(baseline[index]);
+        expect(baselineSkip).toBeUndefined();
+        expect(actual).toEqual(expected);
+        expect(frameSkipped).toBe(skipped ? true : undefined);
+        if (frameSkipped) expect(result._meta?.['uilens/ortLatencyMs']).toBe(0);
+      }
+      expect(run).toHaveBeenCalledTimes(4);
+      await observe(redPng, uncached);
+      expect(run).toHaveBeenCalledTimes(5);
+
+      const imagePath = path.join(lensDir, 'frame.png');
+      const redBytes = Buffer.from(redPng, 'base64');
+      await writeFile(imagePath, redBytes);
+      expect(payload(await cached.call('observe_screen', { ...args, imagePath })).frameSkipped).toBe(true);
+      const bigFrame = Buffer.alloc(9 * 1024 * 1024);
+      redBytes.copy(bigFrame);
+      await writeFile(imagePath, bigFrame);
+      const bigBase64 = bigFrame.toString('base64');
+      const huge = await Promise.all([
+        observe(bigBase64),
+        cached.call('observe_screen', { ...args, imagePath }),
+        observe(redPng),
+      ]);
+      expect(huge.map((result) => payload(result).frameSkipped)).toEqual([undefined, undefined, true]);
+      expect(payload(await observe(bigBase64)).frameSkipped).toBeUndefined();
+      expect(payload(await cached.call('observe_screen', { ...args, imagePath })).frameSkipped).toBeUndefined();
+      expect(run).toHaveBeenCalledTimes(9);
+
+      await writeFile(imagePath, Buffer.from(bluePng, 'base64'));
+      const changed = payload(await cached.call('observe_screen', { ...args, imagePath }));
+      expect(changed.frameSkipped).toBe(true);
+      expect(changed.data).toEqual(payload(baseline[1]).data);
+      const differentOptions = await cached.call('observe_screen', { ...args, imagePath, threshold: 0.9 });
+      expect(payload(differentOptions).frameSkipped).toBeUndefined();
+    });
   });
+
+  it.each([[3, ''], [7, 'data:image/png;base64,']] as const)(
+    'passes through every byte of a %i MiB Base64 input',
+    async (size, prefix) => {
+      const { call, engine } = await connect();
+      const bytes = Buffer.alloc(size * 1024 * 1024, 135);
+      const result = await call('observe_screen', { imageBase64: prefix + bytes.toString('base64') });
+      expect(result.isError).toBeFalsy();
+      const [image] = engine.observe.mock.calls[0] as unknown as [Buffer];
+      expect(image.equals(bytes)).toBe(true);
+    },
+  );
 
   it('explains how to configure a lens when none is set', async () => {
     const { call } = await connect({});
