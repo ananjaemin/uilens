@@ -136,11 +136,22 @@ function scaleOf({ nodes, viewport }: IosSnapshot, size: { width: number; height
 interface Item {
   node: IosNode;
   type: string;
+  kind: string;
   box: BBox;
-  /** Outermost first. */
-  ancestors: Item[];
+  order: number;
+  parent?: Item;
+  visible: BBox;
+  inSystem: boolean;
+  inTabBar: boolean;
+  inButton: boolean;
+  /** Outermost modal ancestor, excluding this node. */
+  inModal?: Item;
+  hasCheckmark: boolean;
   children: Item[];
 }
+
+const isModal = ({ node, type, kind }: Item) =>
+  MODAL.test(type) || MODAL.test(kind) || /AlertController(?!.*(Action|Button))|SheetPresentation/.test(node.role ?? "");
 
 /** Snapshot nodes as a tree, in document order, with pixel boxes clipped to the screen and to scrolling parents. */
 function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox): Item[] {
@@ -148,18 +159,46 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
   const items: Item[] = [];
   for (const node of nodes) {
     const parent = node.parentIndex === undefined ? undefined : byIndex.get(node.parentIndex);
-    const ancestors = parent ? [...parent.ancestors, parent] : [];
+    const kind = name(node.kind);
+    const type = name(node.type) || kind;
     const { x = 0, y = 0, width: w = 0, height: h = 0 } = node.rect ?? {};
     let box: BBox = [Math.round(x * scale.x), Math.round(y * scale.y), Math.round((x + w) * scale.x), Math.round((y + h) * scale.y)];
     if (!box.every(Number.isFinite)) box = [0, 0, 0, 0];
-    box = clip(box, screen);
-    for (const outer of ancestors) if (SCROLLER.test(outer.type)) box = clip(box, outer.box);
-    const item: Item = { node, type: name(node.type) || name(node.kind), box, ancestors, children: [] };
+    const visible = parent?.visible ?? screen;
+    box = clip(box, visible);
+    const item: Item = {
+      node, type, kind, box, parent, order: items.length, children: [],
+      visible: SCROLLER.test(type) ? box : visible,
+      inSystem: !!parent?.inSystem || type === "statusbar" || type === "keyboard" || type === "key",
+      inTabBar: !!parent?.inTabBar || parent?.type === "tabbar",
+      inButton: !!parent && (parent.inButton || BUTTON.test(parent.type)),
+      inModal: parent?.inModal ?? (parent && isModal(parent) ? parent : undefined),
+      hasCheckmark: false,
+    };
     parent?.children.push(item);
     byIndex.set(node.index, item);
     items.push(item);
   }
+  // Parents always precede their linked children, even if siblings are interleaved.
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]!;
+    if (item.parent && (item.hasCheckmark || /^checkmark$/i.test(item.node.identifier ?? ""))) item.parent.hasCheckmark = true;
+  }
   return items;
+}
+
+function descendants(item: Item): Item[] {
+  if (!item.children.length) return item.children;
+  const inside: Item[] = [];
+  const stack = item.children.slice().reverse();
+  let ordered = true;
+  while (stack.length) {
+    const next = stack.pop()!;
+    if (inside.length && inside[inside.length - 1]!.order > next.order) ordered = false;
+    inside.push(next);
+    for (let i = next.children.length - 1; i >= 0; i--) stack.push(next.children[i]!);
+  }
+  return ordered ? inside : inside.sort((a, b) => a.order - b.order);
 }
 
 const isCovered = ({ node }: Item) => node.interactionBlocked === "covered";
@@ -175,28 +214,25 @@ const union = (boxes: BBox[]): BBox | null =>
 function findModal(items: Item[], screen: BBox, presented: boolean): { root: Item | null; box: BBox } | null {
   const share = (box: BBox) => area(box) / area(screen);
   const visible = items.filter((item) => area(item.box) > 0 && !isDecoration(item));
-  const isModal = ({ node, type }: Item) =>
-    MODAL.test(type) || MODAL.test(name(node.kind)) || /AlertController(?!.*(Action|Button))|SheetPresentation/.test(node.role ?? "");
-  const root = visible.filter((item) => isModal(item) && !item.ancestors.some(isModal)).at(-1);
+  const root = visible.filter((item) => isModal(item) && !item.inModal).at(-1);
   if (root) {
     if (share(root.box) < 0.95) return { root, box: root.box };
     // The container can fill the window while its card does not.
-    const inner = union(visible.filter((item) => item.ancestors.includes(root) && share(item.box) < 0.95).map(({ box }) => box));
+    const inner = union(visible.filter((item) => item.inModal === root && share(item.box) < 0.95).map(({ box }) => box));
     return inner && share(inner) < 0.95 ? { root, box: inner } : null;
   }
   if (!presented) return null;
   // A sheet at full height leaves nothing dimmed around it, so it is labelled as a normal page.
-  const box = union(visible.filter((item) => item.ancestors.length > 0 && !isCovered(item) && share(item.box) < 0.95).map((item) => item.box));
+  const box = union(visible.filter((item) => item.parent && !isCovered(item) && share(item.box) < 0.95).map((item) => item.box));
   return box && share(box) < 0.85 ? { root: null, box } : null;
 }
 
 function findTitle(items: Item[], modal: Item | null): string {
-  const bars = items.filter(({ type, node }) => type === "navigationbar" || name(node.kind) === "navigationbar");
-  const bar = bars.filter((item) => modal && item.ancestors.includes(modal)).at(-1) ?? bars.at(-1);
+  const bars = items.filter(({ type, kind }) => type === "navigationbar" || kind === "navigationbar");
+  const bar = bars.filter((item) => modal && item.inModal === modal).at(-1) ?? bars.at(-1);
   if (!bar) return "";
-  const heading = items.find(
-    ({ type, node, ancestors }) =>
-      /^(statictext|heading|text)$/.test(type) && str(node.label) && ancestors.includes(bar) && !ancestors.some((outer) => BUTTON.test(outer.type)),
+  const heading = descendants(bar).find(
+    ({ type, node, inButton }) => /^(statictext|heading|text)$/.test(type) && str(node.label) && !inButton,
   );
   // Without a title UIKit falls back to a class name such as "Module.DetailView".
   const id = str(bar.node.identifier);
@@ -215,16 +251,13 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   const items = toItems(snapshot.nodes, scale, screen);
   const modal = findModal(items, screen, snapshot.presentedSurface === "presented");
 
-  const within = (item: Item, test: (outer: Item) => boolean) => item.ancestors.some(test);
   // A navigation bar starts right below the status bar. Without one, go by whether the phone has a notch.
   const barTops = items.filter(({ type, box }) => type === "navigationbar" && box[1] > 0 && area(box) > 0).map(({ box }) => box[1]);
   const statusBar = barTops.length ? Math.min(...barTops, 62 * scale.y) : (size.height / size.width > 2 ? 44 : 20) * scale.y;
-  const isSystem = (item: Item) =>
-    [item, ...item.ancestors].some(({ type }) => type === "statusbar" || type === "keyboard" || type === "key") || item.box[3] <= statusBar;
+  const inModal = (item: Item) => modal !== null && (!modal.root || item.inModal === modal.root);
 
   function roleOf(item: Item): WebappRole | null {
-    const { node, type, box } = item;
-    const kind = name(node.kind);
+    const { node, type, kind, box } = item;
     const is = (pattern: RegExp) => pattern.test(type) || pattern.test(kind);
     const w = width(box) / scale.x;
     const h = height(box) / scale.y;
@@ -233,7 +266,7 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     if (is(TOGGLE)) return "checkbox_toggle";
     // A text view that cannot be edited is only text.
     if (is(TEXT_INPUT)) return node.editable === false ? null : "text_input";
-    if (type === "tab" || type === "tabbaritem" || (is(BUTTON) && (/TabBarButton/.test(node.role ?? "") || within(item, (outer) => outer.type === "tabbar")))) return "tab";
+    if (type === "tab" || type === "tabbaritem" || (is(BUTTON) && (/TabBarButton/.test(node.role ?? "") || item.inTabBar))) return "tab";
     if (is(/^link$/)) return "link";
     if (is(/^activityindicator$/)) return "spinner";
     // Horizontal progress bars show progress; only the round kind is a spinner.
@@ -241,8 +274,7 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     // Full-screen touch targets are scrims and gesture layers, not controls.
     if (area(box) > area(screen) * 0.6) return null;
     if (is(BUTTON)) {
-      const inModal = modal !== null && (!modal.root || item.ancestors.includes(modal.root));
-      if (inModal && CLOSE.test(node.label || node.identifier || "")) return "modal_close";
+      if (inModal(item) && CLOSE.test(node.label || node.identifier || "")) return "modal_close";
       const showsText = item.children.some((child) => child.type === "statictext" && str(child.node.label));
       return squarish && Math.max(w, h) <= MAX_ICON && !showsText ? "icon_button" : "button";
     }
@@ -250,23 +282,24 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     return null;
   }
 
-  const centreIn = ([x1, y1, x2, y2]: BBox, box: BBox) => {
-    const [x, y] = [(x1 + x2) / 2, (y1 + y2) / 2];
-    return x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3];
-  };
-  const touchy = items.filter(({ type, node, box }) => area(box) > 0 && [type, name(node.kind)].some((value) => TOGGLE.test(value) || ADJUSTABLE.test(value) || TEXT_INPUT.test(value)));
-  const isPicked = (item: Item) =>
-    item.node.selected === true || item.node.checked === true || items.some(({ node, ancestors }) => /^checkmark$/i.test(node.identifier ?? "") && ancestors.includes(item));
-  const choiceLists = new Set(items.filter((item) => ROW.test(item.type) && isPicked(item)).map((item) => item.ancestors.at(-1)));
+  const touchy = new CenterIndex(size.height);
+  const choiceLists = new Set<Item | undefined>();
+  for (const item of items) {
+    const { type, kind, node, box } = item;
+    if (area(box) > 0 && [type, kind].some((value) => TOGGLE.test(value) || ADJUSTABLE.test(value) || TEXT_INPUT.test(value))) {
+      touchy.add(box, item.order);
+    }
+    if (ROW.test(type) && (node.selected === true || node.checked === true || item.hasCheckmark)) choiceLists.add(item.parent);
+  }
 
   let found: Found[] = [];
   for (const item of items) {
     const { node, box } = item;
-    if (width(box) < MIN_SIZE || height(box) < MIN_SIZE || isCovered(item) || isDecoration(item) || isSystem(item)) continue;
+    if (width(box) < MIN_SIZE || height(box) < MIN_SIZE || isCovered(item) || isDecoration(item) || item.inSystem || box[3] <= statusBar) continue;
     const role = roleOf(item);
     if (!role) continue;
 
-    const inside = items.filter(({ ancestors }) => ancestors.includes(item));
+    const inside = descendants(item);
     const secret = node.password === true || item.type === "securetextfield";
     const isRow = role === "menu_item" || role === "card";
     const on = role === "checkbox_toggle" && (node.checked === true || /^(on|true|1)$/i.test(str(node.value)));
@@ -288,18 +321,18 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     found.push({
       element: { bbox: box, role, states, text: clean(lines.join(" ")) },
       title: clean(lines[0] ?? ""),
-      toggles: role === "checkbox_toggle" || (isRow && touchy.some((other) => centreIn(other.box, box))),
+      toggles: role === "checkbox_toggle" || (isRow && touchy.first(box) !== undefined),
       id: str(node.identifier),
       labels: secret ? "" : [node, ...inside.filter((child) => !child.node.password).map((child) => child.node)].flatMap((part) => [str(part.label), splitWords(str(part.identifier))]).filter(Boolean).join("\n"),
-      choice: isRow && choiceLists.has(item.ancestors.at(-1)),
-      inModal: modal !== null && (!modal.root || item.ancestors.includes(modal.root)),
+      choice: isRow && choiceLists.has(item.parent),
+      inModal: inModal(item),
     });
   }
 
   if (modal) {
     found = found.flatMap((item) => (item.inModal ? [item] : occludeBehind([item.element], modal.box).map((element) => ({ ...item, element }))));
   }
-  const controls = dedupe(found);
+  const controls = dedupe(found, size.height);
 
   const scrollArea = items
     .filter(({ type, box }) => SCROLLER.test(type) && height(box) >= size.height * 0.2)
@@ -318,21 +351,69 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   };
 }
 
+/** Screen strips narrow both row hit tests and duplicate searches to nearby centres. */
+class CenterIndex {
+  private readonly strips = new Map<number, Map<number, BBox>>();
+  private readonly step: number;
+
+  constructor(screenHeight: number) {
+    // Bound the number of strips even for unusually tall virtual screens.
+    this.step = Math.max(64, screenHeight / 8192);
+  }
+
+  private strip(box: BBox) {
+    return Math.floor((box[1] + box[3]) / 2 / this.step);
+  }
+
+  add(box: BBox, index: number, previous?: BBox) {
+    if (previous) this.strips.get(this.strip(previous))!.delete(index);
+    const key = this.strip(box);
+    let strip = this.strips.get(key);
+    if (!strip) {
+      strip = new Map();
+      this.strips.set(key, strip);
+    }
+    strip.set(index, box);
+  }
+
+  first(box: BBox, matches?: (index: number) => boolean): number | undefined {
+    let first: number | undefined;
+    for (let key = Math.floor(box[1] / this.step); key <= Math.floor(box[3] / this.step); key++) {
+      const strip = this.strips.get(key);
+      if (!strip) continue;
+      for (const [index, other] of strip) {
+        if (first !== undefined && first <= index) continue;
+        const x = (other[0] + other[2]) / 2;
+        const y = (other[1] + other[3]) / 2;
+        if (x < box[0] || x > box[2] || y < box[1] || y > box[3]) continue;
+        if (!matches) return index;
+        if (matches(index)) first = index;
+      }
+    }
+    return first;
+  }
+}
+
 /** Rows often hold a button of the same size, and some controls are listed twice. Keep one box for each. */
-function dedupe(found: Found[]): Found[] {
+function dedupe(found: Found[], screenHeight: number): Found[] {
   const kept: Found[] = [];
+  const centers = new CenterIndex(screenHeight);
   const rank = ({ element }: Found) => PRIORITY[element.role] ?? 0;
   for (const item of found) {
-    const at = kept.findIndex(
-      ({ element, inModal }) =>
-        inModal === item.inModal && (element.role === "spinner") === (item.element.role === "spinner") && overlap(element.bbox, item.element.bbox) > 0.85,
-    );
-    const other = kept[at];
-    if (!other) {
+    // IoU > 0.85 implies each box contains the other's centre. Several can match:
+    // use the earliest kept slot, even when a higher-ranked winner moved strips.
+    const at = centers.first(item.element.bbox, (index) => {
+      const { element, inModal } = kept[index]!;
+      return inModal === item.inModal && (element.role === "spinner") === (item.element.role === "spinner") && overlap(element.bbox, item.element.bbox) > 0.85;
+    });
+    if (at === undefined) {
+      centers.add(item.element.bbox, kept.length);
       kept.push(item);
       continue;
     }
+    const other = kept[at]!;
     const [winner, loser] = rank(item) > rank(other) ? [item, other] : [other, item];
+    if (winner === item) centers.add(item.element.bbox, at, other.element.bbox);
     kept[at] = {
       ...winner,
       element: {

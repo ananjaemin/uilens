@@ -129,26 +129,41 @@ export function parseAndroidXml(xml: string): AndroidNode[] {
   throw new Error("Malformed uiautomator dump: tags do not match, or the file is cut short");
 }
 
-/** Every node with its ancestors, outermost first, in document order. */
-function* walk(nodes: AndroidNode[], ancestors: AndroidNode[] = []): Generator<[AndroidNode, AndroidNode[]]> {
-  for (const node of nodes) {
-    yield [node, ancestors];
-    yield* walk(node.children, [...ancestors, node]);
+/** The ancestor stack is shared. Callers may inspect it only during the callback. */
+function walk(
+  roots: AndroidNode[],
+  enter: (node: AndroidNode, ancestors: readonly AndroidNode[]) => void,
+  leave?: (node: AndroidNode) => void,
+) {
+  const ancestors: AndroidNode[] = [];
+  const next = [0];
+  while (next.length) {
+    const siblings = ancestors.at(-1)?.children ?? roots;
+    const node = siblings[next[ancestors.length]++];
+    if (node) {
+      enter(node, ancestors);
+      ancestors.push(node);
+      next.push(0);
+    } else {
+      next.pop();
+      const done = ancestors.pop();
+      if (done) leave?.(done);
+    }
   }
 }
 
 function findDialog(roots: AndroidNode[], screen: BBox): AndroidNode | null {
   const share = (node: AndroidNode) => area(clip(node.bounds, screen)) / area(screen);
   let found: AndroidNode | null = null;
-  for (const [node, ancestors] of walk(roots)) {
-    if (share(node) === 0) continue;
+  walk(roots, (node, ancestors) => {
+    if (share(node) === 0) return;
     if (/^(parentPanel|design_bottom_sheet)$/.test(node.id)) {
       // A sheet pulled up to full screen has nothing dimmed around it.
       if (share(node) < 0.95) found = node;
     } else if (/^(alertTitle|customPanel)$/.test(node.id) && !(found && ancestors.includes(found))) {
       found = ancestors.find((outer) => share(outer) < 0.85) ?? found;
     }
-  }
+  });
   if (found) return found;
 
   // Compose and custom dialogs have no known ids, but their window is smaller than the screen.
@@ -162,29 +177,9 @@ function findDialog(roots: AndroidNode[], screen: BBox): AndroidNode | null {
   return centred || bottomSheet ? top : null;
 }
 
-function findTitle(roots: AndroidNode[]): string {
-  let title = "";
-  for (const [node, ancestors] of walk(roots)) {
-    if (/^collapsing_toolbar/.test(node.id) && node.desc) return clean(node.desc);
-    const inToolbar = ancestors.some(({ id, cls }) => /^(action_bar|toolbar)$/i.test(id) || /Toolbar$/.test(cls));
-    if (!title && node.text && !node.clickable && node.cls === "TextView" && (inToolbar || /^(action_bar_title|toolbar_title)$/.test(node.id))) {
-      title = clean(node.text);
-    }
-  }
-  return title;
-}
-
 export function clean(text: string): string {
   // Cut by code point, so an emoji at the limit is not split in half.
   return [...text.replace(/\s+/g, " ").trim()].slice(0, MAX_TEXT).join("").trim();
-}
-
-interface Context {
-  /** Screen area the ancestors leave visible. */
-  visible: BBox;
-  inList: boolean;
-  inTabs: boolean;
-  inDialog: boolean;
 }
 
 interface Found extends AndroidControl {
@@ -192,11 +187,21 @@ interface Found extends AndroidControl {
   inDialog: boolean;
 }
 
-/** What a subtree contributes: finished elements, and text that no element has claimed yet. */
-interface Subtree {
-  found: Found[];
-  texts: string[];
-  descs: string[];
+interface Frame {
+  box: BBox;
+  /** Clip and roles inherited by children. */
+  visible: BBox;
+  inList: boolean;
+  inTabs: boolean;
+  inToolbar: boolean;
+  inDialog: boolean;
+  /** Buffer offsets and counts at entry isolate this subtree from earlier siblings. */
+  order: number;
+  textStart: number;
+  descStart: number;
+  controlStart: number;
+  spinners: number;
+  toggles: number;
 }
 
 export function parseAndroidHierarchy(xml: string, size: { width: number; height: number }): AndroidScreen {
@@ -209,14 +214,29 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
     // Bars are taller on screens with a cutout or three-button navigation.
     (bounds[3] <= Math.max(90, size.height * 0.065) || bounds[1] >= size.height - Math.max(64, size.height * 0.055));
 
-  function roleOf(node: AndroidNode, box: BBox, context: Context, inside: Subtree): WebappRole | null {
+  const stack: Frame[] = [];
+  const texts: string[] = [];
+  const descs: string[] = [];
+  const controls: BBox[] = [];
+  const ordered: (Found | undefined)[] = [];
+  let spinners = 0;
+  let toggles = 0;
+  let scrollArea: BBox | null = null;
+  let title = "";
+  let collapsingTitle: string | undefined;
+
+  function roleOf(node: AndroidNode, context: Frame): WebappRole | null {
     const { cls } = node;
+    const { box } = context;
     const w = width(box);
     const h = height(box);
-    const hasText = node.text.trim() !== "" || inside.texts.length > 0;
-    const label = node.desc || node.text || inside.descs.join(" ");
+    const hasText = node.text.trim() !== "" || texts.length > context.textStart;
+    const label = node.desc || node.text;
     const isIconSized = w <= size.width * 0.25 && h <= size.height * 0.15 && w / h < 1.8 && h / w < 1.8;
-    const iconRole: WebappRole = /\b(close|dismiss|cancel)\b/i.test(label) ? "modal_close" : "icon_button";
+    const iconRole = (): WebappRole => {
+      const text = label || descs.slice(context.descStart).join(" ");
+      return /\b(close|dismiss|cancel)\b/i.test(text) ? "modal_close" : "icon_button";
+    };
 
     if (/Chip$/.test(cls)) return "badge_chip";
     if (/(Switch|SwitchCompat|SwitchMaterial|CheckBox|RadioButton|ToggleButton|CheckedTextView)$/.test(cls)) return "checkbox_toggle";
@@ -225,19 +245,19 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
     if (/Spinner$/.test(cls)) return "text_input";
     if (/(^|\$)Tab(View)?$/.test(cls)) return "tab";
     if (node.clickable && (context.inTabs || node.children.some(({ id }) => id.startsWith("navigation_bar_item_")))) return "tab";
-    if (/(ImageButton|FloatingActionButton)$/.test(cls)) return iconRole;
-    if (/Button$/.test(cls)) return !hasText && isIconSized ? iconRole : "button";
+    if (/(ImageButton|FloatingActionButton)$/.test(cls)) return iconRole();
+    if (/Button$/.test(cls)) return !hasText && isIconSized ? iconRole() : "button";
     // Horizontal progress bars show progress; only the round kind is a spinner.
     if (cls === "ProgressBar") return isIconSized ? "spinner" : null;
     // Compose and React Native switches are plain views that can be checked.
-    if (node.checkable && !inside.found.some(({ toggles }) => toggles)) return "checkbox_toggle";
+    if (node.checkable && toggles === context.toggles) return "checkbox_toggle";
 
     // Full-screen touch targets are scrims and gesture layers, not controls.
     if (!node.clickable || area(box) > area(screen) * 0.6) return null;
-    if (cls === "ImageView" || cls === "Image") return isIconSized ? iconRole : "card";
+    if (cls === "ImageView" || cls === "Image") return isIconSized ? iconRole() : "card";
     if (!hasText) {
-      if (isIconSized) return iconRole;
-      return label ? (h <= size.height * 0.12 ? "button" : "card") : null;
+      if (isIconSized) return iconRole();
+      return label || descs.length > context.descStart ? (h <= size.height * 0.12 ? "button" : "card") : null;
     }
     if (h > size.height * 0.25 || (/CardView$/.test(cls) && h > size.height * 0.08)) return "card";
     if (context.inList) return "menu_item";
@@ -246,53 +266,69 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
     return h <= size.height * 0.08 ? "button" : "card";
   }
 
-  function visit(node: AndroidNode, parent: Context): Subtree {
-    const box = clip(node.bounds, parent.visible);
+  function enter(node: AndroidNode) {
+    const parent = stack.at(-1);
+    const visible = parent?.visible ?? screen;
+    const box = clip(node.bounds, visible);
     const isList = LIST.test(node.cls) || (node.cls === "View" && node.scrollable);
-    const context: Context = {
-      visible: node.scrollable || isList ? box : parent.visible,
-      inList: parent.inList || isList,
-      inTabs: parent.inTabs || /(TabLayout|TabWidget)$/.test(node.cls),
-      inDialog: parent.inDialog || node === dialog,
-    };
-    const inside: Subtree = { found: [], texts: [], descs: [] };
-    for (const child of node.children) {
-      const part = visit(child, context);
-      inside.found.push(...part.found);
-      inside.texts.push(...part.texts);
-      inside.descs.push(...part.descs);
+    if (node.scrollable && !/Horizontal|ViewPager/.test(node.cls)) {
+      const bounds = clip(node.bounds, screen);
+      if (height(bounds) >= size.height * 0.2 && (!scrollArea || area(bounds) > area(scrollArea))) scrollArea = bounds;
+    }
+    if (collapsingTitle === undefined && /^collapsing_toolbar/.test(node.id) && node.desc) collapsingTitle = clean(node.desc);
+    if (!title && node.text && !node.clickable && node.cls === "TextView" && (parent?.inToolbar || /^(action_bar_title|toolbar_title)$/.test(node.id))) {
+      title = clean(node.text);
     }
 
-    const texts = [node.password ? "" : node.text, ...inside.texts].filter((text) => text.trim());
-    const descs = [node.password ? "" : node.desc, ...inside.descs].filter((text) => text.trim());
-    const unlabelled: Subtree = { found: inside.found, texts, descs };
-    if (node === dialog || isSystemBar(node) || width(box) < MIN_SIZE || height(box) < MIN_SIZE) return unlabelled;
+    // Reserve document order now. A control claims its unlabelled text only on exit.
+    stack.push({
+      box, order: ordered.length, spinners, toggles,
+      textStart: texts.length, descStart: descs.length, controlStart: controls.length,
+      visible: node.scrollable || isList ? box : visible,
+      inList: !!parent?.inList || isList,
+      inTabs: !!parent?.inTabs || /(TabLayout|TabWidget)$/.test(node.cls),
+      inDialog: !!parent?.inDialog || node === dialog,
+      inToolbar: !!parent?.inToolbar || /^(action_bar|toolbar)$/i.test(node.id) || /Toolbar$/.test(node.cls),
+    });
+    ordered.push(undefined);
+    if (!node.password && node.text.trim()) texts.push(node.text);
+    if (!node.password && node.desc.trim()) descs.push(node.desc);
+  }
 
-    const role = roleOf(node, box, context, inside);
-    if (!role) return unlabelled;
+  function leave(node: AndroidNode) {
+    const context = stack.pop()!;
+    const { box, textStart, descStart, controlStart } = context;
+    if (node === dialog || isSystemBar(node) || width(box) < MIN_SIZE || height(box) < MIN_SIZE) return;
+    const role = roleOf(node, context);
+    if (!role) return;
+
     // A wrapper that adds no label of its own, or matches the control in it, describes the same thing twice.
-    const spinner = inside.found.some(({ element }) => element.role === "spinner");
-    const controls = inside.found.filter(({ element }) => element.role !== "spinner");
-    if (controls.length && (texts.length + descs.length === 0 || controls.some(({ element }) => overlap(element.bbox, box) > 0.85))) {
-      return unlabelled;
+    if (controls.length > controlStart && texts.length === textStart && descs.length === descStart) return;
+    for (let i = controlStart; i < controls.length; i++) {
+      if (overlap(controls[i]!, box) > 0.85) return;
     }
 
     const states: ElementState[] = [];
     if (!node.enabled) states.push("disabled");
     if (node.checked || node.selected) states.push("active_selected");
-    if (spinner && (role === "button" || role === "icon_button")) states.push("loading_inline");
-    const lines = node.password ? [] : texts.length ? texts : descs;
-    const self: Found = {
+    if (spinners > context.spinners && (role === "button" || role === "icon_button")) states.push("loading_inline");
+    const lines = node.password ? [] : texts.length > textStart ? texts.slice(textStart) : descs.slice(descStart);
+    const hasToggle = role === "checkbox_toggle" || node.checkable || toggles > context.toggles;
+    ordered[context.order] = {
       element: { bbox: box, role, states, text: clean(lines.join(" ")) },
       title: clean(lines[0] ?? ""),
-      toggles: role === "checkbox_toggle" || node.checkable || inside.found.some(({ toggles }) => toggles),
+      toggles: hasToggle,
       inDialog: context.inDialog,
     };
-    return { found: [self, ...inside.found], texts: [], descs: [] };
+    texts.length = textStart;
+    descs.length = descStart;
+    if (hasToggle) toggles++;
+    if (role === "spinner") spinners++;
+    else controls.push(box);
   }
 
-  const top: Context = { visible: screen, inList: false, inTabs: false, inDialog: false };
-  let found = roots.flatMap((root) => visit(root, top).found);
+  walk(roots, enter, leave);
+  let found = ordered.filter((item): item is Found => item !== undefined);
   const dialogBox = dialog && clip(dialog.bounds, screen);
   if (dialogBox) {
     found = found.flatMap((item) =>
@@ -300,19 +336,12 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
     );
   }
 
-  let scrollArea: BBox | null = null;
-  for (const [node] of walk(roots)) {
-    const box = clip(node.bounds, screen);
-    if (!node.scrollable || /Horizontal|ViewPager/.test(node.cls) || height(box) < size.height * 0.2) continue;
-    if (!scrollArea || area(box) > area(scrollArea)) scrollArea = box;
-  }
-
   return {
     screen_states: dialogBox ? ["modal_dimmed"] : [],
     elements: found.map(({ element }) => element),
     controls: found.map(({ element, title, toggles }) => ({ element, title, toggles })),
     package: roots.filter(({ pkg }) => pkg !== SYSTEM_UI).at(-1)?.pkg ?? roots.at(-1)?.pkg ?? "",
-    title: findTitle(roots),
+    title: collapsingTitle ?? title,
     dialog: dialogBox,
     scrollArea,
   };
