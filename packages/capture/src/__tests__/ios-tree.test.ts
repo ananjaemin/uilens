@@ -154,6 +154,53 @@ describe("parseIosSnapshot", () => {
     expect(parse([navigation("MyApp.DetailView")]).title).toBe("");
   });
 
+  it.each([874, 260_000])("labels a 5,000-node list with a %i-point viewport", (height) => {
+    const size = { width: 402, height };
+    const nodes: IosNode[] = [{ index: 0, type: "Table", rect: { x: 0, y: 0, ...size } }];
+    for (let index = 1; index < 5_000; index++) {
+      const y = 60 + (index - 1) * 52;
+      nodes.push({ index, parentIndex: 0, type: "Cell", label: `Row ${index}`, rect: { x: 16, y, width: 370, height: 50 } });
+    }
+    const { controls } = parseIosSnapshot({ nodes }, size);
+    const count = height === 874 ? 16 : 4_999;
+    expect(controls).toHaveLength(count);
+    expect(controls[0]!.title).toBe("Row 1");
+    expect(controls.at(-1)!.title).toBe(`Row ${count}`);
+  });
+
+  it("keeps document order across interleaved subtrees and ignores forward parent references", () => {
+    const rect = { x: 10, y: 120, width: 340, height: 60 };
+    const nodes: IosNode[] = [
+      { index: 90, parentIndex: 20, type: "StaticText", label: "Unlinked" },
+      { index: 20, type: "Cell", rect },
+      { index: 12, parentIndex: 20, type: "Other", label: "A" },
+      { index: 4, parentIndex: 20, type: "StaticText", label: "B" },
+      { index: 7, type: "Cell", rect: { ...rect, y: 210 }, label: "Other row" },
+      { index: 1, parentIndex: 12, type: "StaticText", label: "C", identifier: "checkmark" },
+    ];
+    const { controls } = parseIosSnapshot({ nodes }, SIZE);
+    expect(controls.map(({ element, labels, choice }) => [element.text, labels, choice])).toEqual([
+      ["A B C", "A\nB\nC\ncheckmark", true],
+      ["Other row", "Other row", true],
+    ]);
+  });
+
+  it("merges into the earliest matching slot across strips and keeps the winning box and state order", () => {
+    const { controls } = parseIosSnapshot({ nodes: [
+      { index: 0, type: "Button", label: "First", enabled: false, rect: { x: 10, y: 146, width: 100, height: 100 } },
+      { index: 1, type: "Button", label: "Second", rect: { x: 10, y: 134, width: 100, height: 100 } },
+      { index: 2, type: "Cell", label: "Row", selected: true, rect: { x: 10, y: 140, width: 100, height: 100 } },
+      { index: 3, type: "Cell", label: "Tie", rect: { x: 10, y: 140, width: 100, height: 100 } },
+      { index: 4, type: "Slider", rect: { x: 100, y: 230, width: 20, height: 20 } },
+    ] }, SIZE);
+    expect(controls).toHaveLength(2);
+    expect(controls[0]).toMatchObject({
+      element: { bbox: [10, 140, 110, 240], text: "Row", states: ["active_selected", "disabled"] },
+      labels: "Row\nFirst\nTie", toggles: true,
+    });
+    expect(controls[1]!.title).toBe("Second");
+  });
+
   it("rejects output that is not a snapshot", () => {
     expect(() => parseIosSnapshot({ success: false, error: { message: "no session" } }, SIZE)).toThrow(/no nodes/);
   });

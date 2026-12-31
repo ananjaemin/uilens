@@ -151,6 +151,42 @@ describe("parseAndroidHierarchy", () => {
     expect(screen.package).toBe(PKG);
   });
 
+  it.each([1_000, 5_000])("walks %i nested views without consuming the call stack", (depth) => {
+    const open = '<node class="android.view.View" bounds="[0,0][1080,2400]">';
+    const content = node("Button", "[60,500][800,700]", {},
+      node("TextView", "[60,500][700,600]", { text: "Saving" }),
+      node("ProgressBar", "[710,510][790,590]"));
+    const nested = open.repeat(depth) + content + "</node>".repeat(depth);
+    const screen = parse(full(node("Toolbar", "[0,100][1080,300]", {},
+      node("TextView", "[20,120][600,220]", { text: "Details" })), list(nested, row(800, "After"))));
+    expect(screen.title).toBe("Details");
+    expect(screen.scrollArea).toEqual([0, 400, 1080, 2400]);
+    expect(brief(screen)).toEqual([["button", "Saving", "loading_inline"], ["spinner", ""], ["menu_item", "After"]]);
+  });
+
+  it("keeps unclaimed labels in order without leaking text or toggle state between wrappers", () => {
+    const screen = parse(full(
+      node("LinearLayout", "[0,400][1080,800]", { clickable: true, text: "First" },
+        node("TextView", "[0,400][400,500]", { text: "Before" }),
+        node("FrameLayout", "[880,550][1020,650]", { clickable: true, text: "Wrapper" }, toggle(500)),
+        node("TextView", "[0,600][400,700]", { text: "After" })),
+      node("Button", "[0,900][600,1020]", { "content-desc": "Next" }),
+    ));
+    expect(screen.controls.map(({ element, toggles }) => [element.text, toggles])).toEqual([
+      ["First Before Wrapper After", true], ["", true], ["Next", false],
+    ]);
+  });
+
+  it("rejects disconnected, mismatched or deeply truncated dumps without returning partial controls", () => {
+    for (const xml of [
+      "<hierarchy></node></hierarchy>",
+      "<hierarchy><node></hierarchy>",
+      '<hierarchy><node class="android.widget.Button" text="cut',
+      "<hierarchy>" + "<node>".repeat(5_000) + "</node>".repeat(4_999) + "</hierarchy>",
+      "<hierarchy>" + full(row(400, "Partial")) + "adb: device disconnected",
+    ]) expect(() => parseAndroidHierarchy(xml, SIZE)).toThrow(/Malformed uiautomator dump/);
+  });
+
   it("rejects dumps that are missing or cut short", () => {
     expect(() => parseAndroidHierarchy("ERROR: could not get idle state.", SIZE)).toThrow(/no <hierarchy>/);
     expect(() => parseAndroidHierarchy(dump(full(row(400, "A"))).slice(0, -30), SIZE)).toThrow(/Malformed/);
