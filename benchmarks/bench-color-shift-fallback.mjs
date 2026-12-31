@@ -20,7 +20,7 @@
  *
  * Usage: node benchmarks/bench-color-shift-fallback.mjs [--threads 4] [--out runs/bench-color-shift-fallback.json]
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,18 +53,25 @@ const newTally = () => ({ hits: 0, wrongTaps: 0, fallbacks: 0 });
 const isActive = (el) => el.states.includes(TARGET_STATE);
 const inside = ([x, y], [x1, y1, x2, y2]) => x >= x1 && x <= x2 && y >= y1 && y <= y2;
 
-/** Shifts every amber pixel by (highlight - amber), so antialiased edges keep their shading. */
-function repaint(pixels, highlight) {
-  const from = rgb(AMBER);
-  const to = rgb(highlight);
-  const out = Buffer.from(pixels);
-  let changed = 0;
-  for (let i = 0; i < out.length; i += 3) {
-    if (Math.hypot(out[i] - from[0], out[i + 1] - from[1], out[i + 2] - from[2]) >= RGB_TOLERANCE) continue;
-    for (let c = 0; c < 3; c++) out[i + c] = Math.max(0, Math.min(255, out[i + c] - from[c] + to[c]));
-    changed++;
+/** Byte offsets of the amber pixels. They do not depend on the new color, so one scan serves every highlight. */
+export function findAmber(pixels) {
+  const [r, g, b] = rgb(AMBER);
+  const offsets = [];
+  for (let i = 0; i < pixels.length; i += 3) {
+    if ((pixels[i] - r) ** 2 + (pixels[i + 1] - g) ** 2 + (pixels[i + 2] - b) ** 2 < RGB_TOLERANCE ** 2) offsets.push(i);
   }
-  return { out, changed };
+  return Uint32Array.from(offsets);
+}
+
+/** Shifts every amber pixel by (highlight - amber), so antialiased edges keep their shading. */
+export function repaint(pixels, amberOffsets, highlight) {
+  const from = rgb(AMBER);
+  const shift = rgb(highlight).map((value, c) => value - from[c]);
+  const out = Buffer.from(pixels);
+  for (const i of amberOffsets) {
+    for (let c = 0; c < 3; c++) out[i + c] = Math.max(0, Math.min(255, pixels[i + c] + shift[c]));
+  }
+  return out;
 }
 
 /** Elements arrive sorted by score, so the first match is the most confident one. */
@@ -90,11 +97,10 @@ async function runHighlight(engine, frames, highlight) {
     fallbackReasons: {},
     frames: [],
   };
-  for (const { id, target, pixels, width, height } of frames) {
-    const { out, changed } = repaint(pixels, highlight);
-    const png = await sharp(out, { raw: { width, height, channels: 3 } }).png().toBuffer();
-    const plain = await engine.observe(png);
-    const checked = await engine.observe(png, { requiredStates: [TARGET_STATE] });
+  for (const { id, target, pixels, amberOffsets, width, height } of frames) {
+    const image = { data: repaint(pixels, amberOffsets, highlight), width, height, channels: 3 };
+    const plain = await engine.observe(image);
+    const checked = await engine.observe(image, { requiredStates: [TARGET_STATE] });
     const naive = pickNaive(plain);
     const guarded = pickGuarded(checked);
 
@@ -102,7 +108,7 @@ async function runHighlight(engine, frames, highlight) {
     group.frames++;
     score(group.naive, naive, target);
     score(group.guarded, guarded, target);
-    result.repaintedPixels += changed;
+    result.repaintedPixels += amberOffsets.length;
     for (const reason of checked.fallbackReasons) result.fallbackReasons[reason] = (result.fallbackReasons[reason] ?? 0) + 1;
     result.frames.push({
       id,
@@ -122,7 +128,8 @@ async function loadFrames() {
   return Promise.all(
     records.filter(({ split }) => split === "test").map(async ({ id, image, elements }) => {
       const { data, info } = await sharp(join(dir, image)).removeAlpha().raw().toBuffer({ resolveWithObject: true });
-      return { id, target: elements.find(isActive) ?? null, pixels: data, width: info.width, height: info.height };
+      const target = elements.find(isActive) ?? null;
+      return { id, target, pixels: data, amberOffsets: findAmber(data), width: info.width, height: info.height };
     }),
   );
 }
@@ -187,7 +194,10 @@ async function main() {
   if (!matchesDocumented) process.exitCode = 1;
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+// Importing this file for its helpers must not start the benchmark.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
