@@ -664,6 +664,26 @@ describe('UiLensEngine', () => {
     // The mock outputs are for a 640x352 canvas, which 1280x704 maps to at half size.
     const roiMinSize: [number, number] = [1280, 704];
 
+    it('gives a sub-lens with the same view the same tensor, and never decodes twice', async () => {
+      const { engine, main, canvas } = await loadCascade(['embedded_canvas'], {}, { roiMinSize });
+      const input = (session: typeof main) => session.run.mock.lastCall![0].image.data as Float32Array;
+      const plain = await engine.observe(screenshot);
+      expect(plain.subLensError).toBeUndefined();
+      expect(input(canvas)).toBe(input(main));
+
+      const encoded = Buffer.from(screenshot);
+      const { run } = main;
+      main.run = vi.fn<LensSession['run']>(async (feeds) => {
+        encoded.fill(0);
+        return run(feeds);
+      });
+      const subLensRoi: [number, number, number, number] = [600, 100, 930, 420];
+      const observation = await engine.observe(encoded, { subLensRoi });
+      expect(observation.subLensError).toBeUndefined();
+      const crop = await preprocessImage(screenshot, 640, 32, { roi: subLensRoi, roiMinSize });
+      expect(sameBytes(input(canvas), crop.data)).toBe(true);
+    });
+
     it('sends subLensRoi to the sub-lens only', async () => {
       const { engine, main, canvas } = await loadCascade(['embedded_canvas']);
       const full = await engine.observe(screenshot);
@@ -802,6 +822,47 @@ describe('UiLensEngine', () => {
         expect(next.elements).toEqual(elements);
         Object.assign(first, next);
       }
+    });
+
+    /** Observes 1280x704 RGB frames filled with these values and returns the ones still remembered. */
+    async function remembered(maxRecentBytes: number, fills: number[]): Promise<number[]> {
+      const { engine } = await loadMain({ skipIdentical: true, maxRecentBytes });
+      const cache = engine as unknown as { recent: { bytes: Buffer }[]; recentBytes: number };
+      for (const fill of fills) {
+        const data = Buffer.alloc(1280 * 704 * 3, fill);
+        await engine.observe({ data, width: 1280, height: 704, channels: 3 });
+        expect(cache.recentBytes).toBe(cache.recent.length * data.length);
+        expect(cache.recentBytes).toBeLessThanOrEqual(maxRecentBytes);
+      }
+      const kept = cache.recent.map(({ bytes }) => bytes[0]);
+      await engine.close();
+      expect(cache).toMatchObject({ recent: [], recentBytes: 0 });
+      return kept;
+    }
+
+    it('keeps at most maxRecentBytes of input, dropping the oldest frames first', async () => {
+      const frame = 1280 * 704 * 3;
+      const see = (max: number) => remembered(max, [1, 2, 3, 2, 4, 5]);
+      expect(await see(frame * 4)).toEqual([3, 2, 4, 5]);
+      expect(await see(frame * 3 - 1)).toEqual([4, 5]);
+      expect(await see(frame)).toEqual([5]);
+      expect(await see(frame - 1)).toEqual([]);
+      expect(await see(0)).toEqual([]);
+      expect(await see(Infinity)).toEqual([3, 2, 4, 5]);
+    });
+
+    it('keeps at most 32 MiB by default', async () => {
+      // 13.75 MiB each, so two fit.
+      const data = (fill: number) => Buffer.alloc(2560 * 1408 * 4, fill);
+      const { engine } = await loadMain();
+      const see = async (fill: number) =>
+        (await engine.observe({ data: data(fill), width: 2560, height: 1408, channels: 4 })).frameSkipped ?? false;
+      for (const fill of [1, 2, 3]) expect(await see(fill)).toBe(false);
+      expect([await see(2), await see(3), await see(1)]).toEqual([true, true, false]);
+    });
+
+    it.each([-1, NaN])('rejects maxRecentBytes %d', async (maxRecentBytes) => {
+      await expect(loadMain({ skipIdentical: true, maxRecentBytes })).rejects.toThrow(/maxRecentBytes/);
     });
 
     it('forgets the least recently seen of more than four frames, and errors', async () => {

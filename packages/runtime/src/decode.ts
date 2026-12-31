@@ -45,22 +45,39 @@ interface Peak {
   score: number;
 }
 
-/** Cells that equal the maximum of their 3x3 neighborhood within the same role. */
+/** Peaks `findPeaks` collects before it starts dropping weak ones. Normal screens stay below it. */
+const MIN_PEAK_BUFFER = 256;
+
+/**
+ * Cells that equal the maximum of their 3x3 neighborhood within the same role, in scan order.
+ *
+ * With a `limit`, a crowded heatmap may return fewer peaks in another order. Sorting them by score
+ * still gives the same first `limit` peaks, including the order of equal scores.
+ */
 export function findPeaks(
   hm: Float32Array,
   numRoles: number,
   featW: number,
   featH: number,
   threshold: number,
+  limit = Infinity,
 ): Peak[] {
-  const peaks: Peak[] = [];
+  // `slice` gives limits below 1 other meanings, so those keep every peak.
+  const bufferSize = limit >= 1 ? Math.max(MIN_PEAK_BUFFER, 2 * Math.ceil(limit)) : Infinity;
+  /** Scores up to this cannot make the limit: on a tie the earlier peak wins. NaN skips nothing. */
+  let cutoff = NaN;
+  let peaks: Peak[] = [];
   const area = featW * featH;
   for (let role = 0; role < numRoles; role++) {
     for (let gy = 0; gy < featH; gy++) {
       for (let gx = 0; gx < featW; gx++) {
         const score = hm[role * area + gy * featW + gx];
-        if (score >= threshold && isLocalMax(role * area, gx, gy, score)) {
-          peaks.push({ role, gx, gy, score });
+        if (!(score >= threshold) || score <= cutoff) continue;
+        if (!isLocalMax(role * area, gx, gy, score)) continue;
+        peaks.push({ role, gx, gy, score });
+        if (peaks.length >= bufferSize) {
+          peaks = peaks.sort(byScore).slice(0, Math.ceil(limit));
+          cutoff = peaks[peaks.length - 1].score;
         }
       }
     }
@@ -75,6 +92,11 @@ export function findPeaks(
     }
     return true;
   }
+}
+
+/** Highest first. Sorting is stable, so equal scores stay in scan order. */
+function byScore(a: Peak, b: Peak): number {
+  return b.score - a.score;
 }
 
 export function iou(a: BBox, b: BBox): number {
@@ -104,9 +126,10 @@ export function decodeDetections(
     manifest.screenStates.map((name, i) => [name, raw.screenState[i]]),
   );
 
-  const candidates = findPeaks(raw.hm, manifest.roles.length, featW, featH, threshold)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, opts.maxDetections ?? DEFAULT_MAX_DETECTIONS);
+  const limit = opts.maxDetections ?? DEFAULT_MAX_DETECTIONS;
+  const candidates = findPeaks(raw.hm, manifest.roles.length, featW, featH, threshold, limit)
+    .sort(byScore)
+    .slice(0, limit);
 
   const kept: Omit<DetectedElement, 'id'>[] = [];
   for (const { role, gx, gy, score } of candidates) {

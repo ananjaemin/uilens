@@ -16,6 +16,24 @@ export const MAX_COREML_SIZES = 4;
 const MAX_DIFFERENCE = 0.1;
 
 /**
+ * CoreML does not take INT8 operators and is then no faster than the CPU alone. Of our lenses, FP32
+ * ones leave 3 operators to the CPU and INT8 ones about 115.
+ */
+const MAX_CPU_OPERATORS = 32;
+
+export interface TimedRun {
+  outputs: Awaited<ReturnType<LensSession['run']>>;
+  /** `session.run` time only. */
+  ortLatencyMs: number;
+}
+
+export async function timedRun(session: LensSession, image: ort.Tensor): Promise<TimedRun> {
+  const start = performance.now();
+  const outputs = await session.run({ image });
+  return { outputs, ortLatencyMs: performance.now() - start };
+}
+
+/**
  * The CoreML sessions of one lens, one per canvas size, because CoreML is only fast on static
  * shapes. A size is compiled the first time it is seen, which blocks the event loop for about 0.5 s.
  *
@@ -32,18 +50,20 @@ export class CoreMlSessions {
     private readonly cpu: LensSession,
   ) {}
 
-  /** The session for the size of `input`. Rejects when the caller must use the CPU instead. */
-  async get(input: ort.Tensor): Promise<ort.InferenceSession> {
-    const size = input.dims.join('x');
-    let session = this.sessions.get(size);
-    if (!session) {
-      if (this.sessions.size >= MAX_COREML_SIZES) {
-        throw new Error(`CoreML is limited to ${MAX_COREML_SIZES} canvas sizes per lens`);
-      }
-      session = createCoreMlSession(this.modelPath, this.threads, this.cpu, input);
-      this.sessions.set(size, session);
+  /** Runs the session for the size of `image`. Rejects when the caller must use the CPU instead. */
+  async run(image: ort.Tensor): Promise<TimedRun> {
+    const size = image.dims.join('x');
+    const existing = this.sessions.get(size);
+    if (existing) return timedRun(await existing, image);
+    if (this.sessions.size >= MAX_COREML_SIZES) {
+      throw new Error(`CoreML is limited to ${MAX_COREML_SIZES} canvas sizes per lens`);
     }
-    return session;
+    const created = createCoreMlSession(this.modelPath, this.threads, this.cpu, image);
+    const session = created.then((result) => result.session);
+    this.sessions.set(size, session);
+    await session;
+    // The run that checked the session was on this very image.
+    return (await created).firstRun;
   }
 
   /** Waits for sessions still being created, then releases them all. */
@@ -60,9 +80,9 @@ async function createCoreMlSession(
   modelPath: string,
   threads: number,
   cpu: LensSession,
-  input: ort.Tensor,
-): Promise<ort.InferenceSession> {
-  const [, , height, width] = input.dims;
+  image: ort.Tensor,
+): Promise<{ session: ort.InferenceSession; firstRun: TimedRun }> {
+  const [, , height, width] = image.dims;
   const model = fixInputSize(await readFile(modelPath), height, width);
   const profileDir = mkdtempSync(path.join(tmpdir(), 'uilens-coreml-'));
   const removeProfile = () => {
@@ -87,8 +107,8 @@ async function createCoreMlSession(
       profileFilePrefix: path.join(profileDir, 'first-run'),
     });
     keepUntilExit(session);
-    await checkFirstRun(session, cpu, input, profileDir);
-    return session;
+    const firstRun = await checkFirstRun(session, cpu, image, profileDir);
+    return { session, firstRun };
   } catch (error) {
     if (session) await releaseSession(session);
     throw error;
@@ -100,32 +120,46 @@ async function createCoreMlSession(
 
 /**
  * CoreML can fail without an error. It may take none of the operators, leaving all of them to the
- * CPU, and some macOS versions compute wrong values (microsoft/onnxruntime#34688).
+ * CPU, and some macOS versions compute wrong values (microsoft/onnxruntime#34688). Resolves to the
+ * run on `image` once it has passed.
  */
 async function checkFirstRun(
   session: ort.InferenceSession,
   cpu: LensSession,
   image: ort.Tensor,
   profileDir: string,
-): Promise<void> {
-  const actual = await session.run({ image });
+): Promise<TimedRun> {
+  const firstRun = await timedRun(session, image);
   session.endProfiling();
   const [profile] = await readdir(profileDir);
   const events: { args?: { provider?: string } }[] = JSON.parse(
     await readFile(path.join(profileDir, profile), 'utf8'),
   );
-  if (!events.some((event) => event.args?.provider === 'CoreMLExecutionProvider')) {
+  const operatorsOn = (provider: string) =>
+    events.filter((event) => event.args?.provider === provider).length;
+  if (operatorsOn('CoreMLExecutionProvider') === 0) {
     throw new Error('CoreML supports none of the operators in this model');
+  }
+  const cpuOperators = operatorsOn('CPUExecutionProvider');
+  if (cpuOperators > MAX_CPU_OPERATORS) {
+    throw new Error(`CoreML leaves ${cpuOperators} operators of this model to the CPU`);
   }
 
   for (const [name, { data }] of Object.entries(await cpu.run({ image }))) {
-    const expected = data as Float32Array;
-    const values = actual[name].data as Float32Array;
-    const isClose = (value: number, i: number) =>
-      Math.abs(values[i] - value) <= MAX_DIFFERENCE * Math.max(1, Math.abs(value));
-    // `every` with `<=` also rejects NaN.
-    if (!expected.every(isClose)) throw new Error(`CoreML output "${name}" does not match the CPU`);
+    if (!isClose(firstRun.outputs[name].data as Float32Array, data as Float32Array)) {
+      throw new Error(`CoreML output "${name}" does not match the CPU`);
+    }
   }
+  return firstRun;
+}
+
+function isClose(actual: Float32Array, expected: Float32Array): boolean {
+  for (let i = 0; i < expected.length; i++) {
+    const tolerance = MAX_DIFFERENCE * Math.max(1, Math.abs(expected[i]));
+    // Written so that NaN, or a missing value, fails too.
+    if (!(Math.abs(actual[i] - expected[i]) <= tolerance)) return false;
+  }
+  return true;
 }
 
 /**
