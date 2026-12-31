@@ -28,8 +28,12 @@ const PAGES: Record<string, string> = {
   "/settings": page("Settings", `<label><input type="checkbox"> Email</label><button>Save</button>`),
   "/users/7": page("User 7", `<button>Follow</button>`),
   "/long": page("Long", Array.from({ length: 60 }, (_, i) => `<p><button>Row ${i}</button></p>`).join("")),
+  // Every capture looks for the canvas hook once before and once after its picture. These two pages
+  // change at that moment, so they are never the same twice, however fast or slow the machine is.
   "/moving": page("Moving", `<button id="m" style="position:absolute;top:200px">Run</button>
-    <script>let x = 0; setInterval(() => { x = (x + 40) % 600; m.style.left = x + "px"; }, 5);</script>`),
+    <script>let x = 0; Object.defineProperty(window, "__UILENS_CANVAS_GT__", { get() { x = (x + 40) % 600; m.style.left = x + "px"; } });</script>`),
+  "/counting": page("Counting", `<button id="n">0 new</button>
+    <script>let n = 0; Object.defineProperty(window, "__UILENS_CANVAS_GT__", { get() { n = (n + 1) % 10; document.getElementById("n").textContent = n + " new"; } });</script>`),
   "/canvas": page("Canvas", `<script>window.__UILENS_CANVAS_GT__ = () => ({ screen_states: ["embedded_canvas"],
     elements: [{ bbox: [10, 20, 60, 70], role: "node_1", states: [], text: "1" }] });</script>`),
 };

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { selectDevice } from "../android-device.js";
 import { parseAndroidHierarchy, type AndroidScreen } from "../android-xml.js";
-import { captureAndroid, isSafeToOpen, splitGroups } from "../capture-android.js";
+import { captureAndroid, hash, isSafeToOpen, splitGroups } from "../capture-android.js";
+import { splitForSeed } from "../random.js";
 import type { DatasetFrame } from "../types.js";
 
 const SIZE = { width: 1080, height: 2400 };
@@ -151,6 +152,42 @@ describe("parseAndroidHierarchy", () => {
     expect(screen.package).toBe(PKG);
   });
 
+  it.each([1_000, 5_000])("walks %i nested views without consuming the call stack", (depth) => {
+    const open = '<node class="android.view.View" bounds="[0,0][1080,2400]">';
+    const content = node("Button", "[60,500][800,700]", {},
+      node("TextView", "[60,500][700,600]", { text: "Saving" }),
+      node("ProgressBar", "[710,510][790,590]"));
+    const nested = open.repeat(depth) + content + "</node>".repeat(depth);
+    const screen = parse(full(node("Toolbar", "[0,100][1080,300]", {},
+      node("TextView", "[20,120][600,220]", { text: "Details" })), list(nested, row(800, "After"))));
+    expect(screen.title).toBe("Details");
+    expect(screen.scrollArea).toEqual([0, 400, 1080, 2400]);
+    expect(brief(screen)).toEqual([["button", "Saving", "loading_inline"], ["spinner", ""], ["menu_item", "After"]]);
+  });
+
+  it("keeps unclaimed labels in order without leaking text or toggle state between wrappers", () => {
+    const screen = parse(full(
+      node("LinearLayout", "[0,400][1080,800]", { clickable: true, text: "First" },
+        node("TextView", "[0,400][400,500]", { text: "Before" }),
+        node("FrameLayout", "[880,550][1020,650]", { clickable: true, text: "Wrapper" }, toggle(500)),
+        node("TextView", "[0,600][400,700]", { text: "After" })),
+      node("Button", "[0,900][600,1020]", { "content-desc": "Next" }),
+    ));
+    expect(screen.controls.map(({ element, toggles }) => [element.text, toggles])).toEqual([
+      ["First Before Wrapper After", true], ["", true], ["Next", false],
+    ]);
+  });
+
+  it("rejects disconnected, mismatched or deeply truncated dumps without returning partial controls", () => {
+    for (const xml of [
+      "<hierarchy></node></hierarchy>",
+      "<hierarchy><node></hierarchy>",
+      '<hierarchy><node class="android.widget.Button" text="cut',
+      "<hierarchy>" + "<node>".repeat(5_000) + "</node>".repeat(4_999) + "</hierarchy>",
+      "<hierarchy>" + full(row(400, "Partial")) + "adb: device disconnected",
+    ]) expect(() => parseAndroidHierarchy(xml, SIZE)).toThrow(/Malformed uiautomator dump/);
+  });
+
   it("rejects dumps that are missing or cut short", () => {
     expect(() => parseAndroidHierarchy("ERROR: could not get idle state.", SIZE)).toThrow(/no <hierarchy>/);
     expect(() => parseAndroidHierarchy(dump(full(row(400, "A"))).slice(0, -30), SIZE)).toThrow(/Malformed/);
@@ -180,10 +217,26 @@ describe("safety", () => {
     expect(isSafeToOpen(control("Network & internet", "Wi-Fi, hotspot"), root)).toBe(true);
     expect(isSafeToOpen(control("System", "Reset"), deep)).toBe(false);
     expect(isSafeToOpen(control("Dark theme", "", [toggle(400)]), deep)).toBe(false);
+    // Tapping the middle of these rows would move the slider. The dump marks none of them as checkable.
+    for (const cls of ["SeekBar", "com.google.android.material.slider.Slider", "RatingBar", "NumberPicker", "Switch", "CheckBox"]) {
+      const slider = node("FrameLayout", "[60,500][1020,590]", {}, node(cls, "[60,500][1020,590]", { focusable: true }));
+      expect(isSafeToOpen(control("Brightness level", "", [slider]), root), cls).toBe(false);
+    }
   });
 });
 
 describe("splitGroups", () => {
+  it("orders unique groups by the first 32 hash bits, breaking ties by name", () => {
+    const groups = Array.from({ length: 5_000 }, (_, i) => `group-${i}`);
+    // These two names both start with 3b889255 in SHA-256.
+    groups.push("group-30796", "group-22235");
+    const expected = groups.map((name) => ({ name, key: hash(name).slice(0, 8) }))
+      .sort((a, b) => a.key.localeCompare(b.key) || a.name.localeCompare(b.name))
+      .map(({ name, key }) => [name, splitForSeed(parseInt(key, 16))]);
+    const input = ["home", ...groups, ...groups, "home"];
+    expect([...splitGroups(input.values(), false)]).toEqual([["home", "train"], ...expected]);
+  });
+
   it("is stable, keeps home in train and fills val and test when asked", () => {
     for (let size = 2; size < 30; size++) {
       const groups = ["home", ...Array.from({ length: size }, (_, i) => `group-${size}-${i}`)];
@@ -200,10 +253,9 @@ class FakePhone {
   readonly taps: string[] = [];
   readonly commands: string[] = [];
   private stack: string[] = [];
-  private night = "no";
   private dumped = "";
 
-  constructor(private readonly locale = "en-US") {}
+  constructor(private readonly locale = "en-US", private night = "no") {}
 
   private readonly pages: Record<string, string[]> = {
     Settings: ["Network", "Display", "Sound", "Apps", "Battery", "Storage", "Erase all data"],
@@ -291,6 +343,16 @@ describe("captureAndroid", () => {
     expect(phone.commands.slice(-2)).toEqual(["cmd uimode night no", "rm -f /sdcard/uilens-dump.xml"]);
   });
 
+  it.each([1, 2])("stops each theme before scrolling when count is %i", async (count) => {
+    const phone = new FakePhone();
+    await captureAndroid({ out, count, seedStart: 0 }, phone.adb, 0);
+    expect((await read()).map(({ meta }) => meta!.theme)).toEqual(["light", "dark"].slice(0, count));
+    expect(phone.commands.filter((cmd) => cmd.startsWith("input swipe"))).toEqual([]);
+    expect(phone.commands.filter((cmd) => cmd === "screencap -p")).toHaveLength(count * 2);
+    expect(phone.taps).toEqual([]);
+    expect(phone.commands.at(-2)).toBe("cmd uimode night no");
+  });
+
   it("stops at the requested count", async () => {
     expect((await captureAndroid({ out, count: 7, seedStart: 0 }, new FakePhone().adb, 0)).frames).toBe(7);
   });
@@ -307,6 +369,21 @@ describe("captureAndroid", () => {
     await expect(captureAndroid({ out, count: 5, seedStart: 0 }, phone.adb, 0)).rejects.toThrow(/English/);
     await expect(captureAndroid({ out, count: 5, seedStart: 0, package: "a.b; reboot" }, phone.adb, 0)).rejects.toThrow(/package name/);
     expect(existsSync(join(out, "images"))).toBe(false);
+  });
+
+  it.each(["yes", "auto", "custom", "custom_schedule", "custom_bedtime"])("puts night mode back to %s", async (mode) => {
+    const phone = new FakePhone("en-US", mode);
+    await captureAndroid({ out, count: 2, seedStart: 0, explore: false }, phone.adb, 0);
+    expect(phone.commands).toContain("cmd uimode night no");
+    expect(phone.commands.slice(-2)).toEqual([`cmd uimode night ${mode}`, "rm -f /sdcard/uilens-dump.xml"]);
+  });
+
+  it("says so when the night mode could not be read, instead of guessing one", async () => {
+    const phone = new FakePhone("en-US", "unknown");
+    const messages: string[] = [];
+    await captureAndroid({ out, count: 2, seedStart: 0, explore: false, log: (message) => messages.push(message) }, phone.adb, 0);
+    expect(phone.commands.filter((command) => command.startsWith("cmd uimode night ")).at(-1)).toBe("cmd uimode night yes");
+    expect(messages.join()).toMatch(/dark theme setting could not be read/);
   });
 
   it("restores the theme and removes the dump when the run fails", async () => {

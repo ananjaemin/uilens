@@ -154,7 +154,7 @@ class Explorer {
           await this.openRow(shot, control, group, depth, budget);
         }
       }
-      if (budget.frames <= 0 || this.full) return;
+      if (budget.frames <= 0 || this.full || stop + 1 === MAX_PAGE_STOPS) return;
       shot = await this.scrollDown(shot);
     }
   }
@@ -196,7 +196,7 @@ class Explorer {
         else await this.explorePage(child, groupName(title), 1, budget);
         return;
       }
-      home = await this.scrollDown(home);
+      if (stop + 1 < MAX_HOME_STOPS) home = await this.scrollDown(home);
     }
   }
 
@@ -216,8 +216,9 @@ class Explorer {
     for (let stop = 0; home && stop < MAX_HOME_STOPS; stop++) {
       const group = this.own(home, HOME);
       if (this.writer.size - start < homeLimit) await this.save(home, group);
+      if (left() <= 0 || this.full) return;
       for (const control of home.screen.controls) if (isSafeToOpenIos(control, { root: true })) branches.add(control.title);
-      home = await this.scrollDown(home);
+      if (stop + 1 < MAX_HOME_STOPS) home = await this.scrollDown(home);
     }
 
     for (const [index, title] of [...branches].entries()) {
@@ -295,6 +296,9 @@ export async function captureIos(options: IosCaptureOptions, run: Run = execRun)
     log(`Capturing ${bundle} on ${simulator.name} (${simulator.udid})`);
     const explorer = new Explorer(device, writer, bundle, options.count, log);
     await (explore ? explorer.exploreApp() : explorer.captureCurrent());
+  } catch (error) {
+    writer.abort();
+    throw error;
   } finally {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

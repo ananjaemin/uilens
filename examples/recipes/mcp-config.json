@@ -2,11 +2,11 @@
   "mcpServers": {
     "playwright": {
       "command": "npx",
-      "args": ["-y", "@playwright/mcp@latest", "--caps=vision", "--viewport-size=1280x720", "--output-dir=runs/mcp-screens"]
+      "args": ["-y", "@playwright/mcp@latest", "--caps=vision", "--viewport-size=1280x720", "--output-dir=/ABSOLUTE/PATH/TO/uilens/runs/mcp-screens"]
     },
     "uilens": {
       "command": "node",
-      "args": ["packages/mcp/dist/index.js", "--lens", "runs/webapp-lens"]
+      "args": ["/ABSOLUTE/PATH/TO/uilens/packages/mcp/dist/index.js", "--lens", "/ABSOLUTE/PATH/TO/uilens/runs/webapp-lens"]
     }
   }
 }

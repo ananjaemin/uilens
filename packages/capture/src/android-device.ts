@@ -106,12 +106,13 @@ export class AndroidDevice {
     return false;
   }
 
-  async nightMode(): Promise<"yes" | "no" | "auto"> {
-    const mode = /Night mode:\s*(yes|no|auto)/i.exec(await this.shell("cmd", "uimode", "night"))?.[1]?.toLowerCase();
-    return mode === "yes" || mode === "auto" ? mode : "no";
+  /** The mode as the device names it, which can also be a schedule such as `custom_bedtime`. Null when it cannot be read. */
+  async nightMode(): Promise<string | null> {
+    const mode = /Night mode:\s*([a-z_]+)/i.exec(await this.shell("cmd", "uimode", "night"))?.[1]?.toLowerCase();
+    return mode && mode !== "unknown" ? mode : null;
   }
 
-  async setNightMode(mode: "yes" | "no" | "auto"): Promise<void> {
+  async setNightMode(mode: "yes" | "no"): Promise<void> {
     await this.shell("cmd", "uimode", "night", mode);
     await this.settle(2);
   }
@@ -143,8 +144,9 @@ export class AndroidDevice {
   }
 
   /** Undo what the capture changed. Runs after an interrupt too, and reports instead of throwing. */
-  async cleanUp(nightMode: "yes" | "no" | "auto", log: (message: string) => void): Promise<void> {
-    for (const args of [["cmd", "uimode", "night", nightMode], ["rm", "-f", DUMP_PATH]]) {
+  async cleanUp(nightMode: string | null, log: (message: string) => void): Promise<void> {
+    if (nightMode === null) log("The original dark theme setting could not be read, so it was not restored. Check it on the device");
+    for (const args of [...(nightMode === null ? [] : [["cmd", "uimode", "night", nightMode]]), ["rm", "-f", DUMP_PATH]]) {
       await this.adb(["-s", this.serial, "shell", ...args]).catch((error: unknown) => log(`Clean-up failed: ${(error as Error).message}`));
     }
   }

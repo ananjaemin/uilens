@@ -2,27 +2,21 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { captureAndroid } from "./capture-android.js";
-import { captureCanvas } from "./capture-canvas.js";
-import { captureGeneric } from "./capture-generic.js";
-import { captureIos } from "./capture-ios.js";
-import { captureRecord } from "./capture-record.js";
-import { captureRoutes } from "./capture-routes.js";
-import { captureStudio } from "./capture-studio.js";
-import { captureWebapp } from "./capture-webapp.js";
+import { validateRoles } from "./dataset.js";
 import type { AndroidCaptureOptions, CaptureSummary, IosCaptureOptions, RecordCaptureOptions, RoutesCaptureOptions, Viewport } from "./types.js";
+import { redactUrl } from "./url.js";
 
 type CliOptions = AndroidCaptureOptions & IosCaptureOptions & RoutesCaptureOptions & RecordCaptureOptions;
 
 const COMMANDS: Record<string, { run: (options: CliOptions) => Promise<CaptureSummary>; count: number }> = {
-  webapp: { run: captureWebapp, count: 600 },
-  canvas: { run: captureCanvas, count: 600 },
-  studio: { run: captureStudio, count: 900 },
-  generic: { run: captureGeneric, count: 24 },
-  routes: { run: captureRoutes, count: 120 },
-  record: { run: captureRecord, count: 60 },
-  android: { run: captureAndroid, count: 160 },
-  ios: { run: captureIos, count: 160 },
+  webapp: { run: async (options) => (await import("./capture-webapp.js")).captureWebapp(options), count: 600 },
+  canvas: { run: async (options) => (await import("./capture-canvas.js")).captureCanvas(options), count: 600 },
+  studio: { run: async (options) => (await import("./capture-studio.js")).captureStudio(options), count: 900 },
+  generic: { run: async (options) => (await import("./capture-generic.js")).captureGeneric(options), count: 24 },
+  routes: { run: async (options) => (await import("./capture-routes.js")).captureRoutes(options), count: 120 },
+  record: { run: async (options) => (await import("./capture-record.js")).captureRecord(options), count: 60 },
+  android: { run: async (options) => (await import("./capture-android.js")).captureAndroid(options), count: 160 },
+  ios: { run: async (options) => (await import("./capture-ios.js")).captureIos(options), count: 160 },
 };
 
 const USAGE = `Usage: uilens-capture <webapp|canvas|studio|generic|routes|record|android|ios> [options]
@@ -45,12 +39,21 @@ Options
                        the paths for routes; for webapp, canvas and studio, use a
                        running demo server instead of starting one
   --seed-start <n>     First seed (default 0). Seeds ending in 8 are val, in 9 test
-  --overwrite          Replace an existing dataset in --out
+  --overwrite          Replace an existing dataset in --out once the new one is complete
+
+Generic, routes and record options
+  --roles <a,b,c>      Every role the dataset may contain (default: the 12 web roles).
+                       Any other role on a page stops the capture. Use the same list for
+                       the trainer
+  --merge-canvas-hook  On pages that define window.__UILENS_CANVAS_GT__(), keep the
+                       labels from the HTML as well as those from the hook
 
 Routes options
   --routes <a,b,c>     Paths below --url, or full URLs, separated by commas
   --routes-file <path> The same, one per line. Blank lines and # comments are skipped
   --storybook <url>    Capture every story in this Storybook
+  --storage-state <path>  Sign in with cookies and local storage that Playwright saved with
+                       context.storageState({ path })
 
 Record options
   --viewport <WxH>     Page size (default 1280x720)
@@ -85,6 +88,8 @@ function viewportSize(value: string): Viewport {
   return { width: Number(width), height: Number(height) };
 }
 
+const list = (value?: string) => value?.split(",").map((item) => item.trim()).filter(Boolean);
+
 const counts = (record: Record<string, number>) =>
   Object.entries(record).map(([name, count]) => `${name} ${count}`).join(", ");
 
@@ -99,9 +104,12 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       url: { type: "string" },
       "seed-start": { type: "string" },
       overwrite: { type: "boolean", default: false },
+      roles: { type: "string" },
+      "merge-canvas-hook": { type: "boolean", default: false },
       routes: { type: "string" },
       "routes-file": { type: "string" },
       storybook: { type: "string" },
+      "storage-state": { type: "string" },
       viewport: { type: "string" },
       serial: { type: "string" },
       package: { type: "string" },
@@ -125,7 +133,13 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
   if (name !== "android" && (values.serial || values.package)) throw new Error("--serial and --package only apply to android");
   if (name !== "ios" && (values.udid || values.bundle)) throw new Error("--udid and --bundle only apply to ios");
 
-  const routes = values.routes?.split(",").map((route) => route.trim()).filter(Boolean);
+  // Not `list`: the trainer refuses empty entries too, so a typo has to show up here already.
+  const roles = values.roles?.split(",").map((role) => role.trim());
+  if (!["generic", "routes", "record"].includes(name) && (roles || values["merge-canvas-hook"])) throw new Error("--roles and --merge-canvas-hook only apply to generic, routes and record");
+  if (roles?.some((role) => !role)) throw new Error("--roles must be a comma-separated list of non-empty roles, such as button,link");
+  if (roles) validateRoles(roles);
+
+  const routes = list(values.routes);
   const listed = values.routes !== undefined || values["routes-file"] !== undefined;
   if (name !== "routes" && (listed || values.storybook !== undefined)) throw new Error("--routes, --routes-file and --storybook only apply to routes");
   if (name === "routes") {
@@ -133,6 +147,7 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
     if (!listed && !values.storybook) throw new Error("routes needs --routes, --routes-file or --storybook");
     if (routes && !routes.length) throw new Error("--routes must list at least one path, such as /,/settings");
   }
+  if (name !== "routes" && values["storage-state"] !== undefined) throw new Error("--storage-state only applies to routes");
   if (name === "record" && !values.url) throw new Error("record needs --url");
   if (name !== "record" && values.viewport !== undefined) throw new Error("--viewport only applies to record");
   if ((name === "routes" || name === "record") && values["seed-start"] !== undefined) throw new Error(`--seed-start does not apply to ${name}`);
@@ -145,9 +160,12 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       seedStart: integer("seed-start", values["seed-start"] ?? "0", 0),
       url: values.url,
       overwrite: values.overwrite,
+      roles,
+      mergeCanvasHook: values["merge-canvas-hook"],
       routes,
       routesFile: values["routes-file"],
       storybook: values.storybook,
+      storageState: values["storage-state"],
       viewport: values.viewport === undefined ? undefined : viewportSize(values.viewport),
       serial: values.serial,
       package: values.package,
@@ -179,7 +197,8 @@ async function main(): Promise<void> {
 // Package managers start the bin through a link. Tests import this file without running it.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : error);
+    // The last line of defence: an error from anywhere may quote the URL it was given.
+    console.error(redactUrl(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   });
 }

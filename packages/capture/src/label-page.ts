@@ -20,48 +20,167 @@ export function labelPage(): PageGroundTruth {
     return { x1: r.left, y1: r.top, x2: r.right, y2: r.bottom };
   };
   const viewport: Rect = { x1: 0, y1: 0, x2: innerWidth, y2: innerHeight };
-  /** Parent in the rendered tree, stepping out of shadow roots. */
-  const parentOf = (el: Element): Element | null => {
-    if (el.assignedSlot) return el.assignedSlot;
-    if (el.parentElement) return el.parentElement;
-    const root = el.getRootNode();
-    return root instanceof ShadowRoot ? root.host : null;
+  const viewportArea = area(viewport);
+  const { body, documentElement } = document;
+
+  /**
+   * Remember the answer per element. Nothing on the page changes while this function runs, so every
+   * style, box and ancestor walk has to be read only once.
+   */
+  const memo = <T>(read: (el: Element) => T) => {
+    const known = new Map<Element, T>();
+    return (el: Element): T => {
+      let value = known.get(el);
+      if (value === undefined && !known.has(el)) known.set(el, (value = read(el)));
+      return value as T;
+    };
   };
-  const contains = (outer: Element, inner: Element | null): boolean => {
-    for (let el = inner; el; el = parentOf(el)) if (el === outer) return true;
-    return false;
-  };
+  const styleOf = memo((el) => getComputedStyle(el));
 
   /** Walk every element, including open shadow roots, in document order. */
   const all: Element[] = [];
+  let hasShadow = false;
   const walk = (root: Document | ShadowRoot) => {
     for (const el of root.querySelectorAll("*")) {
       all.push(el);
-      if (el.shadowRoot) walk(el.shadowRoot);
+      if (el.shadowRoot) {
+        hasShadow = true;
+        walk(el.shadowRoot);
+      }
     }
   };
   walk(document);
 
-  const attr = (el: Element, name: string) => el.getAttribute(name)?.trim().toLowerCase() ?? "";
-  const className = (el: Element) => (el.getAttribute("class") ?? "").toLowerCase();
-  const hasClass = (el: Element, pattern: RegExp) => className(el).split(/\s+/).some((name) => pattern.test(name));
+  /** Parent in the rendered tree, stepping out of shadow roots. */
+  const parentOf = memo((el): Element | null => {
+    if (!hasShadow) return el.parentElement;
+    if (el.assignedSlot) return el.assignedSlot;
+    if (el.parentElement) return el.parentElement;
+    const root = el.getRootNode();
+    return root instanceof ShadowRoot ? root.host : null;
+  });
+  const contains = (outer: Element, inner: Element): boolean => {
+    // A light DOM ancestor is one in the rendered tree too. Only shadow roots add others.
+    if (outer.contains(inner)) return true;
+    if (hasShadow) for (let el: Element | null = inner; el; el = parentOf(el)) if (el === outer) return true;
+    return false;
+  };
 
-  function isOpaque(el: Element): boolean {
+  const isModal = (el: Element) => el instanceof HTMLDialogElement && el.matches(":modal");
+  /** Drawn above the page, so its ancestors neither clip nor fade it. */
+  const inTopLayer = (el: Element) => isModal(el) || (el.hasAttribute("popover") && el.matches(":popover-open"));
+  /**
+   * Like `memo`, for answers an element shares with its parent: `own` returns undefined to pass the
+   * parent's on, or `root` without a parent. A loop, because pages can nest deeper than the call stack.
+   */
+  const inherited = <T>(root: T, own: (el: Element) => T | undefined) => {
+    const known = new Map<Element, T>();
+    return (el: Element): T => {
+      const path: Element[] = [];
+      let value: T | undefined;
+      for (let node: Element | null = el; node; node = parentOf(node)) {
+        value = known.get(node);
+        if (value !== undefined) break;
+        path.push(node);
+        value = own(node);
+        if (value !== undefined) break;
+      }
+      const answer = value === undefined ? root : value;
+      for (const node of path) known.set(node, answer);
+      return answer;
+    };
+  };
+  // A modal dialog stays usable inside an inert parent. A popover does not.
+  const isInert = inherited(false, (el) => (el.hasAttribute("inert") ? true : isModal(el) ? false : undefined));
+  const isFloating = inherited(false, (el) => (el === body ? false : styleOf(el).position === "fixed" ? true : undefined));
+
+  const attr = (el: Element, name: string) => el.getAttribute(name)?.trim().toLowerCase() ?? "";
+  const hasClass = (classes: string[], pattern: RegExp) => classes.some((name) => pattern.test(name));
+
+  const isOpaque = memo((el): boolean => {
     if (el instanceof HTMLImageElement || el instanceof HTMLVideoElement) return true;
-    const style = getComputedStyle(el);
+    const style = styleOf(el);
     if (Number(style.opacity) < 0.9) return false;
     if (style.backgroundImage.includes("url(")) return true;
     const color = style.backgroundColor;
     if (color === "transparent") return false;
     const alpha = /^rgba\(.*,\s*([\d.]+)\)$/.exec(color) ?? /\/\s*([\d.]+)\)$/.exec(color);
     return alpha === null || Number(alpha[1]) > 0.9;
+  });
+
+  /** Whether `el` is drawn upright and at its own size, so its client rects are its real outline. */
+  const isUpright = inherited(true, (el) => {
+    const style = styleOf(el);
+    const moved = style.transform === "none" || /^matrix\(1, 0, 0, 1, /.test(style.transform);
+    const plain = moved && style.rotate === "none" && style.scale === "none" && style.offsetPath === "none" &&
+      style.transformStyle !== "preserve-3d" && Number(style.zoom || 1) === 1;
+    return plain ? undefined : false;
+  });
+  /**
+   * Boxes in which a hit on `el` by `elementFromPoint` is sure to be in `elementsFromPoint` too, with
+   * only descendants of `el` above it. Null when there is no such promise.
+   *
+   * The two differ: only the first counts text that sticks out of its box, or that floats and
+   * neighbours are drawn over, and they disagree on image maps, `display: contents` and 3D scenes.
+   */
+  const solidBoxes = memo((el): { boxes: Rect[]; radius: number } | null => {
+    // A hit on the backdrop counts as one on its dialog, and it lies directly below that dialog.
+    if (inTopLayer(el)) {
+      const { display, visibility, pointerEvents, position, left, top, width, height, transform, rotate, scale, translate, borderRadius, clipPath } =
+        getComputedStyle(el, "::backdrop");
+      const plain = display === "block" && visibility === "visible" && pointerEvents === "auto" && position === "fixed" && borderRadius === "0px" &&
+        [transform, rotate, scale, translate, clipPath].every((value) => value === "none");
+      if (plain && left === "0px" && top === "0px" && parseFloat(width) >= viewport.x2 && parseFloat(height) >= viewport.y2) {
+        return { boxes: [{ x1: -1, y1: -1, x2: viewport.x2 + 1, y2: viewport.y2 + 1 }], radius: 0 };
+      }
+    }
+    if (el.shadowRoot || el instanceof HTMLAreaElement || !isUpright(el)) return null;
+    const style = styleOf(el);
+    // Nothing from outside is drawn between the text and the background of these.
+    const parent = parentOf(el);
+    const atomic = /^inline(-block|-flex|-grid)?$/.test(style.display) || /^(absolute|fixed)$/.test(style.position) ||
+      (style.display !== "contents" && parent !== null && /^(inline-)?(flex|grid)$/.test(styleOf(parent).display));
+    if (!atomic) return null;
+    const boxes = [...el.getClientRects()].map((r) => ({ x1: r.left, y1: r.top, x2: r.right, y2: r.bottom }));
+    const radii = style.borderRadius;
+    if (radii.includes("%")) return null;
+    let radius = Math.max(...radii.split(/[\s/]+/).map(parseFloat));
+    // One radius for all corners never reaches past the middle, whatever its size.
+    if (/^\S+$/.test(radii)) radius = Math.min(radius, ...boxes.map((r) => Math.min(r.x2 - r.x1, r.y2 - r.y1) / 2));
+    return { boxes, radius };
+  });
+  const isSolidAt = (el: Element, x: number, y: number): boolean => {
+    const solid = solidBoxes(el);
+    return solid !== null && solid.boxes.some(({ x1, y1, x2, y2 }) => {
+      // Boxes are snapped to whole pixels before they are hit, so stay a pixel away from the outline.
+      if (x < x1 + 1 || x > x2 - 1 || y < y1 + 1 || y > y2 - 1) return false;
+      // Distance into the square around a corner, where the outline curves.
+      const dx = Math.max(solid.radius - (x - x1), solid.radius - (x2 - x));
+      const dy = Math.max(solid.radius - (y - y1), solid.radius - (y2 - y));
+      return dx <= 0 || dy <= 0 || Math.hypot(dx, dy) <= solid.radius - 1;
+    });
+  };
+
+  /**
+   * The answer of `showsAt` when the top element alone settles it, which is much cheaper to find than
+   * the whole stack. Otherwise "covered" below something translucent, or "unsure".
+   */
+  function topShows(el: Element, x: number, y: number): boolean | "covered" | "unsure" {
+    const top = document.elementFromPoint(x, y);
+    if (!top) return "unsure";
+    const shown = contains(el, top);
+    if (!shown) {
+      if (contains(top, el)) return "unsure";
+      if (!isOpaque(top)) return "covered";
+    }
+    return isSolidAt(top, x, y) ? shown : "unsure";
   }
 
   /** Is `el` what a person sees at this point? A translucent backdrop on top does not hide it. */
   function showsAt(el: Element, x: number, y: number): boolean {
     let stack = document.elementsFromPoint(x, y);
     // elementsFromPoint stops at shadow hosts, so open each host on the way to `el`.
-    for (let i = 0; i < stack.length; i++) {
+    for (let i = 0; hasShadow && i < stack.length; i++) {
       const layer = stack[i]!;
       if (layer.shadowRoot && layer !== el && contains(layer, el)) {
         const inner = layer.shadowRoot.elementsFromPoint(x, y).filter((node) => node.getRootNode() === layer.shadowRoot);
@@ -76,78 +195,138 @@ export function labelPage(): PageGroundTruth {
     return false;
   }
 
+  interface Surroundings {
+    /** What the scroll containers around it leave visible. Null when nothing clips it. */
+    clip: Rect | null;
+    /** Opacity of every translucent ancestor, nearest first. */
+    fades: number[];
+  }
+  const open: Surroundings = { clip: null, fades: [] };
+  const known = new Map<Element, Surroundings>();
+  /** How the ancestors of `el` clip and fade it. */
+  function surroundings(el: Element): Surroundings {
+    const path: Element[] = [];
+    let node: Element | null = el;
+    let around: Surroundings | undefined;
+    for (; node && !(around = known.get(node)); node = parentOf(node)) path.push(node);
+    around ??= open;
+    // `around` belongs to the parent of `child`, which is all that has to be combined with the parent itself.
+    for (let i = path.length - 1; i >= 0; i--) {
+      const child = path[i]!;
+      const parent = parentOf(child);
+      if (!parent || inTopLayer(child)) {
+        around = open;
+      } else {
+        const style = styleOf(parent);
+        const opacity = Number(style.opacity);
+        const fades: number[] = opacity === 1 ? around.fades : [opacity, ...around.fades];
+        let clipped: Rect | null = around.clip;
+        // The page itself scrolls through <html> and <body>, but can still be faded out with them.
+        if (parent !== body && parent !== documentElement) {
+          // Fixed elements escape the scroll containers around them.
+          if (style.position === "fixed") clipped = null;
+          if (!/^(visible|contents)$/.test(style.overflow)) clipped = clipped ? clip(rectOf(parent), clipped) : rectOf(parent);
+        }
+        around = fades === around.fades && clipped === around.clip ? around : { clip: clipped, fades };
+      }
+      known.set(child, around);
+    }
+    return around;
+  }
+
+  const STEPS = [0.1, 0.3, 0.5, 0.7, 0.9];
+  const POINTS = STEPS.length * STEPS.length;
   function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
-    const style = getComputedStyle(el);
-    if (style.visibility !== "visible" || style.display === "none") return null;
     const full = rectOf(el);
     let rect = clip(full, viewport);
+    const tooSmall = () =>
+      rect.x2 - rect.x1 < MIN_SIZE || rect.y2 - rect.y1 < MIN_SIZE || area(rect) < area(full) * MIN_VISIBLE;
+    // Clipping only shrinks it, so most elements outside the viewport can stop before any style is read.
+    if (tooSmall()) return null;
+    const style = styleOf(el);
+    if (style.visibility !== "visible" || style.display === "none") return null;
+    const around = surroundings(el);
     let opacity = ignoreOpacity ? 1 : Number(style.opacity);
-    let position = style.position;
-    for (let parent = parentOf(el); parent && parent !== document.body && parent !== document.documentElement; parent = parentOf(parent)) {
-      const parentStyle = getComputedStyle(parent);
-      opacity *= Number(parentStyle.opacity);
-      // Fixed elements escape the scroll containers around them.
-      if (position !== "fixed" && !/^(visible|contents)$/.test(parentStyle.overflow)) rect = clip(rect, rectOf(parent));
-      if (position !== "fixed" && parentStyle.position === "fixed") position = "fixed";
+    for (const fade of around.fades) opacity *= fade;
+    if (opacity < 0.1) return null;
+    if (around.clip && style.position !== "fixed") {
+      rect = clip(rect, around.clip);
+      if (tooSmall()) return null;
     }
-    if (opacity < 0.1 || rect.x2 - rect.x1 < MIN_SIZE || rect.y2 - rect.y1 < MIN_SIZE) return null;
-    if (area(rect) < area(full) * MIN_VISIBLE) return null;
 
-    const steps = [0.1, 0.3, 0.5, 0.7, 0.9];
     let hits = 0;
-    for (const fx of steps) {
-      for (const fy of steps) {
-        if (showsAt(el, rect.x1 + (rect.x2 - rect.x1) * fx, rect.y1 + (rect.y2 - rect.y1) * fy)) hits++;
+    let left = POINTS;
+    /** Returns true when the points that are left cannot change the answer. */
+    const count = (shown: boolean) => {
+      left--;
+      if (shown) hits++;
+      return hits / POINTS >= MIN_VISIBLE || (hits + left) / POINTS < MIN_VISIBLE;
+    };
+    const unsure: [number, number][] = [];
+    let covered = false;
+    for (const fx of STEPS) {
+      for (const fy of STEPS) {
+        const x = rect.x1 + (rect.x2 - rect.x1) * fx;
+        const y = rect.y1 + (rect.y2 - rect.y1) * fy;
+        // An overlay usually covers the other points too, so go straight to the whole stack there.
+        const shown: boolean | "covered" | "unsure" = covered ? "covered" : topShows(el, x, y);
+        covered = shown === "covered";
+        if (shown === "unsure") unsure.push([x, y]);
+        else if (count(shown === "covered" ? showsAt(el, x, y) : shown)) return hits / POINTS >= MIN_VISIBLE ? rect : null;
       }
     }
-    return hits / (steps.length * steps.length) >= MIN_VISIBLE ? rect : null;
+    for (const [x, y] of unsure) if (count(showsAt(el, x, y))) break;
+    return hits / POINTS >= MIN_VISIBLE ? rect : null;
   }
 
-  function labelText(el: Element): string {
-    const labelledBy = (el.getAttribute("aria-labelledby") ?? "")
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((id) => document.getElementById(id)?.textContent ?? "")
-      .join(" ");
+  const labelText = memo((el): string => {
+    const labelledBy = () =>
+      (el.getAttribute("aria-labelledby") ?? "")
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((id) => document.getElementById(id)?.textContent ?? "")
+        .join(" ");
     const isInput = el instanceof HTMLInputElement;
     // Typed values can be private, so only button captions are read from `value`.
-    const caption = isInput && /^(submit|button|reset)$/.test(el.type) ? el.value : "";
-    const label = isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? el.labels?.[0]?.innerText : "";
-    const inner = el instanceof HTMLElement && !(el instanceof HTMLSelectElement) && !isInput ? el.innerText : "";
-    const text = el.getAttribute("aria-label") || labelledBy || caption || label || el.getAttribute("placeholder") || inner || el.getAttribute("title") || el.getAttribute("alt") || "";
+    const caption = () => (isInput && /^(submit|button|reset)$/.test(el.type) ? el.value : "");
+    const label = () =>
+      isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? el.labels?.[0]?.innerText : "";
+    const inner = () => (el instanceof HTMLElement && !(el instanceof HTMLSelectElement) && !isInput ? el.innerText : "");
+    const text = el.getAttribute("aria-label") || labelledBy() || caption() || label() || el.getAttribute("placeholder") || inner() || el.getAttribute("title") || el.getAttribute("alt") || "";
     return text.replace(/\s+/g, " ").trim().slice(0, 80);
-  }
+  });
 
   const isDialog = (el: Element) =>
-    attr(el, "aria-modal") === "true" || (el instanceof HTMLDialogElement && el.matches(":modal"));
-  const isFloating = (el: Element) => {
-    for (let node: Element | null = el; node && node !== document.body; node = parentOf(node)) {
-      if (getComputedStyle(node).position === "fixed") return true;
-    }
-    return false;
+    attr(el, "aria-modal") === "true" || isModal(el);
+  const classesOf = (el: Element): string[] => {
+    const value = el.getAttribute("class");
+    return value ? value.toLowerCase().split(/\s+/) : [];
   };
-  const isSpinner = (el: Element) =>
-    (attr(el, "role") === "progressbar" && !el.hasAttribute("aria-valuenow")) ||
-    (hasClass(el, /^(.*[-_])?(spinner|loader)([-_].*)?$/) && el.textContent!.trim().length < 20);
-  const isAlert = (el: Element) => /^(alert|status)$/.test(attr(el, "role")) || hasClass(el, /^(.*[-_])?toast$/);
+  const isSpinner = (el: Element, role = attr(el, "role"), classes = classesOf(el)) =>
+    (role === "progressbar" && !el.hasAttribute("aria-valuenow")) ||
+    (hasClass(classes, /^(.*[-_])?(spinner|loader)([-_].*)?$/) && el.textContent!.trim().length < 20);
   const isIconOnly = (el: Element) => {
+    const { width, height } = el.getBoundingClientRect();
+    if (!(width <= 64 && height <= 64 && width / height < 1.8)) return false;
     const letters = ((el as HTMLElement).innerText ?? "").replace(/[^\p{L}\p{N}]/gu, "").length;
     // One character next to a drawn icon is a shortcut hint, not a caption.
-    if (letters > (el.querySelector("svg, img") ? 1 : 0)) return false;
-    const { width, height } = el.getBoundingClientRect();
-    return width <= 64 && height <= 64 && width / height < 1.8;
+    return letters <= (el.querySelector("svg, img") ? 1 : 0);
   };
   const buttonRole = (el: Element): WebappRole => {
     if (el instanceof HTMLInputElement && el.type !== "image") return "button";
+    if (!isIconOnly(el)) return "button";
     const closes = /^(close|dismiss|cancel dialog|×|✕|✖|x$)/i.test(labelText(el));
-    if (closes && openDialogs.some((dialog) => contains(dialog, el)) && isIconOnly(el)) return "modal_close";
-    return isIconOnly(el) ? "icon_button" : "button";
+    return closes && inOpenDialog(el) ? "modal_close" : "icon_button";
   };
 
-  function roleOf(el: Element): WebappRole | null {
+  /**
+   * The role of `el`, before the checks that read layout or text: "button" can still turn out to be an
+   * icon or close button, and "toast" to be part of the page or empty.
+   */
+  function roleOf(el: Element, role: string, classes: string[], spins: boolean): WebappRole | null {
     // An explicit ARIA role says more than the tag it sits on.
-    switch (attr(el, "role").split(/\s+/)[0]) {
-      case "button": return buttonRole(el);
+    switch (role.split(/\s+/)[0]) {
+      case "button": return "button";
       case "link": return "link";
       case "tab": return "tab";
       case "menuitem": case "menuitemcheckbox": case "menuitemradio": case "option": case "treeitem": return "menu_item";
@@ -156,39 +335,63 @@ export function labelPage(): PageGroundTruth {
       case "article": return "card";
       case "presentation": case "none": return null;
     }
-    if (isSpinner(el)) return "spinner";
-    if (isAlert(el)) return isFloating(el) && labelText(el) ? "toast" : null;
+    if (spins) return "spinner";
+    if (/^(alert|status)$/.test(role) || hasClass(classes, /^(.*[-_])?toast$/)) return "toast";
     if (el instanceof HTMLInputElement) {
       if (/^(checkbox|radio)$/.test(el.type)) return "checkbox_toggle";
-      if (/^(submit|button|reset|image)$/.test(el.type)) return buttonRole(el);
+      if (/^(submit|button|reset|image)$/.test(el.type)) return "button";
       return /^(hidden|range|color|file)$/.test(el.type) ? null : "text_input";
     }
     if (el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) return "text_input";
     if (el instanceof HTMLElement && el.isContentEditable && !el.parentElement?.isContentEditable) return "text_input";
-    if (el instanceof HTMLButtonElement || el.tagName === "SUMMARY") return buttonRole(el);
+    if (el instanceof HTMLButtonElement || el.tagName === "SUMMARY") return "button";
     if (el instanceof HTMLAnchorElement) return el.hasAttribute("href") ? "link" : null;
-    if (el.tagName === "ARTICLE" || hasClass(el, /^card$/)) return "card";
-    if (hasClass(el, /^(badge|chip|tag|pill)$/)) return "badge_chip";
+    if (el.tagName === "ARTICLE" || hasClass(classes, /^card$/)) return "card";
+    if (hasClass(classes, /^(badge|chip|tag|pill)$/)) return "badge_chip";
     return null;
   }
 
   function statesOf(el: Element, role: WebappRole): ElementState[] {
     const states: ElementState[] = [];
-    if (el.matches(":disabled") || attr(el, "aria-disabled") === "true") states.push("disabled");
+    const behindModal = openDialogs.length > 0 && !inOpenDialog(el);
+    // Pages often make everything behind a modal inert. That is occluded, not disabled.
+    if (el.matches(":disabled") || attr(el, "aria-disabled") === "true" || (!behindModal && isInert(el))) states.push("disabled");
     const current = attr(el, "aria-current");
     const on = ["aria-selected", "aria-checked", "aria-pressed"].some((name) => attr(el, name) === "true");
     if (on || (current && current !== "false") || (el instanceof HTMLInputElement && role === "checkbox_toggle" && el.checked)) {
       states.push("active_selected");
     }
-    if (/button/.test(role) && (attr(el, "aria-busy") === "true" || [...el.querySelectorAll("*")].some(isSpinner))) states.push("loading_inline");
-    if (openDialogs.length && !openDialogs.some((dialog) => contains(dialog, el))) states.push("occluded_behind_modal");
+    if (/button/.test(role) && (attr(el, "aria-busy") === "true" || hasSpinner(el))) states.push("loading_inline");
+    if (behindModal) states.push("occluded_behind_modal");
     return states;
   }
+  const hasSpinner = (el: Element) => {
+    for (const inner of el.querySelectorAll("*")) if (isSpinner(inner)) return true;
+    return false;
+  };
 
   const openDialogs = all.filter((el) => isDialog(el) && visibleRect(el) !== null);
-  const found: { rect: Rect; element: DatasetElement }[] = [];
+  const inOpenDialog = (el: Element) => openDialogs.some((dialog) => contains(dialog, el));
+
+  // The few elements each screen state has to look at, picked out while the roles are read.
+  const busy: Element[] = [];
+  const spinnerParents = new Set<Element>();
+  const alerts: Element[] = [];
+  const canvases: Element[] = [];
+  const emptyStates: Element[] = [];
+
+  const found: { rect: Rect; size: number; element: DatasetElement }[] = [];
   for (const el of all) {
-    const role = roleOf(el);
+    const ariaRole = attr(el, "role");
+    const classes = classesOf(el);
+    const spins = isSpinner(el, ariaRole, classes);
+    if (spins && el.parentElement) spinnerParents.add(el.parentElement);
+    if (attr(el, "aria-busy") === "true") busy.push(el);
+    if (ariaRole === "alert") alerts.push(el);
+    if (el instanceof HTMLCanvasElement) canvases.push(el);
+    if (hasClass(classes, /^(.*[-_])?empty[-_]?state$/)) emptyStates.push(el);
+
+    let role = roleOf(el, ariaRole, classes, spins);
     if (!role) continue;
     let rect: Rect | null;
     if (el instanceof HTMLInputElement && role === "checkbox_toggle") {
@@ -198,18 +401,24 @@ export function labelPage(): PageGroundTruth {
       rect = visibleRect(el);
     }
     if (!rect) continue;
+    if (role === "toast" && !(isFloating(el) && labelText(el))) continue;
     // Wrappers such as <li role="tab"><a> describe one control; keep the outer one.
-    const duplicate = found.some((other) => {
-      const shared = area(clip(other.rect, rect));
-      return shared / (area(other.rect) + area(rect) - shared) > 0.85;
+    const { x1, y1, x2, y2 } = rect;
+    const size = area(rect);
+    const duplicate = found.some(({ rect: other, size: otherSize }) => {
+      if (other.x2 <= x1 || other.x1 >= x2 || other.y2 <= y1 || other.y1 >= y2) return false;
+      const shared = area(clip(other, rect));
+      return shared / (otherSize + size - shared) > 0.85;
     });
     if (duplicate) continue;
+    if (role === "button") role = buttonRole(el);
     found.push({
       rect,
+      size,
       element: {
         bbox: [
-          Math.max(0, Math.round(rect.x1)), Math.max(0, Math.round(rect.y1)),
-          Math.min(innerWidth, Math.round(rect.x2)), Math.min(innerHeight, Math.round(rect.y2)),
+          Math.max(0, Math.round(x1)), Math.max(0, Math.round(y1)),
+          Math.min(viewport.x2, Math.round(x2)), Math.min(viewport.y2, Math.round(y2)),
         ],
         role,
         states: statesOf(el, role),
@@ -221,15 +430,15 @@ export function labelPage(): PageGroundTruth {
 
   const covers = (el: Element, share: number) => {
     const rect = visibleRect(el);
-    return rect !== null && area(rect) >= area(viewport) * share;
+    return rect !== null && area(rect) >= viewportArea * share;
   };
   const checks: [ScreenState, () => boolean][] = [
     ["modal_dimmed", () => openDialogs.length > 0],
     ["toast_visible", () => elements.some(({ role }) => role === "toast")],
-    ["loading_global", () => all.some((el) => (attr(el, "aria-busy") === "true" || (isFloating(el) && [...el.children].some(isSpinner))) && covers(el, 0.6))],
-    ["error_banner", () => all.some((el) => attr(el, "role") === "alert" && !isFloating(el) && labelText(el) !== "" && covers(el, 0.01))],
-    ["embedded_canvas", () => all.some((el) => el instanceof HTMLCanvasElement && covers(el, 0.1))],
-    ["empty_state", () => all.some((el) => hasClass(el, /^(.*[-_])?empty[-_]?state$/) && covers(el, 0.02))],
+    ["loading_global", () => [...busy, ...[...spinnerParents].filter(isFloating)].some((el) => covers(el, 0.6))],
+    ["error_banner", () => alerts.some((el) => !isFloating(el) && covers(el, 0.01) && labelText(el) !== "")],
+    ["embedded_canvas", () => canvases.some((el) => covers(el, 0.1))],
+    ["empty_state", () => emptyStates.some((el) => covers(el, 0.02))],
   ];
   return { screen_states: checks.filter(([, test]) => test()).map(([name]) => name), elements };
 }

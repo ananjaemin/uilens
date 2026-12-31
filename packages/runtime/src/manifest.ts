@@ -49,11 +49,36 @@ export function parseManifest(json: unknown, source = 'lens.json'): LensManifest
   }
   if (typeof manifest.suppressOccluded !== 'boolean') fail('"suppressOccluded" must be a boolean');
   if (!Array.isArray(manifest.subLenses)) fail('"subLenses" must be an array');
+  const screenStates = new Set(manifest.screenStates);
   for (const rule of manifest.subLenses) {
     if (typeof rule?.lensDir !== 'string') fail('every sub-lens needs a "lensDir"');
-    if (!manifest.screenStates.includes(rule.triggerScreenState)) {
+    if (!screenStates.has(rule.triggerScreenState)) {
       fail(`sub-lens trigger "${rule.triggerScreenState}" is not one of "screenStates"`);
     }
+    if (rule.roiMinSize !== undefined && !isSize(rule.roiMinSize)) {
+      fail('sub-lens "roiMinSize" must be two positive integers');
+    }
+  }
+  if (manifest.quantization !== undefined && !isQuantization(manifest.quantization)) {
+    fail('"quantization" must be a string or { mode, level?, calibrationFrames? }');
   }
   return manifest;
+}
+
+function isQuantization(value: unknown): value is LensManifest['quantization'] {
+  if (typeof value === 'string') return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const { mode, level, calibrationFrames: frames } = value as Record<string, unknown>;
+  return (
+    typeof mode === 'string' &&
+    (level === undefined || typeof level === 'string') &&
+    (frames === undefined || (Number.isInteger(frames) && (frames as number) >= 0))
+  );
+}
+
+/** Whether `value` is a `[width, height]` in whole pixels. */
+export function isSize(value: unknown): value is [width: number, height: number] {
+  return (
+    Array.isArray(value) && value.length === 2 && value.every((v) => Number.isInteger(v) && v > 0)
+  );
 }

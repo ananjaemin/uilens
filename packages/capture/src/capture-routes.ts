@@ -1,14 +1,20 @@
 import { readFile } from "node:fs/promises";
-import type { Page } from "playwright";
+import type { Browser, BrowserContext, BrowserContextOptions, Page, Request } from "playwright";
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
+import { redactInvalidUrl, redactUrl } from "./url.js";
 
 interface Target {
   url: URL;
-  /** Route or story ID. Its frames stay in one split. */
+  /** Route without credentials, or story ID. Its frames stay in one split. */
   group: string;
   story: boolean;
+}
+
+interface Visit {
+  target: Target;
+  variant: (typeof PAGE_VARIANTS)[number];
 }
 
 /** The part of a Storybook index this capture needs. */
@@ -20,11 +26,11 @@ interface StoryEntry {
 
 function routeTargets(routes: readonly string[], base?: URL): Target[] {
   const urls = routes.map((route) => {
-    if (!base && !URL.canParse(route)) throw new Error(`"${route}" is a path, so it needs --url`);
+    if (!base && !URL.canParse(route)) throw new Error(`"${redactInvalidUrl(route)}" is a path, so it needs --url`);
     return httpUrl(route, base);
   });
   const origin = (base ?? urls[0])?.origin;
-  return urls.map((url) => ({ url, group: url.origin === origin ? url.pathname + url.search + url.hash : url.href, story: false }));
+  return urls.map((url) => ({ url, group: redactUrl(url.origin === origin ? url.pathname + url.search + url.hash : url.href), story: false }));
 }
 
 async function storyTargets(address: string): Promise<Target[]> {
@@ -42,20 +48,20 @@ async function storyTargets(address: string): Promise<Target[]> {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       index = (await response.json()) as typeof index;
     } catch (error) {
-      reason ||= `${url.href}: ${error instanceof Error ? error.message : String(error)}`;
+      reason ||= `${redactUrl(url.href)}: ${redactUrl(error instanceof Error ? error.message : String(error))}`;
       continue;
     }
     const entries = index?.entries ?? index?.stories;
     if (!entries) continue;
     const ids = Object.entries(entries).filter(([, { type, parameters }]) => type !== "docs" && !parameters?.docsOnly).map(([key, { id }]) => id ?? key);
-    if (!ids.length) throw new Error(`${url.href} lists no stories`);
+    if (!ids.length) throw new Error(`${redactUrl(url.href)} lists no stories`);
     return ids.map((id) => {
       const story = new URL("iframe.html", root);
       story.search = new URLSearchParams({ id, viewMode: "story" }).toString();
       return { url: story, group: id, story: true };
     });
   }
-  throw new Error(`No Storybook index at ${root.href}${reason && ` (${reason})`}`);
+  throw new Error(`No Storybook index at ${redactUrl(root.href)}${reason && ` (${reason})`}`);
 }
 
 async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCaptureOptions): Promise<Target[]> {
@@ -71,19 +77,91 @@ async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCa
 /** A page that cannot be captured. Anything else, such as a full disk, stops the run. */
 class PageError extends Error {}
 
+const NAVIGATED_AWAY = "it navigated away during the capture";
+
 async function openTarget(page: Page, { url, story }: Target): Promise<void> {
+  const navigations: number[] = [];
+  const onRequest = (request: Request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations.push(performance.now());
+  };
+  page.on("request", onRequest);
   try {
-    await openPublicPage(page, url);
+    const quiet = await openPublicPage(page, url);
+    // Redirects end in a quiet page, or lie seconds back on one that polls. A page that still jumps
+    // around would block its screenshot for 30 seconds.
+    const recent = performance.now() - 500;
+    if (!quiet && navigations.filter((time) => time > recent).length > 1) throw new Error(NAVIGATED_AWAY);
     if (story) await waitForStory(page);
   } catch (error) {
     // Playwright adds a call log below the first line.
-    throw new PageError((error instanceof Error ? error.message : String(error)).split("\n")[0]);
+    throw new PageError(redactUrl((error instanceof Error ? error.message : String(error)).split("\n")[0]!));
+  } finally {
+    page.off("request", onRequest);
   }
 }
 
 async function waitForStory(page: Page): Promise<void> {
   await page.waitForFunction(() => !/\bsb-show-preparing/.test(document.body.className), undefined, { timeout: 10_000 });
   if (await page.evaluate(() => /\bsb-show-(errordisplay|nopreview)\b/.test(document.body.className))) throw new Error("the story failed to render");
+}
+
+/** Pages that may be open at once: the one being captured and those loading behind it. */
+const PREFETCH_CONCURRENCY = 4;
+
+/** Loads the pages of upcoming visits. How a load ended is only known to whoever asks for that page. */
+class Prefetcher {
+  private readonly open = new Map<Visit, { context: Promise<BrowserContext>; page: Promise<Page> }>();
+  /** Targets that gave a frame. Any other target is opened once at a time, as it may be broken. */
+  private readonly trusted = new Set<Target>();
+
+  constructor(private readonly browser: Browser, private readonly storageState: BrowserContextOptions["storageState"]) {}
+
+  /** Start loading `visits`, given in capture order. */
+  fill(visits: readonly Visit[]): void {
+    for (const visit of visits) {
+      if (this.open.has(visit)) continue;
+      if (!this.trusted.has(visit.target) && [...this.open.keys()].some(({ target }) => target === visit.target)) continue;
+      const context = this.browser.newContext({ ...visit.variant, storageState: this.storageState, deviceScaleFactor: 1, reducedMotion: "reduce" });
+      const page = context.then(async (opened) => {
+        const page = await opened.newPage();
+        await openTarget(page, visit.target);
+        return page;
+      });
+      // The error is for the turn of this visit, which may be later or never.
+      page.catch(() => {});
+      this.open.set(visit, { context, page });
+    }
+  }
+
+  page(visit: Visit): Promise<Page> {
+    return this.open.get(visit)!.page;
+  }
+
+  trust(target: Target): void {
+    this.trusted.add(target);
+  }
+
+  /** Close the pages of these visits, also when they are still loading. */
+  async close(visits: Iterable<Visit> = [...this.open.keys()]): Promise<void> {
+    await Promise.all([...visits].map(async (visit) => {
+      const context = this.open.get(visit)?.context;
+      this.open.delete(visit);
+      // Without a context there is nothing to close, and `page` has the error.
+      await context?.then((opened) => opened.close(), () => {});
+    }));
+  }
+}
+
+/** Read up front, so that a wrong path fails before anything is written. */
+async function readStorageState(path: string): Promise<BrowserContextOptions["storageState"]> {
+  try {
+    const state = JSON.parse(await readFile(path, "utf8")) as { cookies?: unknown; origins?: unknown } | null;
+    if (Array.isArray(state?.cookies) && Array.isArray(state.origins)) return state as Exclude<BrowserContextOptions["storageState"], string>;
+  } catch (error) {
+    // The message of a syntax error quotes the file, which holds session cookies.
+    if (!(error instanceof SyntaxError)) throw new Error(`Cannot read the storage state: ${(error as Error).message}`);
+  }
+  throw new Error(`${path} is not a Playwright storage state. Write one with context.storageState({ path })`);
 }
 
 /**
@@ -93,42 +171,55 @@ async function waitForStory(page: Page): Promise<void> {
  * share a split. A target that does not load is reported and left out.
  */
 export async function captureRoutes(options: RoutesCaptureOptions): Promise<CaptureSummary> {
-  const { out, overwrite, count = 120, log = () => {} } = options;
+  const { out, overwrite, roles, mergeCanvasHook, count = 120, log = () => {} } = options;
+  const storageState = options.storageState === undefined ? undefined : await readStorageState(options.storageState);
   const targets = await findTargets(options);
   if (count < targets.length) log(`${targets.length} pages found, but only ${count} frames requested: the last ${targets.length - count} pages are left out`);
 
-  const collector = createPlaywrightCollector({ out, overwrite, prefix: "routes", maxFrames: count, log });
+  const collector = createPlaywrightCollector({ out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count, log });
   await collector.ready();
 
   // Each round visits every target once, and neighbours get different variants.
-  let jobs = PAGE_VARIANTS.flatMap((_, round) =>
+  let jobs: Visit[] = PAGE_VARIANTS.flatMap((_, round) =>
     targets.map((target, index) => ({ target, variant: PAGE_VARIANTS[(round + index) % PAGE_VARIANTS.length]! })));
   await withBrowser(async (browser) => {
-    for (let job = jobs.shift(); job && collector.size < count; job = jobs.shift()) {
-      const { target, variant } = job;
-      // Share what is left among the remaining visits, so short pages are made up for later.
-      const quota = Math.ceil((count - collector.size) / (jobs.length + 1));
-      const context = await browser.newContext({ ...variant, deviceScaleFactor: 1, reducedMotion: "reduce" });
-      try {
-        const page = await context.newPage();
-        await openTarget(page, target);
+    const prefetcher = new Prefetcher(browser, storageState);
+    try {
+      for (let job = jobs[0]; job && collector.size < count; job = jobs[0]) {
+        const { target, variant } = job;
+        const left = count - collector.size;
+        // Share what is left among the remaining visits, so short pages are made up for later.
+        const quota = Math.ceil(left / jobs.length);
+        // Every visit but the last ones is owed a frame, so no page is loaded in vain.
+        prefetcher.fill(jobs.slice(0, Math.min(PREFETCH_CONCURRENCY, left)));
+        const before = collector.size;
+        let dropped = [job];
+        try {
+          const page = await prefetcher.page(job);
 
-        const maxScroll = await maxPageScroll(page);
-        // Stops closer than a quarter of the screen would be near copies of each other.
-        const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
-        for (let stop = 0; stop < stops; stop++) {
-          await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-          await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+          const maxScroll = await maxPageScroll(page);
+          // Stops closer than a quarter of the screen would be near copies of each other.
+          const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
+          for (let stop = 0; stop < stops; stop++) {
+            await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
+            await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+          }
+          if (collector.size > before) prefetcher.trust(target);
+        } catch (error) {
+          const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? NAVIGATED_AWAY : undefined;
+          if (reason === undefined) throw error;
+          log(`Left out ${target.group}: ${reason}`);
+          dropped = jobs.filter((other) => other.target === target);
         }
-      } catch (error) {
-        const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? "it navigated away during the capture" : undefined;
-        if (reason === undefined) throw error;
-        log(`Left out ${target.group}: ${reason}`);
-        jobs = jobs.filter((other) => other.target !== target);
-      } finally {
-        await context.close();
+        jobs = jobs.filter((other) => !dropped.includes(other));
+        await prefetcher.close(dropped);
       }
+    } finally {
+      await prefetcher.close();
     }
+  }).catch(async (error: unknown) => {
+    await collector.abort();
+    throw error;
   });
   return collector.finish();
 }

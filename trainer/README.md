@@ -13,6 +13,10 @@ uv run uilens-train --dataset data/my-app --out runs/my-app --preset webapp
 # Continue from a checkpoint. --steps is the total, including the steps already done.
 uv run uilens-train --dataset data/my-app --out runs/my-app --resume runs/my-app/last.pt --steps 2400
 
+# Export INT8, calibrated on the training split and compared with FP32 on the val split.
+uv run uilens-export --checkpoint runs/my-app/best.pt --out lenses/my-app-int8 \
+  --quantize int8 --calib-dataset data/my-app
+
 # Re-export, and write parity_fixture.json for the TypeScript runtime.
 uv run uilens-export --checkpoint runs/my-app/best.pt --out lenses/my-app --parity-image shot.png
 
@@ -32,8 +36,20 @@ To route canvas frames to a second lens, add `--sub-lens embedded_canvas=../canv
   `occluded_behind_modal`. The modal surface itself gets no box.
 - **Checkpoint selection** uses the `val` split. Without one, training frames are used, a warning is
   printed, and `metrics.json` records `selection_split: "train"`.
-- **Export fails** if PyTorch and ONNX Runtime differ by 1e-4 or more on any output.
-
+- **Resuming** scores the starting checkpoint, and any `best.pt` already in `--out`, on the current
+  `val` split first. If no later step matches the better one, that one is exported. `--name` and
+  `--sub-lens` always apply to the exported lens. Leave them out to keep the resumed values.
+- **Checks before training** cover the numeric options, the requested device, and whether every
+  `train` and `val` image exists, is readable and has the recorded size.
+- **Export fails** if the FP32 ONNX model and PyTorch differ by 1e-4 or more on `hm`, `reg`,
+  `elem_state` or `screen_state`, or by 1e-3 or more on `wh`, or if any output is NaN or infinite.
+  `wh` is in stride-4 cells and reaches about 160, so 1e-3 is less than 0.004 px. All files are
+  built and checked in a temporary folder first. After an error, the previous lens is unchanged.
+- **INT8 export** takes calibration frames in turn from each combination of image size and screen
+  states. `--quantize-level balanced` keeps the FPN and detection heads in FP32. `accurate` also
+  keeps the screen-state head and the 5 most sensitive backbone convolutions. The differences from
+  FP32, and the accuracy of both models on `val`, are reported and written to `metrics.json`. They
+  do not fail the export, so check them. `lens.json` records the mode, level and frame count.
 - **Learning rate:** the default is `3e-4`. On the synthetic data in `tests/synth.py`, it reached
   control F1 0.99 on the test split in 1200 steps, and `--lr 1e-3` matched that in 600.
 

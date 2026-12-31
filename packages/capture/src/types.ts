@@ -28,7 +28,8 @@ export type BBox = [number, number, number, number];
 
 export interface DatasetElement {
   bbox: BBox;
-  role: WebappRole | CanvasRole;
+  /** One of the built-in roles, or a role of your own that the dataset was created with. */
+  role: WebappRole | CanvasRole | (string & {});
   states: ElementState[];
   text: string;
 }
@@ -76,8 +77,16 @@ export interface CaptureOptions {
   seedStart: number;
   /** Page or server to capture. Demo captures start their own server without it. */
   url?: string;
-  /** Replace a dataset that already exists in `out`. */
+  /** Replace a dataset that already exists in `out`, once the new one is complete. */
   overwrite?: boolean;
+  /** Generic, routes and record only: every role the dataset may contain. Default `WEBAPP_ROLES`. */
+  roles?: readonly string[];
+  /**
+   * Generic, routes and record only: on pages that define `window.__UILENS_CANVAS_GT__()`, keep the
+   * labels from the HTML as well as those from the hook. A control that both describe is kept once,
+   * as the hook labels it. Default false.
+   */
+  mergeCanvasHook?: boolean;
 }
 
 export interface AndroidCaptureOptions extends CaptureOptions {
@@ -113,6 +122,11 @@ export interface RoutesCaptureOptions extends Omit<CaptureOptions, "count" | "se
   routesFile?: string;
   /** Storybook address. Every story in its index is captured; docs pages are not. */
   storybook?: string;
+  /**
+   * File written by Playwright's `context.storageState({ path })`, to capture pages behind a login.
+   * The Storybook index itself is read without it.
+   */
+  storageState?: string;
   /** Receives progress messages. */
   log?: (message: string) => void;
 }

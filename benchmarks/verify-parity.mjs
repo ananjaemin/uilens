@@ -2,25 +2,35 @@
 /**
  * Cross-language Python (PIL + ORT) <-> TypeScript (sharp + onnxruntime-node)
  * numerical and detection parity verification against parity_fixture.json.
+ *
+ * Usage: node benchmarks/verify-parity.mjs [lensDir]
+ * Prints the measurements, then exits 1 with every criterion that failed.
  */
 
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { UiLensEngine, preprocessImage } from "../packages/runtime/dist/index.js";
 
+const MAX_TENSOR_MEAN_DIFF = 0.01;
+const MAX_SCREEN_SCORE_DIFF = 0.02;
+const MAX_MATCHED_SCORE_DIFF = 0.02;
+const MAX_CENTER_PX = 4;
+const MIN_RECALL = 0.95;
+
 const lensDir = resolve(process.argv[2] || "runs/webapp-lens");
+const manifest = JSON.parse(readFileSync(resolve(lensDir, "lens.json"), "utf8"));
 const fixturePath = resolve(lensDir, "parity_fixture.json");
 const fixture = JSON.parse(readFileSync(fixturePath, "utf8"));
 const imagePath = resolve(dirname(fixturePath), fixture.image);
 
-const prep = await preprocessImage(imagePath, 640, 32);
+const prep = await preprocessImage(imagePath, manifest.maxSide ?? 640, manifest.inputStride ?? 32);
 
 // 1. CanvasSpec exact match
-for (const key of ["origW", "origH", "resizedW", "resizedH", "canvasW", "canvasH"]) {
-  if (prep.spec[key] !== fixture.canvasSpec[key]) {
-    throw new Error(`CanvasSpec mismatch on ${key}: TS=${prep.spec[key]} vs Py=${fixture.canvasSpec[key]}`);
-  }
-}
+const specMismatches = ["origW", "origH", "resizedW", "resizedH", "canvasW", "canvasH"]
+  .filter((key) => prep.spec[key] !== fixture.canvasSpec[key])
+  .map((key) => `${key}: TS=${prep.spec[key]} vs Py=${fixture.canvasSpec[key]}`);
+const tensorShapeMatch = prep.dims.join() === fixture.tensorShape.join();
+if (!tensorShapeMatch) throw new Error(`Tensor shape mismatch: TS=${prep.dims} vs Py=${fixture.tensorShape}`);
 
 // 2. Tensor channel means parity
 const [, , h, w] = fixture.tensorShape;
@@ -39,7 +49,7 @@ const obs = await engine.observe(imagePath, { threshold: fixture.threshold });
 await engine.close();
 
 const screenDiffs = Object.entries(fixture.screenScores).map(([k, pyVal]) => {
-  const tsVal = obs.screenStateScores[k] ?? 0;
+  const tsVal = obs.screenStateScores[k] ?? NaN; // a missing state must fail, not pass as 0
   return [k, Math.abs(tsVal - pyVal)];
 });
 const maxScreenDiff = Math.max(...screenDiffs.map(([, d]) => d));
@@ -74,7 +84,7 @@ for (const pyDet of fixture.detections) {
       bestIdx = idx;
     }
   }
-  if (bestIdx >= 0 && bestDist <= 4.0) {
+  if (bestIdx >= 0 && bestDist <= MAX_CENTER_PX) {
     usedTs.add(bestIdx);
     matched++;
     maxCenterPxDiff = Math.max(maxCenterPxDiff, bestDist);
@@ -82,16 +92,33 @@ for (const pyDet of fixture.detections) {
   }
 }
 
+// A detection only one side reports is tolerated just when its score is so close to the threshold
+// that the allowed score difference explains it.
+const nearThreshold = ({ score }) => score - fixture.threshold < MAX_MATCHED_SCORE_DIFF;
+const tsUnmatched = obs.elements.filter((_, idx) => !usedTs.has(idx));
+const pyUnmatchedCount = pyCount - matched;
+const tsUnexplained = tsUnmatched.filter((det) => !nearThreshold(det));
+
+const pyStates = [...fixture.screenStates].sort();
+const tsStates = [...obs.activeScreenStates].sort();
+const screenStatesMatch = pyStates.join() === tsStates.join();
+
 const summary = {
   image: imagePath,
-  canvasSpecMatch: true,
+  canvasSpecMatch: specMismatches.length === 0,
   maxTensorChannelMeanDiff: Number(maxMeanDiff.toFixed(6)),
   maxScreenScoreDiff: Number(maxScreenDiff.toFixed(6)),
+  activeScreenStatesMatch: screenStatesMatch,
+  pyActiveScreenStates: pyStates,
+  tsActiveScreenStates: tsStates,
   pyDetections: pyCount,
   tsDetections: tsCount,
   pySuppressed: fixture.suppressed.length,
   tsSuppressed: obs.suppressedOccluded,
   matchedWithin4px: matched,
+  pyUnmatched: pyUnmatchedCount,
+  tsUnmatched: tsUnmatched.length,
+  tsUnmatchedAwayFromThreshold: tsUnexplained.length,
   maxMatchedCenterPxDiff: Number(maxCenterPxDiff.toFixed(3)),
   maxMatchedScoreDiff: Number(maxScoreDiff.toFixed(5)),
   tsOrtLatencyMs: Number(obs.ortLatencyMs.toFixed(2)),
@@ -100,9 +127,21 @@ const summary = {
 
 console.log(JSON.stringify(summary, null, 2));
 
-if (maxMeanDiff > 0.01) throw new Error(`Tensor mean diff too high: ${maxMeanDiff}`);
-if (maxScreenDiff > 0.02) throw new Error(`Screen score diff too high: ${maxScreenDiff}`);
-if (pyCount > 0 && matched / pyCount < 0.95) {
-  throw new Error(`Matched ratio too low: ${matched}/${pyCount}`);
+// Every check is written so that NaN fails.
+const failures = [
+  [specMismatches.length === 0, `CanvasSpec mismatch: ${specMismatches.join("; ")}`],
+  [maxMeanDiff <= MAX_TENSOR_MEAN_DIFF, `Tensor mean diff too high: ${maxMeanDiff}`],
+  [maxScreenDiff <= MAX_SCREEN_SCORE_DIFF, `Screen score diff too high: ${maxScreenDiff}`],
+  [screenStatesMatch, `Active screen states differ: TS=[${tsStates}] vs Py=[${pyStates}]`],
+  [pyCount === 0 || matched / pyCount >= MIN_RECALL, `Matched ratio too low: ${matched}/${pyCount}`],
+  [tsUnexplained.length === 0, `${tsUnexplained.length} extra TS detections: ${tsUnexplained.map(({ role, score }) => `${role} ${score.toFixed(3)}`).join(", ")}`],
+  [Math.abs(tsCount - pyCount) <= Math.floor(pyCount * (1 - MIN_RECALL)), `Detection counts too far apart: TS=${tsCount} vs Py=${pyCount}`],
+  [obs.suppressedOccluded === fixture.suppressed.length, `Suppressed counts differ: TS=${obs.suppressedOccluded} vs Py=${fixture.suppressed.length}`],
+  [maxScoreDiff < MAX_MATCHED_SCORE_DIFF, `Matched score diff too high: ${maxScoreDiff}`],
+].flatMap(([ok, message]) => (ok ? [] : [message]));
+
+if (failures.length > 0) {
+  console.error(["PARITY CHECK FAILED", ...failures].join("\n- "));
+  process.exit(1);
 }
 console.log("PARITY CHECK PASSED");

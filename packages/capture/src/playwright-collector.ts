@@ -1,17 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Frame, Page } from "playwright";
-import { pngSize } from "./android-device.js";
-import { screenshot } from "./browser.js";
 import { HOME, splitGroups } from "./capture-android.js";
-import { DatasetWriter, validatePrefix } from "./dataset.js";
-import { labelPage } from "./label-page.js";
+import { DatasetWriter, validatePrefix, validateRoles } from "./dataset.js";
+import { readStable, unstable, type View } from "./page-view.js";
 import { splitForSeed } from "./random.js";
-import { WEBAPP_ROLES, type CaptureSummary, type PageGroundTruth, type Split, type Viewport } from "./types.js";
-
-/** Largest shift, in pixels, between the labels before and after a screenshot. */
-const MAX_SHIFT = 4;
-const ATTEMPTS = 3;
+import { WEBAPP_ROLES, type CaptureSummary, type Split } from "./types.js";
+import { redactUrl } from "./url.js";
 
 export interface PlaywrightCollectorOptions {
   /** Dataset directory to create. */
@@ -20,7 +15,7 @@ export interface PlaywrightCollectorOptions {
   prefix?: string;
   /** Roles the dataset may contain. Default `WEBAPP_ROLES`. */
   roles?: readonly string[];
-  /** Replace a dataset that already exists in `out`. */
+  /** Replace a dataset that already exists in `out`, once `finish` has the new one. */
   overwrite?: boolean;
   /**
    * Labels come from `window.__UILENS_CANVAS_GT__()` on pages that define it, and
@@ -28,6 +23,11 @@ export interface PlaywrightCollectorOptions {
    * error. Default false.
    */
   canvasHook?: boolean;
+  /**
+   * On pages with the hook, keep the labels from the HTML around the canvas too. `roles` then has to
+   * cover both. A control that both describe is kept once, as the hook labels it. Default false.
+   */
+  mergeCanvasHook?: boolean;
   /** Ignore further captures once the dataset has this many frames. */
   maxFrames?: number;
   /** Called after each new frame. */
@@ -85,6 +85,11 @@ export interface PlaywrightCollector {
   attach(page: Page, options?: CollectorAttachOptions): CollectorAttachment;
   /** Wait for open captures, assign splits and write `dataset.jsonl`. Fails when there are no frames. */
   finish(): Promise<CaptureSummary>;
+  /**
+   * Stop without writing a dataset. With `overwrite`, the previous one stays as it was. It also stops
+   * a `finish` that is still running, which then fails. A dataset that is already written stays.
+   */
+  abort(): Promise<void>;
 }
 
 /** `/users/42?tab=billing` and `/users/7?tab=team` are the same screen: `/users/:id?tab`. */
@@ -92,8 +97,11 @@ export function screenGroupOfUrl(href: string): string {
   const url = new URL(href);
   // A local path would say more about the machine than about the screen.
   if (url.protocol === "file:") return url.pathname.split("/").at(-1)!;
-  const normalize = (path: string) =>
-    path.split("/").map((part) => (/^(\d+|[\da-f]{8}-[\da-f-]{27}|(?=.*\d)[\da-f]{12,})$/i.test(part) ? ":id" : part)).join("/").replace(/(.)\/+$/, "$1");
+  const normalize = (path: string) => {
+    let end = path.length;
+    while (end > 1 && path[end - 1] === "/") end--;
+    return path.slice(0, end).split("/").map((part) => (/^(\d+|[\da-f]{8}-[\da-f-]{27}|(?=.*\d)[\da-f]{12,})$/i.test(part) ? ":id" : part)).join("/");
+  };
   const keys = [...new Set(url.searchParams.keys())].sort();
   const hashRoute = /^#!?(\/[^?]*)/.exec(url.hash)?.[1];
   return normalize(url.pathname) + (keys.length ? `?${keys.join("&")}` : "") + (hashRoute ? `#${normalize(hashRoute)}` : "");
@@ -169,20 +177,6 @@ function listen({ binding, clicks, hotkey, remove }: { binding: string; clicks: 
   for (const type of types) window.addEventListener(type, handler, true);
 }
 
-interface View extends PageGroundTruth {
-  href: string;
-  viewport: Viewport;
-}
-
-/** Whether a picture taken between two views matches the labels of both. */
-function sameView(a: View, b: View): boolean {
-  const fixed = ({ href, viewport, screen_states, elements }: View) =>
-    JSON.stringify([href, viewport, screen_states, elements.map(({ role, states }) => [role, states])]);
-  return fixed(a) === fixed(b) && a.elements.every(({ role, bbox }, index) =>
-    // A spinner turns in place, which changes its bounding box all the time.
-    role === "spinner" || bbox.every((value, side) => Math.abs(value - b.elements[index]!.bbox[side]!) <= MAX_SHIFT));
-}
-
 class Collector implements PlaywrightCollector {
   private writer?: Promise<DatasetWriter>;
   private readonly frames: { screenGroup: string; split?: Split }[] = [];
@@ -193,6 +187,7 @@ class Collector implements PlaywrightCollector {
   /** An automatic capture that broke the dataset. Kept for `finish`, so it never fails a test. */
   private failure?: { error: unknown };
   private skipped = "";
+  private readonly abortion = new AbortController();
 
   constructor(private readonly options: PlaywrightCollectorOptions) {}
 
@@ -229,10 +224,13 @@ class Collector implements PlaywrightCollector {
     const { settleMs = 150, captureOnLoad = true, captureOnClick = true, hotkey = false, screenGroupOf } = options;
     if (this.finished) throw new Error("This collector has finished. Create a new one to capture more");
 
+    let active = true;
     let timer: NodeJS.Timeout | undefined;
-    let work: Promise<unknown> = Promise.resolve();
+    const pending = new Set<Promise<void>>();
     const take = (loaded: boolean) => {
-      work = Promise.all([work, this.captureQuietly(page, loaded, screenGroupOf)]);
+      const capture = this.captureQuietly(page, loaded, screenGroupOf);
+      pending.add(capture);
+      void capture.finally(() => pending.delete(capture));
     };
     const cancel = () => {
       clearTimeout(timer);
@@ -257,11 +255,15 @@ class Collector implements PlaywrightCollector {
     const onNavigated = (frame: Frame) => {
       if (captureOnLoad && frame === page.mainFrame()) schedule();
     };
-    page.on("load", onLoad).on("framenavigated", onNavigated).on("close", cancel);
+    const onClose = () => {
+      active = false;
+      cancel();
+      void attachment.detach();
+    };
+    page.on("load", onLoad).on("framenavigated", onNavigated);
     if (captureOnLoad && page.url() !== "about:blank") schedule();
 
     // Listeners in the page need a round trip. `onLoad` repeats them in case the first page wins that race.
-    let active = true;
     const installed = !captureOnClick && !hotkey ? [] : [
       page.exposeBinding(binding, (_source, signal: Signal) => {
         if (!active) return;
@@ -278,32 +280,45 @@ class Collector implements PlaywrightCollector {
       detach: () => (detached ??= (async () => {
         const handles = await ready;
         // One more round trip, so signals from the last click have arrived.
-        await page.evaluate(() => {}).catch(() => {});
+        if (active) await page.evaluate(() => {}).catch(() => {});
         active = false;
         page.off("load", onLoad).off("framenavigated", onNavigated);
         if (timer) {
           cancel();
           await delay(settleMs);
-          take(true);
+          if (!page.isClosed()) take(true);
         }
-        await work;
-        cancel();
-        page.off("close", cancel);
-        // Older Playwright versions return nothing here; the leftovers then do nothing.
-        for (const handle of handles) if (handle.status === "fulfilled") await handle.value?.dispose().catch(() => {});
-        // Disposing the init script does not remove listeners in already loaded documents.
-        if (installed.length) await Promise.all(page.frames().map((frame) => frame.evaluate(listen, { ...setup, remove: true }).catch(() => {})));
+        await Promise.all(pending);
+        page.off("close", onClose);
+        if (!page.isClosed()) {
+          // Older Playwright versions return nothing here; the leftovers then do nothing.
+          for (const handle of handles) if (handle.status === "fulfilled") await handle.value?.dispose().catch(() => {});
+          // Disposing the init script does not remove listeners in already loaded documents.
+          if (installed.length) await Promise.all(page.frames().map((frame) => frame.evaluate(listen, { ...setup, remove: true }).catch(() => {})));
+        }
         this.attachments.delete(attachment);
       })()),
     };
     this.attachments.add(attachment);
+    page.on("close", onClose);
+    if (page.isClosed()) onClose();
     return attachment;
   }
 
   finish(): Promise<CaptureSummary> {
-    return (this.finished ??= (async () => {
+    return (this.finished ??= this.end());
+  }
+
+  async abort(): Promise<void> {
+    this.abortion.abort(new Error("This collector was aborted"));
+    await (this.finished ??= this.end()).catch(() => {});
+  }
+
+  private async end(): Promise<CaptureSummary> {
+    try {
       await Promise.all([...this.attachments].map((attachment) => attachment.detach()));
       await this.queue;
+      this.abortion.signal.throwIfAborted();
       if (this.failure) throw this.failure.error;
       if (!this.size) throw new Error(`No frames were captured${this.skipped && `. ${this.skipped}`}`);
 
@@ -311,8 +326,11 @@ class Collector implements PlaywrightCollector {
       const splits = planSplits(this.frames);
       let index = 0;
       writer.assignSplits(() => splits[index++]!);
-      return writer.finish();
-    })());
+      return await writer.finish(this.abortion.signal);
+    } catch (error) {
+      await this.writer?.then((writer) => writer.abort(), () => {});
+      throw error;
+    }
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -325,7 +343,7 @@ class Collector implements PlaywrightCollector {
   private async captureQuietly(page: Page, loaded: boolean, screenGroupOf?: CollectorAttachOptions["screenGroupOf"]): Promise<void> {
     if (loaded) await page.waitForLoadState("load", { timeout: 5_000 }).catch(() => {});
     await this.enqueue(async () => {
-      if (this.full || this.failure || page.isClosed()) return;
+      if (this.full || this.failure || this.abortion.signal.aborted || page.isClosed()) return;
       let shot: (View & { png: Buffer }) | null;
       let group: string;
       try {
@@ -346,33 +364,15 @@ class Collector implements PlaywrightCollector {
   }
 
   private skip(reason: string): void {
-    this.skipped = `Skipped a capture: ${reason}`;
+    this.skipped = `Skipped a capture: ${redactUrl(reason)}`;
     this.options.log?.(this.skipped);
   }
 
-  private async look(page: Page): Promise<View> {
-    const { hook, ...view } = await page.evaluate(() => {
-      const read = window.__UILENS_CANVAS_GT__;
-      const hook = typeof read === "function" ? read() : null;
-      return { href: location.href, viewport: { width: innerWidth, height: innerHeight }, hook };
-    });
-    if (!hook && this.options.canvasHook) throw new Error(`${view.href} does not define window.__UILENS_CANVAS_GT__()`);
-    const { screen_states, elements } = hook ?? (await page.evaluate(labelPage));
-    return { ...view, screen_states, elements };
-  }
-
-  /** A picture and labels that belong together, or null when the page keeps moving. */
   private async read(page: Page): Promise<(View & { png: Buffer }) | null> {
-    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      if (attempt) await page.waitForTimeout(100);
-      const before = await this.look(page);
-      const png = await screenshot(page);
-      const { width, height } = pngSize(png);
-      const { viewport } = before;
-      if (width === viewport.width && height === viewport.height && sameView(before, await this.look(page))) return { ...before, png };
-    }
-    this.skip(`${page.url()} kept changing or is zoomed, so its labels would not match the picture`);
-    return null;
+    const { canvasHook, mergeCanvasHook } = this.options;
+    const shot = await readStable(page, { hook: canvasHook ? "require" : "prefer", merge: mergeCanvasHook });
+    if (!shot) this.skip(unstable(page));
+    return shot;
   }
 
   private async save({ href: _href, ...shot }: View & { png: Buffer }, screenGroup: string, split?: Split): Promise<boolean> {
@@ -386,8 +386,9 @@ class Collector implements PlaywrightCollector {
 
 /** Turn Playwright pages into a labelled dataset, from a script or from an existing end-to-end test. */
 export function createPlaywrightCollector(options: PlaywrightCollectorOptions): PlaywrightCollector {
-  const { prefix, maxFrames } = options;
+  const { prefix, roles, maxFrames } = options;
   if (prefix !== undefined) validatePrefix(prefix);
+  if (roles) validateRoles(roles);
   if (maxFrames !== undefined && !(maxFrames >= 1)) throw new Error("maxFrames must be at least 1");
   return new Collector(options);
 }

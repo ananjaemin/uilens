@@ -7,6 +7,7 @@ import math
 import random
 from collections import defaultdict
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,15 @@ from .preprocess import OUTPUT_STRIDE, CanvasSpec, compute_dynamic_canvas, prepr
 from .presets import ELEM_STATES, SCREEN_STATES
 
 
+def iter_split_records(root: str | Path, split: str) -> Iterator[tuple[int, dict[str, Any]]]:
+    with (Path(root) / "dataset.jsonl").open(encoding="utf-8-sig") as source:
+        for line_no, line in enumerate(source, 1):
+            if line.strip():
+                rec = json.loads(line)
+                if rec["split"] == split:
+                    yield line_no, rec
+
+
 def load_records(
     root: str | Path,
     split: str,
@@ -30,12 +40,7 @@ def load_records(
     """Read one split and reject records that break the data contract."""
     path = Path(root) / "dataset.jsonl"
     records = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if rec["split"] != split:
-            continue
+    for line_no, rec in iter_split_records(root, split):
         where = f"{path}:{line_no}"
         w, h = rec["width"], rec["height"]
         rec["screen_states"] = rec.get("screen_states") or []
@@ -62,6 +67,27 @@ def load_image(root: str | Path, rec: dict[str, Any]) -> Image.Image:
             f"{rec['image']} is {img.size}, record says {rec['width']}x{rec['height']}"
         )
     return img
+
+
+def check_images(root: str | Path, records: list[dict[str, Any]]) -> None:
+    """Reject missing, corrupt or wrongly sized images without decoding any pixels."""
+
+    def problem(rec: dict[str, Any]) -> str | None:
+        try:
+            with Image.open(Path(root) / rec["image"]) as img:
+                size = img.size
+                img.verify()  # PNG checksums also reveal truncated files
+        except Exception as error:  # Pillow plugins raise many types, SyntaxError included
+            return f"{rec['image']}: {type(error).__name__}: {error}"
+        if size != (rec["width"], rec["height"]):
+            return f"{rec['image']} is {size}, record says {rec['width']}x{rec['height']}"
+        return None
+
+    with ThreadPoolExecutor(8) as pool:
+        problems = [p for p in pool.map(problem, records) if p]
+    if problems:
+        shown = "\n  ".join(problems[:5])
+        raise ValueError(f"{len(problems)} unusable image(s) in {root}, first ones:\n  {shown}")
 
 
 def gaussian_radius(w: float, h: float, min_overlap: float = 0.7) -> int:
@@ -160,7 +186,9 @@ class UiLensDataset(Dataset):
             # Seeded from torch, which gives every DataLoader worker its own stream.
             rng = random.Random(int(torch.randint(2**31, (1,))))
             if self.rare_aug:
-                img, elements, screen = rare_state_augment(img, elements, screen, rng)
+                img, elements, screen = rare_state_augment(
+                    img, elements, screen, rng, roles=self.roles
+                )
             img = photometric(img, rng)
         tensor, spec = preprocess_pil(img, self.max_side)
         targets = build_targets(elements, screen, spec, self.roles)

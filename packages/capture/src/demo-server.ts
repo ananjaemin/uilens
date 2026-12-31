@@ -34,12 +34,16 @@ export async function openDemo(name: DemoName, url?: string): Promise<DemoServer
         resolve(match[1]!);
       }
     });
-    child.once("error", reject);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
     child.once("exit", (code) => {
       clearTimeout(timer);
       reject(new Error(`${name} exited with code ${code} before it was ready`));
     });
   }).catch((error: unknown) => {
+    process.off("exit", killChild);
     killChild();
     throw error;
   });

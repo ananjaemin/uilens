@@ -201,15 +201,21 @@ def rare_state_augment(
     p_modal: float = 0.3,
     p_spinner: float = 0.25,
     p_toast: float = 0.2,
+    roles: set[str] | list[str] | None = None,
 ) -> tuple[Image.Image, list[Element], list[str]]:
     """Synthesize states that small captures rarely contain. Inputs are not mutated."""
     states = list(screen_states)
-    if "modal_dimmed" not in states and rng.random() < p_modal:
+    allowed = {"modal_close", "button", "spinner", "toast"} if roles is None else set(roles)
+    if (
+        {"modal_close", "button"} <= allowed
+        and "modal_dimmed" not in states
+        and rng.random() < p_modal
+    ):
         img, elements = add_modal(img, elements, rng)
         states.append("modal_dimmed")
-    if rng.random() < p_spinner:
+    if {"button", "spinner"} <= allowed and rng.random() < p_spinner:
         img, elements = add_button_spinner(img, elements, rng)
-    if "toast_visible" not in states and rng.random() < p_toast:
+    if "toast" in allowed and "toast_visible" not in states and rng.random() < p_toast:
         img, elements = add_toast(img, elements, rng)
         states.append("toast_visible")
     return img, elements, states

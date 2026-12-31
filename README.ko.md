@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/3444c5e4-c1e8-4a12-bd1f-880c0de914cf
 - **개발 루프 (Claude Code, Codex, Cursor + MCP):** 수정할 때마다 UI 상태, 모달, 토스트, 회귀를 로컬에서 확인합니다. 컨텍스트 창을 채우지 않습니다.
 - **웹 QA (Playwright + `uilens`):** 텍스트와 일반 클릭은 DOM과 ARIA에 맡깁니다. `uilens`로는 모달 뒤 컨트롤을 빼고(노출 `0/141`) 모달 화면의 컨텍스트를 `12.74×` 줄입니다.
 - **모바일 개발·QA (`agent-device`, Maestro, 가벼운 에뮬레이터·시뮬레이터 실행 도구 + `uilens`):** 표준 iOS·Android 화면은 접근성 트리로 읽습니다. 커스텀 뷰, 오버레이, 빠른 프레임 스트림은 `uilens`에 넘깁니다.
-- **DOM이 없는 UI (`<canvas>`, Rive, WebGL, 지도, 커스텀 뷰):** 작은 개발용 정답 훅이나 VLM Teacher 1회로 학습하고, 실행할 때는 픽셀만 읽습니다. 확신이 없는 화면은 `needsFallback: true`로 넘깁니다. 아래에서 `<canvas>`와 Rive로 벤치마크했습니다.
+- **DOM이 없는 UI (`<canvas>`, Rive, WebGL, 지도, 커스텀 뷰):** 작은 개발용 정답 훅 `window.__UILENS_CANVAS_GT__()`으로 학습하고, 실행할 때는 픽셀만 읽습니다. 확신이 없는 화면은 `needsFallback: true`로 넘깁니다. 아래에서 `<canvas>`와 Rive로 벤치마크했습니다.
 
 > [!TIP]
 > **[AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)**([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0)에서 영감을 받았습니다. 처음 보는 앱을 OS에 상관없이 제로샷으로 감지하려면 **AetherUI**를 쓰세요. 내 앱 전용 역할, 상태, 모달 뒤 가림, `<canvas>` 컨트롤을 컴파일하려면 **uilens**를 쓰세요. 둘을 함께 써도 됩니다.
@@ -73,7 +73,7 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 웹 렌즈의 Control F1은 `96.30%`, 프레임당 `24.6 ms`(CPU, Node 전체 구간), 모달 뒤 오탐은 `1/186`입니다. **둘을 함께 쓰세요.** 텍스트와 빠른 일반 클릭에는 ARIA와 DOM이 낫습니다. [정확도, 4-Layer QA 루프, 일반 Playwright가 더 나은 경우](./docs/BENCHMARKS.md#pulseboard)
 
 - **[24스텝 QA 세션](./docs/BENCHMARKS.md#multiflow-qa):** Playwright ARIA AI 모드는 토큰이 `33,961`까지 쌓이고 모달 뒤 컨트롤을 `108/108` 노출합니다. `uilens` MCP는 **`15,457`토큰**(`54.5%` 절감, `2.20×` 작음)에 노출은 **`0/108`건**입니다. SDK로 쓰면 `0`토큰이고, 대상과 화면 상태를 모두 정확히 맞힌 스텝은 `18/24`입니다. 워밍업 후 MCP로 24번 읽는 데 CPU `1,260 ms`, CoreML `565 ms`가 걸립니다(스크린샷 시간 제외). DOM만 읽으면 `113 ms`이므로 셀렉터로 충분한 곳에는 셀렉터를 쓰세요.
-- **[전면 리뉴얼 후 `--resume`](./docs/BENCHMARKS.md#drift-resume):** `PulseBoard v2`는 색상이 바뀌고, 사이드바 대신 상단 내비게이션을 쓰며, 카드·모달·토스트도 새로 디자인했습니다. `v1` 렌즈의 F1은 `0.963`에서 `0.646`으로 떨어집니다. `v2` 60장과 `v1` 24장으로 증분 학습하면 Apple Silicon MPS에서 **`51.5초`** 만에 `v2` F1이 **`0.880`까지** 회복됩니다(역할 정확도 `98.0%`, 화면 상태 F1 `1.000`). `v1`은 `0.939`를 유지하고, ONNX 파일도 그대로 `6.46 MB`입니다.
+- **[전면 리뉴얼 후 `--resume`](./docs/BENCHMARKS.md#drift-resume) (`v0.2.0` 측정):** `PulseBoard v2`는 색상이 바뀌고, 사이드바 대신 상단 내비게이션을 쓰며, 카드·모달·토스트도 새로 디자인했습니다. `v1` 렌즈의 F1은 `0.963`에서 `0.646`으로 떨어집니다. `v2` 60장과 `v1` 24장으로 증분 학습하면 Apple Silicon MPS에서 **`51.5초`** 만에 `v2` F1이 **`0.880`까지** 회복됩니다(역할 정확도 `98.0%`, 화면 상태 F1 `1.000`). `v1`은 `0.939`를 유지하고, ONNX 파일도 그대로 `6.46 MB`입니다.
 
 <a id="mobile"></a><a id="native-android"></a><a id="네이티브-android"></a><a id="standard-native-ui-vs-custom-canvas-ui"></a>
 
@@ -105,7 +105,7 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 > - **Wayfare**의 시간과 토큰은 Chromium에서 실행한 [`Wayfare Clean`](#wayfare-clean) 결과입니다. VLM 시간은 `effort: low` 기준이고 `agent-device` 자체 시간은 빠져 있습니다. `0/7`은 Android 16의 가이드 모드 `Wayfare`에서 나온 값이며, 같은 조건에서 `uilens`는 7번의 탭을 `3.80초`에 마쳤습니다.
 > - **MCP 텍스트**는 도구 결과만 센 값이고(`boxes: false`, `o200k_base`) 에이전트 자신의 턴은 빠져 있습니다. VLM 토큰은 입력과 출력 전체입니다. [측정 방법](./docs/BENCHMARKS.md#mcp-text-tokens)
 > - **iOS 27.3 Safari 라이브**(`iPhone 17` 시뮬레이터, 가이드 모드 `Wayfare`, 시드 `50001`): `agent-device snapshot -i`는 `680 ms`에 노드 `15`개를 반환했지만 `<canvas>` 컨트롤은 `0/7`이었습니다. `xcrun simctl` + `uilens` + `agent-device press`는 **`7/7` 탭을 `7.71초`** 만에 마쳤습니다. 잘못된 탭은 `0`회, ONNX 관찰 중앙값은 `55.7 ms`입니다. 토큰은 SDK로 `0`, MCP 텍스트로 `1,715`(스텝당 `245`)입니다. [iOS 전체 결과](./docs/BENCHMARKS.md#native-ios)
-> - **iOS 렌즈 정확도**(학습하지 않은 설정 섹션의 테스트 화면 11장): F1 `0.785`, 정밀도 `94.7%`, 재현율 `67.0%`, 역할 정확도 `100%`, ONNX 중앙값 `17.8 ms`. 컨트롤의 약 3분의 1을 놓치고, 텍스트 입력창은 `2/20`개만 찾습니다.
+> - **iOS 렌즈 정확도**(학습하지 않은 설정 섹션의 테스트 화면 11장): F1 `0.785`, 정밀도 `94.7%`, 재현율 `67.0%`, 역할 정확도 `100%`, ONNX 중앙값 `17.8 ms`. 컨트롤의 약 3분의 1을 놓치고, 텍스트 입력창은 `2/20`개만 찾습니다. 나머지 `18`개는 `v0.2.0`이 읽기 전용 값을 입력창으로 잘못 라벨링한 것입니다. [원인 분석](./docs/BENCHMARKS.md#ios-text-input)
 
 <a id="wayfare-clean"></a>
 
@@ -148,11 +148,26 @@ SaaS 데모 앱 `PulseBoard`에서 잰 `o200k_base` 토큰 중앙값입니다. A
 
 ---
 
+<a id="v021"></a>
+
+### `v0.2.1`에서 달라진 점
+
+Apple Silicon CPU 4스레드에서 측정했습니다. [전체 표와 한계](./docs/BENCHMARKS.md#v021-upgrades) · [변경 이력](./CHANGELOG.md)
+
+- **페이지 안의 `<canvas>`:** `subLensRoi`는 서브 렌즈가 캔버스 영역만 보게 하고, `subLensRoiMinSize`는 학습할 때의 배율을 유지합니다. 둘을 함께 쓰면 처음 보는 `PulseBoard` 시드 24개에서 찾은 노드가 `70/148`에서 `134/148`로 늘어납니다(`90.5%`, 중심 오차 중앙값 `0.41 px`). 시드 `9009`에서는 `subLensRoi`만 써도 `2/30`에서 `30/30`이 되고, 최소 크기까지 지정하면 `27/30`입니다.
+- **INT8 내보내기:** `--quantize int8 --quantize-level balanced`로 렌즈가 `6.46`에서 `2.24 MB`로 줄어듭니다(`-65%`). CPU에서 모델 실행은 약 `1.5×` 빨라지고(웹 `18.7 → 12.2 ms`, Rive `19.9 → 13.3 ms`), 테스트 F1 차이는 `±0.004` 이내입니다. INT8 렌즈는 CoreML을 요청해도 항상 CPU에서 실행됩니다.
+- **원본 픽셀 입력:** 이미 디코딩된 프레임이 있다면 RGB를 그대로 넘기세요. 4K `observe()`가 PNG보다 `2.01×` 빠릅니다(RGBA는 `1.17×`).
+- **반복 프레임:** `skipIdentical`을 켜면 같은 `1024×640` 프레임은 `0.2 ms` 안에 돌아오고(중앙값), 같은 프레임 8개를 동시에 넣으면 `6.74×` 빨리 끝납니다.
+- **긴 세션:** `uilens observe`에 이미지를 여러 장 넘기거나 `--batch`를 쓰면 렌즈를 한 번만 로드합니다. MCP 서버는 렌즈를 다시 컴파일하면 자동으로 새로 불러옵니다.
+- **리뉴얼 적응:** `--resume`에 `--adapt-schedule local --reset-optimizer`를 더하면 학습 시드 3개 평균 `v2` F1이 `0.880`에서 `0.916`으로 오릅니다(약 `44초`). 대신 이전 디자인인 `v1` F1은 `0.939`에서 `0.909`로 떨어집니다.
+
+---
+
 <a id="quick-start"></a><a id="quickstart"></a>
 
 ## 빠른 시작
 
-Node 20 이상이 필요합니다. npm에서 패키지를 설치하거나(`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`) `npx`로 바로 실행할 수 있습니다.
+이 문서는 `0.2.1` 버전을 기준으로 합니다([변경 이력](./CHANGELOG.md), [스펙](./docs/SPEC.md)). Node `20.9` 이상이 필요하고, 이 저장소의 테스트를 돌리려면 `20.19` 이상이어야 합니다. npm에서 패키지를 설치하거나(`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`) `npx`로 바로 실행할 수 있습니다.
 
 ```bash
 npm install @uilens/runtime @uilens/capture
@@ -161,23 +176,40 @@ npx playwright install chromium   # 웹 캡처에 필요
 
 ### 0. 미리 학습된 렌즈를 60초 만에 써 보기
 
-Python도, 클론도, 학습도 필요 없습니다. [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 `PulseBoard` 렌즈를 받아 스크린샷을 바로 읽어 보세요.
+Python도, 클론도, 학습도 필요 없습니다. [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0)에서 `PulseBoard` 렌즈를 받아 샘플 스크린샷을 읽어 보세요. 렌즈가 학습하지 않은 테스트 분할의 `PulseBoard` 대화상자 화면입니다.
 
 ```bash
 mkdir -p runs && curl -L https://github.com/ananjaemin/uilens/releases/download/v0.2.0/webapp-lens.tar.gz | tar xz -C runs
-npx -y @uilens/runtime observe path/to/screenshot.png --lens runs/webapp-lens --no-boxes
+curl -L -o runs/sample.png https://raw.githubusercontent.com/ananjaemin/uilens/main/docs/assets/sample-pulseboard-modal.png
+npx -y @uilens/runtime observe runs/sample.png --lens runs/webapp-lens --no-boxes
 ```
 
-<sub>`PulseBoard` 모달 데모 스크린샷으로 바로 해 보고 싶다면 이 저장소를 클론해 `pnpm install && pnpm build` 후 `node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009`를 실행하고 `data/try/images/webapp_00006.png`를 읽어 보세요.</sub>
+대화상자 안의 컨트롤 6개를 찾고, 그 뒤에 가린 27개는 뺍니다. 지연 시간은 기기마다 다릅니다.
+
+```yaml
+lens: uilens-webapp@0.1.0
+latency_ms: 34.9
+screen: [modal_dimmed]
+suppressed_occluded: 27
+elements:
+  - e1 checkbox_toggle [active_selected] @(336,505) 0.89
+  - e2 text_input [disabled] @(195,462) 0.80
+  - e3 button @(204,564) 0.80
+  - e4 button @(301,564) 0.75
+  - e5 modal_close @(341,286) 0.65
+  - e6 text_input @(195,389) 0.54
+```
+
+<sub>저장소를 클론했다면 샘플은 [`docs/assets/sample-pulseboard-modal.png`](./docs/assets/sample-pulseboard-modal.png)에 있습니다. 이 렌즈는 `PulseBoard`만 압니다. 내 앱의 스크린샷을 읽으려면 2단계에서 렌즈를 컴파일하세요.</sub>
 
 ### 1. 에이전트에 연결
 
-아래 내용을 `.mcp.json`(Claude Code), `.cursor/mcp.json`(Cursor) 또는 Codex 설정에 추가하세요. `runs/my-lens`는 2단계에서 만들어지며, 그전에는 `runs/webapp-lens`로 데모를 읽어 볼 수 있습니다.
+아래 내용을 `.mcp.json`(Claude Code), `.cursor/mcp.json`(Cursor) 또는 Codex 설정에 추가하세요. 프로젝트 밖에서 서버를 시작하는 클라이언트가 많으므로 절대 경로를 쓰세요. `runs/my-lens`는 2단계에서 만들어지며, 그전에는 `runs/webapp-lens`로 데모를 읽어 볼 수 있습니다.
 
 ```json
 {
   "mcpServers": {
-    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "runs/my-lens"] }
+    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "/absolute/path/to/my-app/runs/my-lens"] }
   }
 }
 ```
@@ -190,6 +222,8 @@ npx -y @uilens/runtime observe path/to/screenshot.png --lens runs/webapp-lens --
 2. **내 앱에 바로 써 보고 싶다면:** `record`가 브라우저 창을 엽니다. 모달까지 포함해 2분 정도 눌러 보세요.
 3. **라우트가 많거나 Storybook, 모바일 앱이라면:** `routes`는 모든 페이지를 열고 스크롤하지만 클릭은 하지 않습니다. 모달은 1번이나 2번으로 캡처하세요. `ios`에는 Xcode, 부팅된 시뮬레이터, `agent-device`가 필요합니다.
 
+이 단계의 명령은 모두 내 앱 폴더에서 실행하세요.
+
 ```js
 import { createPlaywrightCollector } from "@uilens/capture";
 const collector = createPlaywrightCollector({ out: "data/my-app" });   // 방법 1
@@ -200,17 +234,23 @@ await collector.finish();                                              // data/m
 
 ```bash
 npx -y @uilens/capture record --url http://localhost:3000 --out data/my-app                          # 방법 2
-npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # 방법 3: 웹 라우트
+npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings,/billing --out data/my-app   # 방법 3: 웹 라우트
 npx -y @uilens/capture routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
 npx -y @uilens/capture android --package com.example.app --out data/my-app --count 60                # Android
 npx -y @uilens/capture ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
 
-# 이 저장소의 trainer/로 MPS, CUDA, CPU 중 하나에서 컴파일 (uv 필요: docs.astral.sh/uv).
+# 내 앱 옆에 이 저장소를 클론하고, 그 안의 trainer/로 MPS, CUDA, CPU 중 하나에서 컴파일 (uv 필요: docs.astral.sh/uv).
 # <canvas>, Rive, Android, iOS에는 --no-rare-aug를 추가하세요.
-git clone https://github.com/ananjaemin/uilens.git && cd uilens
-uv sync --project trainer --python 3.12
-uv run --project trainer python -m uilens_trainer.train --dataset /path/to/data/my-app --out runs/my-lens --preset webapp
+git clone https://github.com/ananjaemin/uilens.git ../uilens
+uv sync --project ../uilens/trainer --python 3.12
+uv run --project ../uilens/trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+uv run --project ../uilens/trainer python -m uilens_trainer.eval --lens runs/my-lens --dataset data/my-app   # test 분할 채점
 ```
+
+- **`routes`에는 라우트를 3개 이상 넣으세요.** 라우트 하나는 통째로 `train`, `val`, `test` 중 한 곳에 들어갑니다. 2개뿐이면 `test` 분할이 없으므로 마지막 명령에 `--split val`을 추가하세요.
+- **로그인이 필요한 페이지:** `routes --storage-state auth.json`은 Playwright의 `context.storageState({ path })`로 저장한 세션을 씁니다. 쿠키가 들어 있으니 git에 올리지 마세요.
+- **직접 정한 역할 이름:** 캡처와 학습에 같은 `--roles a,b,c`를 넘기세요. 데이터셋에 나올 수 있는 역할을 모두 적어야 합니다.
+- **일반 페이지 안의 `<canvas>`:** `--merge-canvas-hook`을 쓰면 캔버스 훅의 라벨과 HTML 라벨을 함께 저장합니다.
 
 ### 3. 내 루프에서 사용
 
@@ -225,13 +265,15 @@ const seen = await lens.observe(png, { requiredRoles: [role], uniqueRoles: [role
 console.log(seen.activeScreenStates, seen.needsFallback);             // ["modal_dimmed"] false
 
 const { element, reason } = selectTarget(seen, { role });             // 요소 하나 또는 거절 이유. 다른 요소로 대신하지 않음
-if (element) await page.mouse.click(...element.center);
-else console.log(reason);                                             // "missing_role:modal_close": VLM에 넘기세요
+if (!seen.needsFallback && element) await page.mouse.click(...element.center);
+else console.log(reason ?? seen.fallbackReasons);                     // "missing_role:modal_close": VLM에 넘기세요
 ```
+
+둘 다 확인하세요. `selectTarget()`은 대상 하나만 판단합니다. 낮은 신뢰도, 잘못된 모델 출력, 필수로 지정한 역할처럼 화면 전체에 대한 검사는 `needsFallback`에 담깁니다.
 
 기본은 CPU 실행입니다. Apple Silicon에서 같은 화면을 오래 반복해서 읽는다면 `UiLensEngine.load(dir, { execution: "coreml" })`로 모델 실행을 약 `4–5×` 빠르게 할 수 있습니다. 처음에 약 `0.5초`가 더 걸려 31–43프레임은 돌려야 이득입니다. [언제 쓰면 좋은지](./docs/BENCHMARKS.md#coreml)
 
-실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
+실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [Playwright 픽스처](./examples/recipes/playwright-fixture.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
 
 <details>
 <summary><b>에이전트가 MCP로 받는 결과: 실제 모달 화면의 압축 텍스트</b></summary>
@@ -265,11 +307,11 @@ elements:
 | 화면 | 라벨 출처 | 앱 수정 |
 |---|---|---|
 | **웹앱, Storybook** | DOM과 ARIA 역할 + 25포인트 가시성 판정 (Playwright `attach()`, `record`, `routes`) | 없음 |
-| **`<canvas>`, Rive, 커스텀 UI** | 개발용 훅 `window.__UILENS_CANVAS_GT__()` 또는 VLM Teacher 1회 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
+| **`<canvas>`, Rive, 커스텀 UI** | 개발용 정답 훅 `window.__UILENS_CANVAS_GT__()`. VLM 실행 기록으로 라벨을 만드는 기능은 계획 단계이며 아직 없음 | 약 10줄 ([예제](./demos/canvas-bench/public/app.js)) |
 | **네이티브 Android** | `adb screencap` + `adb uiautomator dump` | 없음, SDK 불필요 |
 | **네이티브 iOS (시뮬레이터)** | `xcrun simctl io screenshot` + `agent-device` 접근성 JSON | 없음, SDK 불필요 |
 
-토스트나 에러 배너 같은 희귀 상태는 합성해서 채웁니다. 렌즈가 새로운 예외 화면을 만나면 그 화면을 저장하고 라벨을 확인한 뒤 `--resume`으로 증분 학습하세요. `PulseBoard v1 → v2` 회복은 84장으로 **`51.5초`** 걸렸습니다. [캡처 규칙과 데이터셋 형식](./docs/BENCHMARKS.md#formats)
+웹 렌즈를 학습할 때는 모달, 토스트, 버튼 스피너를 합성해서 더합니다. 에러 배너는 합성하지 않으므로 직접 캡처하세요. 렌즈가 새로운 예외 화면을 만나면 그 화면을 저장하고 라벨을 확인한 뒤 `--resume`으로 증분 학습하세요. `PulseBoard v1 → v2` 회복은 84장으로 **`51.5초`** 걸렸습니다. [캡처 규칙과 데이터셋 형식](./docs/BENCHMARKS.md#formats)
 
 ---
 
@@ -288,7 +330,7 @@ elements:
 ### 솔직한 한계
 
 - **학습하지 않은 앱:** [AetherUI](https://github.com/minpeter/aether)나 Frontier VLM을 쓰세요.
-- **전면 리뉴얼:** 다시 캡처해 `--resume`으로 증분 학습하세요. [리뉴얼 테스트](./docs/BENCHMARKS.md#drift-resume)에서 F1은 `0.880`까지 회복됐고, 원래의 `0.963`에는 미치지 못했습니다.
+- **전면 리뉴얼:** 다시 캡처해 `--resume`으로 증분 학습하세요. [리뉴얼 테스트](./docs/BENCHMARKS.md#drift-resume)에서 F1은 `0.880`까지, [`v0.2.1` 옵션](./docs/BENCHMARKS.md#v021-resume)을 쓰면 `0.916`까지 회복됐고, 원래의 `0.963`에는 미치지 못했습니다.
 - **작고 비슷한 지도 핀:** `Wayfare Clean`에서 `19/45`만 완주하고 나머지는 안전하게 폴백합니다. 그 스텝은 VLM에 맡기세요.
 - **텍스트 읽기:** OCR이 없습니다. DOM, `agent-device`, OCR과 함께 쓰세요.
 - **비즈니스 로직 판단:** 카피나 가격이 맞는지는 여전히 프론티어 LLM의 몫입니다.

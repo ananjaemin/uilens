@@ -1,13 +1,23 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createUiLensServer } from './server.js';
+import { createStdioTransport } from './stdio.js';
 
-// stdout carries the MCP protocol, so messages for people go to stderr.
-try {
+const USAGE = `Usage: uilens-mcp [--lens <lensDir>] [--execution cpu|coreml]
+       (or set UILENS_LENS_DIR and UILENS_EXECUTION)`;
+
+async function main(): Promise<void> {
   const { values } = parseArgs({
-    options: { lens: { type: 'string' }, execution: { type: 'string' } },
+    options: {
+      lens: { type: 'string' },
+      execution: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
   });
+  if (values.help) {
+    console.log(USAGE);
+    return;
+  }
   const execution = values.execution ?? (process.env.UILENS_EXECUTION || 'cpu');
   if (execution !== 'cpu' && execution !== 'coreml') {
     throw new Error('--execution (or UILENS_EXECUTION) must be cpu or coreml');
@@ -22,12 +32,13 @@ try {
       process.once(signal, () => process.exit(code));
     }
   }
-  await server.connect(new StdioServerTransport());
+  await server.connect(createStdioTransport(process.stdin, process.stdout));
+}
+
+// While the server runs, stdout carries the MCP protocol, so errors go to stderr.
+try {
+  await main();
 } catch (error) {
-  console.error(`uilens-mcp: ${(error as Error).message}`);
-  console.error(
-    'Usage: uilens-mcp [--lens <lensDir>] [--execution cpu|coreml]\n' +
-      '       (or set UILENS_LENS_DIR and UILENS_EXECUTION)',
-  );
+  console.error(`uilens-mcp: ${(error as Error).message}\n${USAGE}`);
   process.exitCode = 1;
 }

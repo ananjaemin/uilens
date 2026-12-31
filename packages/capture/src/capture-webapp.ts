@@ -101,6 +101,9 @@ export async function captureWebapp(options: CaptureOptions): Promise<CaptureSum
       }
     });
     return await writer.finish();
+  } catch (error) {
+    writer.abort();
+    throw error;
   } finally {
     await demo.close();
   }

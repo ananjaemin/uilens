@@ -11,6 +11,8 @@ from PIL import Image
 PAD_COLOR = (114, 114, 114)
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+# ``(v / 255 - MEAN) / STD`` for every channel and byte, like ``NORMALIZED`` in the runtime.
+NORMALIZED = ((np.arange(256, dtype=np.float32) / 255.0)[None] - MEAN[:, None]) / STD[:, None]
 OUTPUT_STRIDE = 4
 
 
@@ -54,14 +56,17 @@ def compute_dynamic_canvas(
 def preprocess_pil(
     img: Image.Image, max_side: int = 640, stride: int = 32
 ) -> tuple[np.ndarray, CanvasSpec]:
-    img = img.convert("RGB")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
     spec = compute_dynamic_canvas(img.width, img.height, max_side, stride)
     resized = img.resize((spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR)
     canvas = Image.new("RGB", (spec.canvas_w, spec.canvas_h), PAD_COLOR)
     canvas.paste(resized, (0, 0))
-    arr = np.asarray(canvas, dtype=np.float32) / 255.0
-    arr = (arr - MEAN) / STD
-    return np.ascontiguousarray(arr.transpose(2, 0, 1)[None]), spec
+    pixels = np.asarray(canvas)
+    tensor = np.empty((1, 3, spec.canvas_h, spec.canvas_w), np.float32)
+    for channel, lut in enumerate(NORMALIZED):
+        tensor[0, channel] = lut[pixels[..., channel]]
+    return tensor, spec
 
 
 def unmap_box(cx: float, cy: float, bw: float, bh: float, spec: CanvasSpec) -> list[float]:

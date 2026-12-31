@@ -12,6 +12,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [`PulseBoard`](#pulseboard) | Web accuracy, context size, the 4-layer QA loop, and when plain Playwright wins |
 | [24-step multi-flow QA](#multiflow-qa) | How do tokens and time add up over one long session? |
 | [Redesign drift and `--resume`](#drift-resume) | What does a full redesign cost, and how fast does the lens recover? |
+| [`v0.2.1` upgrades](#v021-upgrades) | What do ROI routing, INT8, raw pixels, `skipIdentical` and the local resume schedule change? |
 | [`Harborlight`](#rive-harborlight) | Can the lens read and operate Rive state machines? |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
 | [Native iOS](#native-ios) | Stock Settings and a live Safari `<canvas>` ride on iOS 27.3 |
@@ -57,6 +58,7 @@ Seed `50000` took `uilens` `0.69 s`. Over all 3 boards the VLM medians are `11.7
 
 - **A color filter solves guided mode.** It hits `39/39` targets on the guided test frames with no model at all, so guided results cannot show that a lens understands a screen. On clean boards it finds `0` amber pixels and clears `0/21`.
 - **The VLMs finish more rides.** On seed `50002` the lens was not sure of the pickup pin, returned `missing_role:pin_pickup` and tapped nothing. Over all 45 test seeds it finishes **`19/45`** rides with **`0` wrong taps** and stops safely on the other `26`, on a map pin in 25 of them. Those are the steps to hand to a VLM, and that handoff is not part of these times.
+- **Use the completed-board time for speed.** The median is `696.8 ms` over the 19 completed boards. Over all 45 it is `210.1 ms`, but only because 26 boards stopped early.
 - **The lens:** `6.46 MB`, `1,618,297` parameters, trained on 360 frames in `111 s` on MPS. Control F1 is `0.993` with `99.2%` role accuracy on the 45 validation frames that picked the checkpoint, and `0.991` with `99.4%` on the 45 test frames. The dropoff pin is the weakest role, at `82%` recall.
 
 Video: [two-phone race, 16:9](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-16x9.mp4) · [4:5](https://github.com/ananjaemin/uilens/releases/download/v0.2.0/x-wayfare-2phone-4x5.mp4).
@@ -102,7 +104,7 @@ seen.fallbackReasons;                   // e.g. ["missing_role:tier_black"]
 const { element, reason } = selectTarget(seen, { role: "tier_black" });
 ```
 
-`selectTarget()` returns one element, or `null` with a reason such as `missing_role:x` or `ambiguous_role:x`. It never picks a stand-in. All of these are optional and live in the SDK. The MCP server does not expose them yet.
+`selectTarget()` returns one element, or `null` with a reason such as `missing_role:x` or `ambiguous_role:x`. It never picks a stand-in. All of these are optional. Since `v0.2.1` the MCP tool `observe_screen` takes them too, with `target` in place of `selectTarget()`. Check `needsFallback` as well as the returned element: `selectTarget()` judges only the target, not the whole reading.
 
 We tested this by repainting the guided highlight from amber to colors the lens never trained on, such as blue (`#F59E0B → #0B9EF5`), with [`bench-color-shift-fallback.mjs`](../benchmarks/bench-color-shift-fallback.mjs):
 
@@ -309,7 +311,7 @@ Per-screen numbers hide what a long session costs. [`bench-multiflow-qa.mjs`](..
   - two embedded canvas nodes (`missing_role:node_1`, `missing_role:node_visited`)
   - the wrong button on the empty report page
   - one dialog where the target was right but the screen states were not
-- **Embedded canvas is a real gap.** Only `2/30` nodes were found, because `canvas-lens` trained on full-screen boards. The `40/40` [above](#pulseboard) is for full-screen boards.
+- **Embedded canvas is a real gap.** Only `2/30` nodes were found, because `canvas-lens` trained on full-screen boards. The `40/40` [above](#pulseboard) is for full-screen boards. In `v0.2.1`, [`subLensRoi`](#v021-roi) finds `30/30` on these frames and `119/148` to `134/148` on 24 other seeds.
 - **CoreML pays off after about 43 steps.** It loses `535 ms` on the first pass and saves `696 ms` on each later one. The 43 is an estimate from those two numbers.
 
 > [!NOTE]
@@ -326,11 +328,13 @@ Per-screen numbers hide what a long session costs. [`bench-multiflow-qa.mjs`](..
 
 What happens to a lens when the whole app is redesigned? `PulseBoard v2` (`?version=v2`) keeps the content and actions of `v1` and changes how it all looks: a new palette, top navigation instead of the sidebar on wide screens, and restyled cards, tabs, dialogs and toasts. [`bench-drift-resume.mjs`](../benchmarks/bench-drift-resume.mjs) scores the `v1` lens on both designs, then continues training from its checkpoint for 240 steps.
 
+**This table is the `v0.2.0` baseline:** one training seed, the `global` schedule, and the last step exported (`last.pt`). For `best.pt` over 3 seeds and the new `local` schedule, see the [`v0.2.1` comparison](#v021-resume).
+
 | Lens | `v2` F1 | `v2` role accuracy | `v2` screen-state F1 | `v2` behind-modal FP | `v1` F1 | Training, wall time |
 |---|---:|---:|---:|---:|---:|---:|
 | `v1` lens, unchanged | `0.646` | `87.5%` | `0.907` | `7/309` | **`0.963`** | – |
 | `--resume` on 60 `v2` frames only | **`0.891`** | `98.0%` | `0.994` | `4/309` | `0.859` | `53.5 s` |
-| **`--resume` on 60 `v2` + 24 `v1` frames** | `0.880` | **`98.0%`** | **`1.000`** | **`3/309`** | `0.939` | **`51.5 s`** |
+| **`--resume` on 60 `v2` + 24 `v1` frames** (`v0.2.0`, `global`) | `0.880` | **`98.0%`** | **`1.000`** | **`3/309`** | `0.939` | **`51.5 s`** |
 
 - **Mix in some old frames.** Training on `v2` alone scores about `0.01` higher on `v2` and costs `0.104` on `v1`. With 24 replayed `v1` frames the loss is only `0.024`. This is the version we quote.
 - **It recovers most of the drop, not all of it.** `0.880` is still below the original `0.963`. Recall on `v2` goes from `51.5%` to `82.8%`, and precision from `86.6%` to `94.0%`.
@@ -344,6 +348,92 @@ What happens to a lens when the whole app is redesigned? `PulseBoard v2` (`?vers
 > - One redesign, one training seed. `PulseBoard` labels itself through its DOM. An app labeled some other way needs its labels first.
 > - `--resume` needs a training checkpoint (`best.pt` or `last.pt`). The lenses in Release `v0.2.0` ship without one, so [compile the demo lenses](#reproduce) first.
 > - Latency in this report (`41.0 ms` Node median on `v1`) was measured with sub-lens frames included and in a separate run. Use the [`PulseBoard` table](#pulseboard) for speed.
+
+<a id="v021-upgrades"></a>
+
+## v0.2.1 upgrades: ROI routing, INT8 PTQ, raw/skipIdentical, and local resume
+
+[`bench-v021-upgrades.mjs`](../benchmarks/bench-v021-upgrades.mjs) compares each new option with what it replaces, on the same frames. It ran on Apple Silicon with 4 CPU threads, Node 22.19.0 and `onnxruntime-node` 1.31.1. The machine was also doing other work (1-minute load average `5–13`), so compare times within a table, not with other sections.
+
+<a id="v021-roi"></a>
+
+### Embedded `<canvas>`: `subLensRoi` and `subLensRoiMinSize`
+
+By default the sub-lens sees the whole screenshot, so an embedded canvas reaches it smaller than anything it trained on. `subLensRoi` crops to the canvas. `subLensRoiMinSize` also pads the crop so that nodes keep their training size. A node counts as found when the role is right and the center lies inside the painted circle.
+
+| `PulseBoard` with an embedded `NodeTrail` canvas | Whole screenshot | `subLensRoi` | `subLensRoi` + `subLensRoiMinSize` |
+|---|---:|---:|---:|
+| **24 unseen seeds (`9100–9123`)**, nodes found | `70/148` (`47.3%`) | `119/148` (`80.4%`) | **`134/148` (`90.5%`)** |
+| ↳ `1280×720`, 8 seeds | `0/48` | **`43/48`** | `42/48` |
+| ↳ `1024×640`, 8 seeds | `26/50` | `40/50` | **`47/50`** |
+| ↳ `390×844`, 8 seeds | `44/50` | `36/50` | **`45/50`** |
+| Precision, 24 seeds | `84.3%` | `92.3%` | **`92.4%`** |
+| Center error, median / max | `0.48 / 1.13 px` | `0.54 / 2.91 px` | **`0.41 / 1.19 px`** |
+| `observe()` with both lenses, p50 / p95 | **`46.9 / 54.7 ms`** | `59.6 / 68.0 ms` | `62.1 / 69.6 ms` |
+| **Seed `9009`**, the 5 canvas frames of the [24-step session](#multiflow-qa) | `2/30` | **`30/30`** | `27/30` |
+
+- **Quote the 24 seeds, not seed `9009`.** `2/30 → 30/30` is one journey at one viewport. On that seed the minimum size does slightly worse, `27/30`: all 30 nodes are located, but 3 get the wrong role.
+- **A plain crop can make things worse.** On `390×844` it falls from `44/50` to `36/50`. The canvas already fills most of a phone screen, so cropping enlarges the nodes to `46 px` in the model's input. The sub-lens trained on `32–38.7 px`. The minimum size brings them back to `38 px` and the result to `45/50`.
+- **The minimum size here is `[775, 775]`,** worked out from node sizes alone, before any scoring. If your embedded canvas is drawn at the same size as in training, use the size of the training images. You can store it in `lens.json` with `--sub-lens STATE=DIR@WxH`.
+- **It costs about `15 ms`** per frame at the median, and your code has to know where the canvas is, for example from `getBoundingClientRect()`.
+
+<a id="v021-input"></a>
+
+### Raw pixels and `skipIdentical`
+
+Wall time of `await engine.observe(input)`. Every input format gave the same result.
+
+| p50 / p95 | `1024×640` | `3840×2160` |
+|---|---:|---:|
+| PNG | `27.3 / 32.7 ms` | `60.4 / 79.9 ms` |
+| Raw RGB | `23.0 / 28.7 ms` (`1.19×`) | **`30.0 / 60.3 ms` (`2.01×`)** |
+| Raw RGBA | `23.8 / 29.1 ms` (`1.15×`) | `51.6 / 66.9 ms` (`1.17×`) |
+| `skipIdentical` hit, PNG | `0.07 / 0.09 ms` | `0.03 / 0.05 ms` |
+| `skipIdentical` hit, raw RGB | `0.13 / 0.22 ms` | `1.07 / 1.95 ms` |
+| `skipIdentical` hit, raw RGBA | `0.16 / 0.25 ms` | `1.45 / 4.22 ms` |
+| 8 identical RGBA frames at once | `207.5 / 237.3 ms` | `286.0 / 300.1 ms` |
+| ↳ with `skipIdentical` | **`30.8 / 41.8 ms` (`6.74×`)** | **`59.8 / 70.8 ms` (`4.78×`)** |
+
+- **Raw pixels only help if you already have them,** for example from a video stream. Decoding a PNG yourself first saves nothing.
+- **`2.01×` is raw RGB at 4K, at the median.** RGBA gains `1.17×`, and the RGB gain at p95 is `1.33×`.
+- **A hit needs identical bytes.** One changed pixel, such as a blinking cursor, runs the model again. With 8 frames at once, the model runs once instead of 8 times. The option is off by default in the SDK and CLI, and on in the MCP server.
+
+<a id="v021-int8"></a>
+
+### INT8 export
+
+`--quantize int8` with 64 calibration frames from the training split. Scores are on the 40 test frames of each app.
+
+| Lens | Size | Control F1 | Behind-modal FP | ONNX, p50 / p95 | `observe()`, p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| `webapp-lens`, FP32 | `6.46 MB` | `0.963` | `1/186` | `18.7 / 23.1 ms` | `27.7 / 50.3 ms` |
+| ↳ **INT8 `balanced`** (default) | **`2.24 MB`** | `0.963` | `0/186` | **`12.2 / 16.6 ms`** | **`21.1 / 43.1 ms`** |
+| ↳ INT8 `accurate` | `3.13 MB` | `0.960` | `1/186` | `13.8 / 18.4 ms` | `22.9 / 45.1 ms` |
+| `rive-lens`, FP32 | `6.46 MB` | `0.984` | `2/198` | `19.9 / 26.3 ms` | `27.9 / 34.2 ms` |
+| ↳ **INT8 `balanced`** (default) | **`2.24 MB`** | `0.985` | `1/198` | **`13.3 / 18.2 ms`** | **`21.7 / 27.2 ms`** |
+| ↳ INT8 `accurate` | `3.10 MB` | `0.986` | `0/198` | `15.5 / 21.7 ms` | `23.6 / 29.6 ms` |
+
+- **Read the F1 as equivalent, not better.** Every INT8 score is within `±0.004` of FP32, which is noise on 40 frames. `accurate` did not beat `balanced` on the web lens, so start with `balanced`.
+- **The model runs about `1.5×` faster, the whole `observe()` about `1.3×`,** because decoding and resizing the image stay the same.
+- **Check the report for your own lens.** Test role accuracy and screen-state F1 did not change, but on the 40 validation frames the web lens dropped from `1.000` to `0.944` screen-state F1 at both levels. The export prints this comparison and does not fail on a loss.
+- **INT8 always runs on the CPU.** CoreML leaves about 115 of its operators to the CPU, so `execution: "coreml"` falls back. On Apple Silicon in long loops, [FP32 on CoreML](#coreml) is faster.
+
+<a id="v021-resume"></a>
+
+### `--resume` with a local schedule
+
+The same redesign and the same 60 `v2` + 24 `v1` frames as [above](#drift-resume), 240 extra steps, now with 3 training seeds per option. Each run exports its `best.pt`, picked on validation frames.
+
+| Mean of 3 training seeds | `v2` F1 (range) | `v1` F1 (range) | Wall time |
+|---|---:|---:|---:|
+| `v1` lens, unchanged | `0.646` | **`0.963`** | – |
+| `--adapt-schedule global` (default) | `0.880` (`0.871–0.885`) | `0.939` (`0.930–0.944`) | `43.0 s` |
+| **`--adapt-schedule local --reset-optimizer`**, `--lr 1.5e-3` | **`0.916`** (`0.904–0.923`) | `0.909` (`0.894–0.917`) | `44.2 s` |
+| `--adapt-schedule local --reset-optimizer`, `--lr 3e-4` | `0.890` (`0.882–0.903`) | `0.934` (`0.926–0.941`) | `42.8 s` |
+
+- **It is a trade, not a free win.** `local` with the higher learning rate gains `0.036` on the new design and loses `0.030` on the old one. Its `v1` screen-state F1 also drops, to `0.956–0.985`. Use it when the old design is going away. Keep `global` or `--lr 3e-4` when both must keep working.
+- **The schedule does not make training faster.** The [`v0.2.0` run](#drift-resume) took `51.5 s`. Both schedules now take `43–44 s`, because `v0.2.1` runs `validate()` in batches on MPS.
+- **Still one redesign.** The three seeds show training noise, not how other redesigns behave.
 
 <a id="rive-harborlight"></a>
 
@@ -479,7 +569,9 @@ This is a weaker lens than the web or canvas ones: it misses about 1 in 3 labele
 | `card` | `2/2` | `100%` |
 | **`text_input`** | **`2/20`** | `100%` |
 
-**Weak spot:** `text_input` causes `18` of the `35` misses. Add more screens with search and text fields before relying on it.
+<a id="ios-text-input"></a>
+
+**`text_input` was mostly a labeling error.** It causes `18` of the `35` misses. When we ran the lens on these frames again, it found both real search bars (`2/2`). The other `18` boxes (`0/18`) are all the read-only value `설정 안 됨` ("Not Set") at the end of a row. The `v0.2.0` capture (`ios-tree.ts`) labeled them as inputs, and `v0.2.1` no longer does. The scores above still use the old labels. The training frames came from the same capture, so capture again and retrain before scoring again. Two search bars are too few to call text inputs reliable.
 
 > [!NOTE]
 > The 11 frames all come from one section, Apps, which was kept out of training. They contain only the four roles above. Buttons, toggles and links have no test labels, and neither do element states such as `disabled` or screen states such as `modal_dimmed`. Those are untested, not passed.
@@ -559,7 +651,7 @@ Measured with [`bench-coreml.mjs`](../benchmarks/bench-coreml.mjs) on Apple Sili
 - **Results are close, not identical.** On all 111 test frames of these four lenses, control F1 and center F1 did not change, and `2,208` of `2,209` detections stayed within `1 px`. Scores moved by up to `0.007`, so a control right at a threshold can flip: `Wayfare Clean` accepted `110` map pins instead of `111`, still with `0` wrong.
 - **One session per canvas size.** CoreML is only fast on fixed shapes, so each size compiles on its first frame, which blocks the event loop for about `0.5 s`. A lens compiles at most 4 sizes and runs any others on the CPU. No extra model files are needed.
 - **The first frame of each size is checked against the CPU.** CoreML can return wrong values without an error on some macOS versions ([onnxruntime#34688](https://github.com/microsoft/onnxruntime/issues/34688)). If any output is off by more than `0.1` (or `10%` for values above 1), that size stays on the CPU. Over the 111 frames the largest difference was `0.02`. Later frames are only checked for NaN and infinite values, so measure again after a macOS or ONNX Runtime upgrade.
-- **It falls back to the CPU** on Linux and Windows, or when CoreML reports an error, fails that check or takes none of the model's operators. `observation.execution` says what ran and `observation.coremlError` says why it was not CoreML. Over MCP they are `uilens/execution` and `uilens/coremlError` in `_meta`. A few operators (`ReduceMax`, `Concat`, `Softplus`) always run on the CPU, and a crash or hang inside CoreML cannot be caught.
+- **It falls back to the CPU** on Linux and Windows, or when CoreML reports an error, fails that check, takes none of the model's operators or leaves more than 32 of them to the CPU, as with INT8 lenses. `observation.execution` says what ran and `observation.coremlError` says why it was not CoreML. Over MCP they are `uilens/execution` and `uilens/coremlError` in `_meta`. A few operators (`ReduceMax`, `Concat`, `Softplus`) always run on the CPU, and a crash or hang inside CoreML cannot be caught.
 - **Intel Macs cannot run `uilens` at all**, on either setting: `onnxruntime-node` 1.31.1 ships no x64 macOS binary.
 - **Close the engine.** CoreML keeps about `12 MB` per session in the temp directory. `close()` and a normal process exit delete it. A process killed by a signal leaves it behind unless you handle the signal, as both CLIs do for `SIGINT`, `SIGTERM` and `SIGHUP`.
 
@@ -591,9 +683,9 @@ The [architecture image](./assets/architecture-hybrid-stack.png) shows live lens
 > - **`record --url`** opens a browser window and captures while you use the app, 60 frames by default. `Alt+Shift+S` or `Ctrl+Shift+S` captures at once, for a hover or a toast.
 > - **`routes`** takes `--routes`, `--routes-file` or `--storybook`. It loads and scrolls each page across 3 viewports in light and dark, and never clicks or types.
 >
-> All three keep the frames of one screen in the same split. If there is only one screen, its frames are divided instead. `generic` still captures a single public URL.
+> All three keep the frames of one screen in the same split. If there is only one screen, its frames are divided instead. Two screens give `train` and `val` only, so evaluate with `--split val` or capture a third. `generic` still captures a single public URL.
 
-Labels for web pages come from the DOM, open Shadow DOM and ARIA roles, with a 25-point `elementsFromPoint()` visibility test. `<canvas>` labels come from a dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass over recorded frames. Android labels come from `adb screencap` paired with `adb uiautomator dump`. iOS labels come from `xcrun simctl io screenshot` paired with `agent-device snapshot -i --json`.
+Labels for web pages come from the DOM, open Shadow DOM and ARIA roles, with a 25-point `elementsFromPoint()` visibility test. `<canvas>` labels come from a dev-only hook, `window.__UILENS_CANVAS_GT__()`. Labeling from VLM traces is planned, not built yet. Android labels come from `adb screencap` paired with `adb uiautomator dump`. iOS labels come from `xcrun simctl io screenshot` paired with `agent-device snapshot -i --json`.
 
 - **Web** covers `1280×720`, `1024×640` and `390×844` in light and dark. Controls outside an open dialog are tagged `occluded_behind_modal`, next to `disabled`, `active_selected` and screen states such as `modal_dimmed` and `toast_visible`. See `packages/capture/src/label-page.ts`.
 - **Android** explores in light and dark, then restores your theme. It opens navigation rows only: no buttons or toggles, and risky labels are blocked. It needs an English-language device unless you pass `--no-explore`, and it refuses physical devices unless you pass `--serial`.
@@ -615,7 +707,7 @@ Every path writes the same `dataset.jsonl`, one line per screenshot. An excerpt 
 }
 ```
 
-Rare states (`--rare-aug`) are synthetic modals, toasts, spinners and error banners, with occlusion tags. New edge cases (`--resume`) warm-start from verified `needsFallback` frames. The [redesign test](#drift-resume) took `51.5 s` on 84 frames. The boxes in the [pipeline image](./assets/labeling-pipeline.png) are stored labels from a real `PulseBoard` frame: `7` clickable controls in amber, `43` behind the modal, dashed.
+Rare states (`--rare-aug`) are synthetic modals, toasts and button spinners, with occlusion tags. Error banners are not synthesized: `error_banner` is learned only from captured frames. New edge cases (`--resume`) warm-start from verified `needsFallback` frames. The [redesign test](#drift-resume) took `51.5 s` on 84 frames. The boxes in the [pipeline image](./assets/labeling-pipeline.png) are stored labels from a real `PulseBoard` frame: `7` clickable controls in amber, `43` behind the modal, dashed.
 
 **Why not just use the DOM at runtime?** Do, wherever it works. It falls short on controls hidden behind a modal, one-second toasts, stuck spinners, layout overlap, surfaces with no DOM, and accessibility trees that differ between iOS, Android and web. `uilens` uses that ground truth once, at compile time, then reads only pixels.
 
@@ -671,6 +763,7 @@ node benchmarks/verify-parity.mjs runs/webapp-lens
 node benchmarks/bench-coreml.mjs --lens runs/webapp-lens --dataset data/webapp --size 384x640    # Apple Silicon only
 node benchmarks/bench-multiflow-qa.mjs           # 24-step session. Apple Silicon only. Writes runs/bench-multiflow-qa.json
 node benchmarks/bench-drift-resume.mjs           # v1 → v2 redesign. Needs MPS, data/webapp, runs/canvas-lens and runs/webapp-lens/best.pt. Writes runs/bench-drift-resume.json
+node benchmarks/bench-v021-upgrades.mjs          # v0.2.1 options, about 12 min. Needs runs/{webapp,canvas,rive}-lens with best.pt, data/webapp and data/rive-demo. `resume` also needs MPS and the bench-drift-resume.mjs output. --sections canvas,input,int8,resume runs a part. Writes runs/bench-v021-upgrades.json
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/webapp-lens --dataset ../data/webapp --split test --out ../runs/webapp-lens/eval_test.json)
 (cd trainer && uv run python -m uilens_trainer.eval --lens ../runs/studio-lens --dataset ../data/studio --split test)
 
@@ -719,7 +812,7 @@ node benchmarks/bench-android-wayfare-live.mjs --serial $EMU --a11y-probe
 # the Wayfare screen first, and add their results to the live report under accessibilityBaselinesLive.
 node benchmarks/record-phone-races.mjs --mode wayfare-standard-vs-custom   # or --mode wayfare for the 4-phone race alone
 
-# Harborlight: Rive state machines. The lens is not in a release yet, so train it first.
+# Harborlight: Rive state machines. Release v0.2.0 has the lens (rive-lens.tar.gz), without a checkpoint. These commands train it again.
 npm install --prefix demos/rive-demo
 node benchmarks/capture-rive-demo.mjs
 uv run --project trainer python -m uilens_trainer.train --dataset data/rive-demo --out runs/rive-lens --preset webapp --name uilens-rive-demo --no-rare-aug --steps 2000 --lr 1e-3

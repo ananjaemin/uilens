@@ -20,8 +20,11 @@ export type {
   CanvasSpec,
   DetectedElement,
   Execution,
+  ImageInput,
   LensManifest,
   ObserveOptions,
+  RawImageInput,
   ScreenObservation,
   SubLensRule,
+  TruncatedCandidate,
 } from './types.js';

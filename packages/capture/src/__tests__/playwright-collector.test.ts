@@ -1,8 +1,11 @@
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { chromium, type Browser, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { captureGeneric } from "../capture-generic.js";
 import { createPlaywrightCollector, planSplits, screenGroupOfUrl } from "../playwright-collector.js";
 import { DatasetWriter } from "../dataset.js";
 import { pngSize } from "../android-device.js";
@@ -35,6 +38,13 @@ afterEach(async () => {
 });
 
 describe("screenGroupOfUrl", () => {
+  it("trims only trailing slashes, preserving root, internal runs and hash routes", () => {
+    const slashes = "/".repeat(10_000);
+    expect(screenGroupOfUrl("https://a.test" + slashes + "#!" + slashes)).toBe("/#/");
+    expect(screenGroupOfUrl("https://a.test/users" + slashes + "42///?b=2&a=1#/x//7///"))
+      .toBe("/users" + slashes + ":id?a&b#/x//:id");
+  });
+
   it.each([
     ["https://a.test/", "/"],
     ["https://a.test/settings/?tab=team&b=1#top", "/settings?b&tab"],
@@ -145,6 +155,61 @@ describe("createPlaywrightCollector", () => {
     expect(messages).toEqual([]);
   });
 
+  it("detaches on close, cancels scheduled captures and tolerates repeated detach", async () => {
+    const collector = createPlaywrightCollector({ out });
+    await page.goto(app.url);
+    const attachment = collector.attach(page, { settleMs: 60_000 });
+    await page.close();
+    await expect.poll(() => collector).toMatchObject({ attachments: new Set() });
+    const detached = attachment.detach();
+    expect(attachment.detach()).toBe(detached);
+    await detached;
+    await expect(collector.finish()).rejects.toThrow(/No frames were captured/);
+  });
+
+  it("releases short-lived tabs even with a burst of hotkeys queued at close", async () => {
+    const collector = createPlaywrightCollector({ out });
+    for (let i = 0; i < 1_000; i++) {
+      let closed = false;
+      let send!: (source: unknown, signal: "force") => void;
+      const tab = Object.assign(new EventEmitter(), {
+        isClosed: () => closed,
+        exposeBinding: async (_name: string, callback: typeof send) => { send = callback; },
+        addInitScript: async () => {},
+        evaluate: async () => {},
+      });
+      collector.attach(tab as unknown as Page, { captureOnLoad: false, hotkey: true });
+      for (let j = 0; j < 50; j++) send({}, "force");
+      closed = true;
+      tab.emit("close");
+      if (i % 20 === 0) await setImmediate();
+    }
+    await setImmediate();
+    expect(collector).toMatchObject({ attachments: new Set() });
+    expect(collector.size).toBe(0);
+    await collector.abort();
+  });
+
+  it("finishes a capture waiting for its screen group when the page closes", async () => {
+    const collector = createPlaywrightCollector({ out });
+    let release!: (group: string) => void;
+    const group = new Promise<string>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    await page.goto(app.url);
+    const attachment = collector.attach(page, { settleMs: 0, screenGroupOf: () => {
+      started();
+      return group;
+    } });
+    await reading;
+    await page.close();
+    const finished = collector.finish();
+    release("saved");
+    await attachment.detach();
+    expect((await finished).frames).toBe(1);
+    expect(groupsOf(await readFrames(out))).toEqual(["saved"]);
+  });
+
   it("stops listening after detach and can attach again", async () => {
     const collector = createPlaywrightCollector({ out });
     const first = collector.attach(page, { settleMs: 20, captureOnClick: false, screenGroupOf: () => "mine" });
@@ -195,6 +260,29 @@ describe("createPlaywrightCollector", () => {
     expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
   });
 
+  it.each(["collector", "generic"])("leaves out a page whose text keeps changing in place (%s)", async (kind) => {
+    const url = `${app.url}/counting`;
+    if (kind === "generic") {
+      await expect(captureGeneric({ out, url, count: 1, seedStart: 0 })).rejects.toThrow(/No frames were captured.*kept changing/);
+    } else {
+      const collector = createPlaywrightCollector({ out });
+      await page.goto(url);
+      expect(await collector.capture(page)).toBe(false);
+      await collector.abort();
+    }
+    expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
+  });
+
+  it("does not write a dataset when it is aborted while finishing", async () => {
+    await page.goto(app.url);
+    const collector = createPlaywrightCollector({ out });
+    await collector.capture(page);
+    const finished = expect(collector.finish()).rejects.toThrow(/was aborted/);
+    await collector.abort();
+    await finished;
+    expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
+  });
+
   it("reads the canvas hook where a page has one, and can insist on it", async () => {
     const detected = createPlaywrightCollector({ out, roles: CANVAS_ROLES, prefix: "canvas" });
     await page.goto(`${app.url}/canvas`);
@@ -209,6 +297,39 @@ describe("createPlaywrightCollector", () => {
     await expect(required.capture(page)).rejects.toThrow(/does not define window.__UILENS_CANVAS_GT__/);
     required.attach(page, { settleMs: 0 });
     await expect(required.finish()).rejects.toThrow(/does not define/);
+  });
+
+  it("keeps the HTML labels next to the canvas hook when asked to", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["link", "node_1"] });
+    await page.goto(`${app.url}/canvas`);
+    await collector.capture(page);
+    const { roles } = await collector.finish();
+    expect(roles).toEqual({ link: 3, node_1: 1 });
+    expect((await readFrames(out))[0]).toMatchObject({
+      screen_states: ["embedded_canvas"], elements: [{ text: "Home" }, { text: "Settings" }, { text: "User" }, { role: "node_1", bbox: [10, 20, 60, 70] }],
+    });
+  });
+
+  it("keeps one label for a control that the HTML and the hook both describe", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["button", "port"] });
+    await page.setContent(`<button aria-pressed="true" style="position:absolute;left:10px;top:20px;width:100px;height:50px">Run</button>
+      <button style="position:absolute;left:300px;top:20px;width:100px;height:50px">Stop</button>
+      <script>window.__UILENS_CANVAS_GT__ = () => ({ screen_states: [], elements: [{ bbox: [11, 20, 110, 70], role: "port", states: [], text: "" }] })</script>`);
+    await collector.capture(page, { screenGroup: "canvas" });
+    await collector.finish();
+    expect((await readFrames(out))[0]!.elements).toEqual([
+      { bbox: [300, 20, 400, 70], role: "button", states: [], text: "Stop" },
+      { bbox: [11, 20, 110, 70], role: "port", states: ["active_selected"], text: "Run" },
+    ]);
+  });
+
+  it("does not repeat a screen state that the HTML and the hook both report", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["port"] });
+    await page.setContent(`<canvas width="700" height="500"></canvas><script>window.__UILENS_CANVAS_GT__ = () => ({
+      screen_states: ["embedded_canvas", "empty_state"], elements: [{ bbox: [10, 20, 60, 70], role: "port", states: [], text: "" }] })</script>`);
+    await collector.capture(page, { screenGroup: "canvas" });
+    await collector.finish();
+    expect((await readFrames(out))[0]).toMatchObject({ screen_states: ["embedded_canvas", "empty_state"], elements: [{ role: "port" }] });
   });
 
   it("reports the original broken label even when the error callback throws", async () => {
@@ -227,8 +348,13 @@ describe("createPlaywrightCollector", () => {
     await expect(DatasetWriter.create(out, ".*", [], true)).rejects.toThrow(/prefix/);
     expect(await readFrames(out)).toHaveLength(1);
     await createPlaywrightCollector({ out, overwrite: true }).ready();
-    expect(await readdir(join(out, "images"))).toEqual([]);
+    expect(await readdir(join(out, "images"))).toEqual(["playwright_00000.png"]);
+    expect(await readFrames(out)).toHaveLength(1);
     expect(() => createPlaywrightCollector({ out, prefix: "../x" })).toThrow(/prefix/);
     expect(() => createPlaywrightCollector({ out, maxFrames: 0 })).toThrow(/maxFrames/);
+    for (const [roles, message] of [[["button", " "], /empty/], [["button", "button"], /unique/], [["a,b"], /commas/], [[" a"], /space/]] as const) {
+      expect(() => createPlaywrightCollector({ out, roles })).toThrow(message);
+      await expect(DatasetWriter.create(out, "x", roles, true)).rejects.toThrow(message);
+    }
   });
 });

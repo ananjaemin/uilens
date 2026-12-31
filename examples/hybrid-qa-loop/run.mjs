@@ -5,8 +5,8 @@
  *   I/O          Playwright          loads pages, takes screenshots, clicks
  *   Perception   uilens              screenshot -> elements + screen states, local CPU
  *   Harness      this file           plain rules decide the next action
- *   Fallback     askVlm() hook       only for frames the lens is unsure about
- *   Flywheel     runs/hard-negatives those frames become the next training data
+ *   Fallback     vlmFallbackStub()   a placeholder for your VLM, for frames the lens is unsure about
+ *   Flywheel     runs/hard-negatives those frames become training data once a person or your VLM labels them
  *
  * Page ground truth is read only to check a result, never to choose a click.
  *
@@ -110,11 +110,12 @@ async function canvasHandoff({ page, urls, canvas, check }) {
 }
 
 /**
- * Step 4. Sparse fallback hook. Replace the body with your own VLM client and return its answer.
- * The demo calls no model: it only shows what would be sent, and when.
+ * Step 4. STUB, NOT A VLM INTEGRATION. uilens ships no VLM client and labels nothing by itself.
+ * This placeholder only logs what would be sent and always returns null. Replace the body with your
+ * own client. Its answer is not used below either: labeling the saved frame is up to you.
  */
-async function askVlm({ image, reason }) {
-  console.log(`  [vlm handoff] ${reason}\n  [vlm handoff] would send ${image} (no model is called in this demo)`);
+async function vlmFallbackStub({ image, reason }) {
+  console.log(`  [vlm stub] ${reason}\n  [vlm stub] placeholder: ${image} was NOT sent, no model is called`);
   return null;
 }
 
@@ -128,6 +129,7 @@ function saveHardNegative({ png, obs, weak, lensKey, source, reason }) {
     lens: { ...weak.lens, dir: LENSES[lensKey].dir },
     source: source.query ?? source.id,
     reason,
+    fallbackReasons: weak.fallbackReasons,
     image,
     screenStateScores: obs.screenStateScores,
     predictions: weak.elements, // a starting point for whoever labels the frame
@@ -167,15 +169,15 @@ async function flywheel({ page, urls, webapp, check }) {
     if (!weak) continue;
 
     const lensKey = weak === obs ? "webapp" : "canvas";
-    const reason = `${weak.lens.name} is unsure: ${weak.elements.length} element(s), low confidence`;
+    const reason = `${weak.lens.name} is unsure: ${weak.fallbackReasons.join(", ")} (${weak.elements.length} element(s))`;
     const saved = saveHardNegative({ png, obs, weak, lensKey, source, reason });
-    await askVlm({ image: saved.image, reason });
+    await vlmFallbackStub({ image: saved.image, reason });
 
     const command = recompileCommand(LENSES[lensKey]);
     console.log(`  [flywheel] saved ${saved.metadata}`);
-    console.log(`  [flywheel] label datasetRow, add it and the image to ${LENSES[lensKey].data}, then:\n    ${command}`);
+    console.log(`  [flywheel] nothing is labeled yet: fill in datasetRow yourself, add it and the image to ${LENSES[lensKey].data}, then:\n    ${command}`);
     check("hard negative captured", true);
-    return { detail: `${weak.lens.name} -> ${saved.image}`, reason, ...saved, vlmHandoffs: 1, vlmCalls: 0, recompileCommand: command };
+    return { detail: `${weak.lens.name} -> ${saved.image}`, reason, fallbackReasons: weak.fallbackReasons, ...saved, vlmHandoffs: 1, vlmCalls: 0, recompileCommand: command };
   }
   check("a frame triggered needsFallback", false);
 }
@@ -184,7 +186,7 @@ const STEPS = [
   ["DOM fast path", "Playwright", domFastPath],
   ["Visual state + modal guard", "uilens", visualStateGuard],
   ["DOM-less canvas", "uilens + rules", canvasHandoff],
-  ["Fallback + flywheel", "VLM hook", flywheel],
+  ["Fallback + flywheel", "VLM stub", flywheel],
 ];
 
 /** Runs one step. A failed check stops that step only, so the report always covers all four. */

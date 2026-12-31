@@ -11,7 +11,7 @@
  *
  * Usage: node benchmarks/compare-e2e.mjs [--seeds 10] [--seed-start 30000] [--threads 4] [--out <path>]
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -150,6 +150,9 @@ function scoreModalFrame(detections, truth) {
   };
 }
 
+/** Same check as `isVisible()` on every match, in one round trip instead of one per element. */
+export const countVisible = (locator) => locator.filter({ visible: true }).count();
+
 async function scenarioB({ page, url, engine, seeds }) {
   const frames = [];
   for (const seed of seeds) {
@@ -157,9 +160,9 @@ async function scenarioB({ page, url, engine, seeds }) {
     const obs = await engine.observe(await screenshot(page));
 
     // In this app everything outside the dialog lives in #app.
-    const controls = await page.locator("#app").locator("button, a[href], input").all();
-    const visible = [];
-    for (const control of controls) if (await control.isVisible()) visible.push(control);
+    const controls = page.locator("#app").locator("button, a[href], input");
+    const domControls = await controls.count();
+    const domIsVisible = await countVisible(controls);
     // Counter-check: isVisible() ignores the backdrop, but click() hit-tests and refuses.
     // A trial click does every check without clicking.
     const behindButton = page.locator("#app button:not([disabled])").first();
@@ -171,8 +174,8 @@ async function scenarioB({ page, url, engine, seeds }) {
     const truth = await page.evaluate(() => window.__UILENS_DOM_GT__().elements);
     frames.push({
       seed,
-      domControls: controls.length,
-      domIsVisible: visible.length,
+      domControls,
+      domIsVisible,
       domClickRefused: clickRefused,
       uilensSuppressed: obs.suppressedOccluded,
       ...scoreModalFrame(obs.elements, truth),
@@ -321,7 +324,10 @@ async function main() {
   console.log(JSON.stringify(report, (key, value) => (["frames", "boards", "largeBoards"].includes(key) ? undefined : value), 2));
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+// Importing this file for its helpers must not start the benchmark.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
