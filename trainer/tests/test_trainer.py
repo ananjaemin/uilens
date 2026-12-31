@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 from functools import partial
 
@@ -9,21 +10,29 @@ import numpy as np
 import onnx
 import pytest
 import torch
+from onnxruntime.quantization import CalibrationMethod
+from onnxruntime.quantization.calibrate import create_calibrator
+from onnxruntime.quantization.shape_inference import quant_pre_process
 from PIL import Image
 from synth import draw_frame, write_dataset
 
 from uilens_trainer import dataset as dataset_module
+from uilens_trainer import quantize as quantize_module
 from uilens_trainer import train as train_module
 from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rare_state_augment
 from uilens_trainer.dataset import CanvasBucketSampler, UiLensDataset, build_targets, load_records
-from uilens_trainer.decode import decode
+from uilens_trainer.dataset import load_image
+from uilens_trainer.decode import box_iou, decode
 from uilens_trainer.eval import evaluate_lens
 from uilens_trainer.export_onnx import PARITY_SHAPES, check_parity, export_lens, export_onnx
 from uilens_trainer.export_onnx import make_session, run_session
 from uilens_trainer.losses import UiLensLoss
-from uilens_trainer.metrics import MetricAccumulator
-from uilens_trainer.model import OUTPUT_NAMES, UiLensNet, count_parameters
+from uilens_trainer.metrics import IOU_MATCH, MetricAccumulator, match
+from uilens_trainer.model import OUTPUT_NAMES, UiLensNet, activate, count_parameters
 from uilens_trainer.preprocess import (
+    MEAN,
+    PAD_COLOR,
+    STD,
     CanvasSpec,
     compute_dynamic_canvas,
     preprocess_pil,
@@ -31,7 +40,7 @@ from uilens_trainer.preprocess import (
 )
 from uilens_trainer.presets import ELEM_STATES, SCREEN_STATES, WEBAPP_ROLES, build_manifest
 from uilens_trainer.quantize import quantize_onnx_model
-from uilens_trainer.train import build_parser, lr_at, train
+from uilens_trainer.train import ValidationBatches, build_parser, lr_at, train, validate
 
 MANIFEST = build_manifest("test", WEBAPP_ROLES)
 
@@ -87,6 +96,43 @@ def test_preprocess_values_and_padding():
         [(pad - 0.485) / 0.229, (pad - 0.456) / 0.224, (pad - 0.406) / 0.225],
         rtol=1e-4,
     )
+
+
+def reference_preprocess(img):
+    """The per-pixel arithmetic that the lookup table replaced."""
+    img = img.convert("RGB")
+    spec = compute_dynamic_canvas(*img.size)
+    canvas = Image.new("RGB", (spec.canvas_w, spec.canvas_h), PAD_COLOR)
+    canvas.paste(img.resize((spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR), (0, 0))
+    arr = (np.asarray(canvas, dtype=np.float32) / 255.0 - MEAN) / STD
+    return np.ascontiguousarray(arr.transpose(2, 0, 1)[None]), spec
+
+
+@pytest.mark.parametrize(
+    "size",
+    [(1280, 720), (1344, 2992), (3840, 2160), (390, 844), (640, 640), (320, 240), (1280, 5),
+     (1, 1)],
+)
+def test_preprocess_is_bit_identical_to_the_float_formula(size):
+    noise = np.random.default_rng(0).integers(0, 256, (size[1], size[0], 3), np.uint8)
+    img = Image.fromarray(noise)
+    expected, expected_spec = reference_preprocess(img)
+    tensor, spec = preprocess_pil(img)
+    assert spec == expected_spec
+    assert tensor.dtype == np.float32 and tensor.shape == expected.shape
+    assert tensor.flags.c_contiguous and tensor.flags.writeable
+    assert tensor.tobytes() == expected.tobytes()
+    assert np.array_equal(np.asarray(img), noise), "the input must not be mutated"
+
+
+def test_preprocess_is_bit_identical_for_every_byte_and_mode():
+    for value in range(256):
+        img = Image.new("RGB", (32, 32), (value, 255 - value, 114))
+        assert preprocess_pil(img)[0].tobytes() == reference_preprocess(img)[0].tobytes()
+    source = Image.fromarray(np.random.default_rng(1).integers(0, 256, (90, 160, 4), np.uint8))
+    for mode in ("RGBA", "RGB", "L", "P", "1"):
+        img = source.convert(mode)
+        assert preprocess_pil(img)[0].tobytes() == reference_preprocess(img)[0].tobytes()
 
 
 # --- model and export --------------------------------------------------------------------------
@@ -192,6 +238,79 @@ def test_export_lens_int8(net, tmp_path):
     }
 
 
+def test_calibration_skips_excluded_tensors_and_keeps_ranges(net, tmp_path):
+    export_onnx(net, tmp_path / "raw.onnx")
+    model = tmp_path / "prepared.onnx"
+    quant_pre_process(
+        tmp_path / "raw.onnx", model, skip_optimization=True, skip_symbolic_shape=True
+    )
+    nodes = onnx.load(model).graph.node
+    excluded = [n.name for n in nodes if not n.name.startswith(quantize_module.QUANTIZED_PREFIXES)]
+    rng = np.random.default_rng(0)
+    frames = [rng.standard_normal((1, 3, h, w), np.float32) for h, w in ((64, 96), (96, 64))]
+
+    full = create_calibrator(
+        model, quantize_module.OP_TYPES, tmp_path / "full.onnx", CalibrationMethod.Percentile,
+        extra_options={"percentile": 99.99},
+    )
+    for frame in frames:
+        full.collect_data(quantize_module._CalibrationReader((frame,)))
+    expected = full.compute_data().data
+    actual = quantize_module._percentile_ranges(
+        model, frames, quantize_module.OP_TYPES, excluded
+    ).data
+
+    needed = {
+        name for n in nodes
+        if n.name not in excluded and n.op_type in quantize_module.OP_TYPES
+        for name in (*n.input, *n.output)
+    }
+    assert set(actual) == set(expected) & needed
+    assert len(actual) < len(expected)
+    for name in actual:
+        assert actual[name].range_value == expected[name].range_value, name
+
+
+def test_sensitivity_ranking_does_not_depend_on_cores(net, tmp_path, monkeypatch):
+    model = tmp_path / "model.onnx"
+    export_onnx(net, model)
+    convs = [n.name for n in onnx.load(model).graph.node
+             if n.op_type == "Conv" and n.name.startswith(quantize_module.BACKBONE_PREFIX)][:8]
+    frames = [np.random.default_rng(0).standard_normal((1, 3, 64, 64), np.float32)]
+    pools, ranked = [], []
+    executor = quantize_module.ThreadPoolExecutor
+
+    def pool(workers):
+        pools.append(workers)
+        return executor(workers)
+
+    monkeypatch.setattr(quantize_module, "ThreadPoolExecutor", pool)
+    for cores in (1, None, 4, 64):
+        monkeypatch.setattr(quantize_module.os, "cpu_count", lambda cores=cores: cores)
+        ranked.append(quantize_module._sensitive_convs(model, convs, frames))
+    assert pools == [1, 1, 4, quantize_module.MAX_WORKERS]
+    assert len(ranked[0]) == 5 and all(r == ranked[0] for r in ranked)
+    assert not list(tmp_path.glob("sensitivity*"))
+
+
+@pytest.mark.parametrize("problem", ["empty split", "corrupt image", "corrupt model"])
+def test_int8_rejects_bad_input_and_leaves_nothing_behind(net, tmp_path, problem):
+    root = write_dataset(tmp_path / "data", {"train": 2})
+    model, out = tmp_path / "model.onnx", tmp_path / "out"
+    if problem == "corrupt model":
+        model.write_bytes(b"not a model")
+    else:
+        export_onnx(net, model)
+    if problem == "corrupt image":
+        (root / "images/train_0001.png").write_bytes(b"not a png")
+    split = "val" if problem == "empty split" else "train"
+    with pytest.raises(Exception) as error:
+        quantize_onnx_model(model, out / "int8.onnx", root, calib_split=split, level="accurate")
+    if problem == "empty split":
+        assert "is empty" in str(error.value)
+    assert not out.exists() or not list(out.iterdir())
+
+
 # --- targets and decoding ----------------------------------------------------------------------
 
 
@@ -294,6 +413,104 @@ def test_behind_modal_false_positive_is_counted():
     assert summary["screen_state_f1"] == 0.0
 
 
+def center_in(box, target):
+    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+    return target[0] <= cx <= target[2] and target[1] <= cy <= target[3]
+
+
+def reference_match(dets, gts, center_hit=False):
+    """The scalar matcher that defines the expected pairs, order and tie-breaks."""
+    pairs, free = [], set(range(len(gts)))
+    for i in sorted(range(len(dets)), key=lambda i: -dets[i]["score"]):
+        best, best_iou = None, -1.0
+        for j in sorted(free):
+            iou = box_iou(dets[i]["bbox"], gts[j]["bbox"])
+            ok = center_in(dets[i]["bbox"], gts[j]["bbox"]) if center_hit else iou >= IOU_MATCH
+            if ok and iou > best_iou:
+                best, best_iou = j, iou
+        if best is not None:
+            free.remove(best)
+            pairs.append((i, best))
+    return pairs
+
+
+def random_screen(rng, count, size=(1280, 720)):
+    """Ground truth and jittered detections with score ties, duplicates and integer boxes."""
+    gts = []
+    for _ in range(count):
+        x, y = rng.uniform(0, size[0] - 10), rng.uniform(0, size[1] - 10)
+        box = [x, y, x + rng.uniform(5, 140), y + rng.uniform(5, 60)]
+        if rng.random() < 0.5:
+            box = [int(v) for v in box]
+        states = ["occluded_behind_modal"] if rng.random() < 0.3 else []
+        gts.append(element(box, rng.choice(WEBAPP_ROLES), states))
+    gts += gts[: count // 8]
+    dets = []
+    for gt in gts:
+        for _ in range(rng.choice([0, 1, 1, 2])):
+            jitter = rng.choice([0, 0, 3, 12])
+            box = [v + rng.uniform(-jitter, jitter) for v in gt["bbox"]]
+            det = element(box, rng.choice([gt["role"], "button"]), rng.choice([[], gt["states"]]))
+            dets.append({**det, "score": round(rng.random(), 1)})
+    rng.shuffle(dets)
+    return dets, gts
+
+
+def test_match_equals_the_scalar_reference():
+    rng = random.Random(0)
+    screens = [random_screen(rng, rng.randint(0, 40), rng.choice([(1280, 720), (200, 150)]))
+               for _ in range(200)]
+    screens.append(random_screen(rng, 500))  # a very dense screen
+    dets, gts = screens[-1]
+    screens += [([], []), (dets[:3], []), ([], gts[:3])]
+    for dets, gts in screens:
+        for center_hit in (False, True):
+            assert match(dets, gts, center_hit) == reference_match(dets, gts, center_hit)
+
+
+def test_match_edge_boxes():
+    def det(box, score=0.5):
+        return {**element(box), "score": score}
+
+    # Exactly at the threshold, just below it, only touching, and without any area.
+    assert match([det([0, 0, 10, 10])], [element([0, 0, 10, 5])]) == [(0, 0)]
+    assert match([det([0, 0, 10, 10])], [element([0, 0, 10, 4.999])]) == []
+    assert match([det([0, 0, 10, 10])], [element([10, 0, 20, 10])], True) == []
+    assert match([det([5, 5, 5, 5])], [element([5, 5, 5, 5])]) == []
+    # A center hit counts even when a degenerate box makes the IoU zero.
+    assert match([det([5, 5, 5, 5])], [element([0, 0, 10, 10])], True) == [(0, 0)]
+    # Equal scores keep detection order. Equal IoUs take the first free ground truth.
+    same = [0, 0, 10, 10]
+    assert match([det(same), det(same)], [element(same)] * 3) == [(0, 0), (1, 1)]
+
+
+def test_accumulator_equals_scalar_matching():
+    rng = random.Random(1)
+    acc = MetricAccumulator(MANIFEST)
+    pairs = centers = stray = hidden = 0
+    for _ in range(100):
+        found, gts = random_screen(rng, rng.randint(0, 30))
+        dets, suppressed = found[len(found) // 4 :], found[: len(found) // 4]
+        acc.add({"elements": dets, "suppressed": suppressed, "screen_states": []},
+                {"elements": gts, "screen_states": []})
+        behind = [g for g in gts if g["states"]]
+        front = [g for g in gts if not g["states"]]
+        matched = reference_match(dets, front)
+        pairs += len(matched)
+        centers += len(reference_match(dets, front, True))
+        hidden += len(behind)
+        stray += sum(
+            any(box_iou(d["bbox"], g["bbox"]) >= IOU_MATCH or center_in(d["bbox"], g["bbox"])
+                for g in behind)
+            for i, d in enumerate(dets) if i not in {i for i, _ in matched}
+        )
+    summary = acc.summary()
+    assert (acc.iou[0], acc.center[0]) == (pairs, centers)
+    assert (summary["behind_modal_fp"], summary["behind_modal_gt"]) == (stray, hidden)
+    assert min(pairs, stray, hidden) > 0
+    json.dumps(summary)  # reports must not contain NumPy scalars
+
+
 # --- augmentation ------------------------------------------------------------------------------
 
 
@@ -372,6 +589,94 @@ def test_bucketed_batches_share_one_canvas(tmp_path):
     loader = torch.utils.data.DataLoader(data, batch_sampler=sampler)
     shapes = {tuple(b["image"].shape[2:]) for b in loader}
     assert shapes == {(384, 640), (640, 320), (640, 640)}
+
+
+class PooledPixels(torch.nn.Module):
+    """Stand-in network with many detections that depend on each frame's own pixels only."""
+
+    def forward(self, image):
+        cells = torch.nn.functional.avg_pool2d(image, 4)
+        return {
+            "hm": cells.repeat(1, 4, 1, 1) - 1.0,
+            "wh": cells[:, :2].abs() + 8.0,
+            "reg": cells[:, 1:],
+            "elem_state": -cells[:, [0, 1, 2, 0]],
+            "screen_state": image.mean(dim=(2, 3)).repeat(1, 2),
+        }
+
+
+def one_by_one(model, data, limit):
+    acc = MetricAccumulator(MANIFEST)
+    for rec in data.records[:: max(1, math.ceil(len(data) / limit))]:
+        tensor, spec = preprocess_pil(load_image(data.root, rec), data.max_side)
+        with torch.no_grad():
+            out = activate(model(torch.from_numpy(tensor)))
+        acc.add(decode({k: v.numpy() for k, v in out.items()}, spec, MANIFEST), rec)
+    return acc.summary()
+
+
+@pytest.mark.parametrize("limit", [200, 7, 1])
+def test_batched_validation_equals_single_frames(tmp_path, limit):
+    # 19 frames of one canvas (two full batches and a rest) plus a singleton canvas.
+    root = write_dataset(tmp_path, {"val": 19}, viewports=[(640, 384)])
+    lines = (root / "dataset.jsonl").read_text()
+    odd = write_dataset(tmp_path / "odd", {"val": 1}, viewports=[(390, 844)])
+    rec = json.loads((odd / "dataset.jsonl").read_text())
+    rec["image"] = "odd/" + rec["image"]
+    (root / "dataset.jsonl").write_text(lines + json.dumps(rec) + "\n")
+    data = UiLensDataset(root, "val", WEBAPP_ROLES, 320)
+
+    model = PooledPixels().train()
+    expected = one_by_one(model, data, limit)
+    batches = ValidationBatches(data, limit)
+    results = [validate(model, data, MANIFEST, torch.device("cpu"), limit)]
+    for _ in range(2):
+        results.append(validate(model, data, MANIFEST, torch.device("cpu"), limit, batches))
+    assert all(result == expected for result in results)
+    assert model.training
+    assert expected["images"] == len(range(0, 20, math.ceil(20 / limit)))
+    assert sum(slot["tp"] + slot["fp"] for slot in expected["roles"].values()) > 0
+    if limit == 200:
+        assert [len(b) for b in batches.records] == [8, 8, 3, 1]
+
+
+def test_batched_forward_matches_single_frames(net):
+    images = torch.from_numpy(np.random.default_rng(0).standard_normal((5, 3, 96, 160), np.float32))
+    with torch.no_grad():
+        batched = activate(net(images))
+        for i in range(len(images)):
+            for name, value in activate(net(images[i : i + 1])).items():
+                torch.testing.assert_close(batched[name][i : i + 1], value, atol=1e-4, rtol=1e-5)
+
+
+def test_validation_cache_is_bounded(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path, {"val": 20}, viewports=[(640, 384)])
+    data = UiLensDataset(root, "val", WEBAPP_ROLES, 128)
+    frame = 3 * 96 * 128 * 4
+    loads = []
+
+    def counted(root, rec):
+        loads.append(rec["id"])
+        return load_image(root, rec)
+
+    monkeypatch.setattr(train_module, "load_image", counted)
+
+    def rounds(cache_bytes):
+        batches = ValidationBatches(data, 200, cache_bytes)
+        seen = []
+        for _ in range(3):
+            loads.clear()
+            images = [images.copy() for images, _, _ in batches]
+            seen.append((len(loads), images))
+        for _, images in seen[1:]:
+            assert all(np.array_equal(a, b) for a, b in zip(images, seen[0][1], strict=True))
+        assert batches.cached_bytes <= cache_bytes
+        return [count for count, _ in seen]
+
+    assert rounds(20 * frame) == [20, 0, 0]
+    assert rounds(20 * frame - 1) == [20, 4, 4]  # everything but the last batch fits
+    assert rounds(8 * frame - 1) == [20, 16, 16]  # only the short batch fits
+    assert rounds(0) == [20, 20, 20]
 
 
 @pytest.mark.parametrize(
