@@ -49,9 +49,10 @@ export function parseManifest(json: unknown, source = 'lens.json'): LensManifest
   }
   if (typeof manifest.suppressOccluded !== 'boolean') fail('"suppressOccluded" must be a boolean');
   if (!Array.isArray(manifest.subLenses)) fail('"subLenses" must be an array');
+  const screenStates = new Set(manifest.screenStates);
   for (const rule of manifest.subLenses) {
     if (typeof rule?.lensDir !== 'string') fail('every sub-lens needs a "lensDir"');
-    if (!manifest.screenStates.includes(rule.triggerScreenState)) {
+    if (!screenStates.has(rule.triggerScreenState)) {
       fail(`sub-lens trigger "${rule.triggerScreenState}" is not one of "screenStates"`);
     }
     if (rule.roiMinSize !== undefined && !isSize(rule.roiMinSize)) {
