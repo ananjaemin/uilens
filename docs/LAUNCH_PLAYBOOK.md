@@ -61,13 +61,19 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 
 Each one comes with the caveat to say next to it. Details are in the [full benchmarks](./BENCHMARKS.md).
 
+**`v0.2.1` is prepared, not released.** The package versions and [changelog](../CHANGELOG.md) are ready. The npm publish and the GitHub release tag are still to do, so do not post the `v0.2.1` rows until both are live.
+
 | Topic | Say this | And this |
 |---|---|---|
 | **[24-step QA session](./BENCHMARKS.md#multiflow-qa)** | Playwright ARIA AI mode adds up to `33,961` tokens. `uilens` over MCP uses `15,457` (`54.5%` less, `2.20×` smaller). Behind-modal controls leaked: `108/108` vs `0/108`. | Plain DOM reads take `113 ms`; the lens takes `1,260 ms` on CPU or `565 ms` on CoreML, without screenshots. The SDK got `18/24` steps exactly right. Only `2/30` embedded canvas nodes were found. |
 | **[Redesign and `--resume`](./BENCHMARKS.md#drift-resume)** | `PulseBoard v1 → v2` drops F1 from `0.963` to `0.646`. A `51.5 s` warm start on `84` frames brings it to `0.880` and keeps `v1` at `0.939`. | It does not get back to `0.963`. The time leaves out capturing and checking the new frames. One redesign, one run. |
 | **[Rive, `Harborlight`](./BENCHMARKS.md#rive-harborlight)** | `ariaSnapshot` finds `0/373` controls, `uilens` finds `371/373` (F1 `0.991`), in `3.9 ms` ONNX on CoreML or `20.4 ms` on CPU. | Threshold `0.2`; it is `0.984` at the default. Live, `65/70` steps and `5/10` full tasks. Rive's own `semanticsMode` can expose controls in files authored for it. |
-| **[iOS 27.3 Simulator](./BENCHMARKS.md#native-ios)** | Guided `Wayfare` in Safari: `7/7` taps in `7.71 s`, `0` wrong. On stock Settings, `agent-device` is the better choice: `199 ms`, `357` tokens, with labels. | Never on a physical iPhone. The iOS lens scores F1 `0.785` on 11 test frames, misses about a third of the controls and finds `2/20` text inputs. |
+| **[iOS 27.3 Simulator](./BENCHMARKS.md#native-ios)** | Guided `Wayfare` in Safari: `7/7` taps in `7.71 s`, `0` wrong. On stock Settings, `agent-device` is the better choice: `199 ms`, `357` tokens, with labels. | Never on a physical iPhone. The iOS lens scores F1 `0.785` on 11 test frames, misses about a third of the controls and finds `2/20` text inputs. The lens found both real search bars; the other `18` were read-only values that the `v0.2.0` capture mislabeled. Fixed in `v0.2.1`, but not captured or scored again. |
 | **[CoreML](./BENCHMARKS.md#coreml)** | Optional on Apple Silicon. The model runs about `4–5×` faster. | About `0.5 s` of setup, so it needs 31–43 frames to pay off. The CPU stays the default. |
+| **[`v0.2.1`: embedded `<canvas>`](./BENCHMARKS.md#v021-roi)** | `subLensRoi` with `subLensRoiMinSize` finds `134/148` nodes (`90.5%`) on 24 unseen seeds, up from `70/148`. | Without the minimum size it is `119/148`, and phone screens get worse (`44/50 → 36/50`). `2/30 → 30/30` is seed `9009` only, with `subLensRoi` alone. |
+| **[`v0.2.1`: INT8](./BENCHMARKS.md#v021-int8)** | `6.46 → 2.24 MB` (`-65%`), and the model runs about `1.5×` faster on the CPU. | F1 is equivalent (`±0.004`), not better. The whole `observe()` gains about `1.3×`. No CoreML. |
+| **[`v0.2.1`: raw pixels, `skipIdentical`](./BENCHMARKS.md#v021-input)** | Raw RGB at 4K: `2.01×` faster than PNG. 8 identical frames at once: `6.74×` faster. | Only if frames are already decoded; RGBA gains `1.17×`. A hit needs identical bytes. |
+| **[`v0.2.1`: local `--resume`](./BENCHMARKS.md#v021-resume)** | Mean `v2` F1 over 3 training seeds goes from `0.880` to `0.916`, in about `44 s`. | `v1` drops from `0.939` to `0.909`. One redesign. The shorter time comes from faster validation, not from the schedule. |
 | **[Capture](../README.md#quickstart)** | Three ways to get labels without drawing boxes: `attach()` in existing Playwright tests, `record` while you click around, `routes` for route lists and Storybook. | `routes` never clicks, so it does not open modals. Do not quote a capture time: none was measured. |
 
 <details>

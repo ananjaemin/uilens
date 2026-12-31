@@ -43,7 +43,7 @@ https://github.com/user-attachments/assets/3444c5e4-c1e8-4a12-bd1f-880c0de914cf
 - **Dev loop (Claude Code, Codex or Cursor + MCP):** check UI states, modals, toasts and regressions locally between edits, without filling the context window.
 - **Web QA (Playwright + `uilens`):** keep DOM and ARIA for text and standard clicks. Use `uilens` to drop behind-modal controls (`0/141` leaked) and cut modal context `12.74×`.
 - **Mobile dev and QA (`agent-device`, Maestro or a lightweight emulator or simulator runner + `uilens`):** read standard iOS and Android screens through the accessibility tree. Hand custom views, overlays and fast frame streams to `uilens`.
-- **Non-DOM UI (`<canvas>`, Rive, WebGL, maps, custom views):** train from a small dev-only ground-truth hook or one VLM teacher pass, then run on pixels alone. Unsure frames return `needsFallback: true`. Benchmarked below on `<canvas>` and Rive.
+- **Non-DOM UI (`<canvas>`, Rive, WebGL, maps, custom views):** train from a small dev-only ground-truth hook, `window.__UILENS_CANVAS_GT__()`, then run on pixels alone. Unsure frames return `needsFallback: true`. Benchmarked below on `<canvas>` and Rive.
 
 > [!TIP]
 > **Inspired by [AetherUI (`minpeter/aether`)](https://github.com/minpeter/aether)** ([HuggingFace](https://huggingface.co/minpeter/aether), Apache-2.0). Use **AetherUI** for zero-shot detection on apps you have never seen, across operating systems. Use **`uilens`** to compile the roles, states, modal occlusion and `<canvas>` controls of your own app. Or pair both.
@@ -73,7 +73,7 @@ Median `o200k_base` tokens on `PulseBoard`, a SaaS demo app. ARIA AI mode is the
 The web lens scores `96.30%` control F1 in `24.6 ms` per frame (CPU, Node end to end), with `1/186` behind-modal false positives. **Use both:** keep ARIA and the DOM for text and fast standard clicks. [Accuracy, the 4-layer QA loop, and when plain Playwright wins](./docs/BENCHMARKS.md#pulseboard).
 
 - **[24-step QA session](./docs/BENCHMARKS.md#multiflow-qa):** Playwright's ARIA AI mode adds up to `33,961` tokens and leaks `108/108` behind-modal controls. `uilens` over MCP uses **`15,457`** (`54.5%` less, `2.20×` smaller) and leaks **`0/108`**. Through the SDK it uses `0` tokens and gets target and screen state exactly right on `18/24` steps. After warmup, the 24 MCP reads take `1,260 ms` on CPU or `565 ms` on CoreML, screenshots not included. Plain DOM reads take `113 ms`, so keep selectors where they are enough.
-- **[Full redesign, then `--resume`](./docs/BENCHMARKS.md#drift-resume):** `PulseBoard v2` has a new palette, top navigation instead of a sidebar, and new cards, modals and toasts. The `v1` lens drops from `0.963` to `0.646` F1. A warm start on 60 `v2` and 24 `v1` frames takes **`51.5 s`** on Apple Silicon MPS and brings `v2` to **`0.880`** (`98.0%` role accuracy, `1.000` screen-state F1). `v1` stays at `0.939`, and the ONNX file is still `6.46 MB`.
+- **[Full redesign, then `--resume`](./docs/BENCHMARKS.md#drift-resume) (`v0.2.0` run):** `PulseBoard v2` has a new palette, top navigation instead of a sidebar, and new cards, modals and toasts. The `v1` lens drops from `0.963` to `0.646` F1. A warm start on 60 `v2` and 24 `v1` frames takes **`51.5 s`** on Apple Silicon MPS and brings `v2` to **`0.880`** (`98.0%` role accuracy, `1.000` screen-state F1). `v1` stays at `0.939`, and the ONNX file is still `6.46 MB`.
 
 <a id="mobile"></a><a id="native-android"></a><a id="standard-native-ui-vs-custom-canvas-ui"></a>
 
@@ -105,7 +105,7 @@ On standard screens the accessibility tree has what you need. Tokens diverge onc
 > - **`Wayfare`** times and tokens come from [`Wayfare Clean`](#wayfare-clean) in Chromium. VLM times are at `effort: low` and leave out `agent-device` itself. The `0/7` comes from guided `Wayfare` on Android 16, where `uilens` finished all 7 taps in `3.80 s`.
 > - **MCP text** counts only the tool result (`boxes: false`, `o200k_base`), not the agent's own turn. VLM totals are full input and output. [Method](./docs/BENCHMARKS.md#mcp-text-tokens).
 > - **Live iOS 27.3 Safari** (`iPhone 17` Simulator, guided `Wayfare`, seed `50001`): `agent-device snapshot -i` returned `15` nodes in `680 ms`, with `0/7` `<canvas>` controls. `xcrun simctl` + `uilens` + `agent-device press` finished all **`7/7` taps in `7.71 s`**, with `0` wrong taps and a `55.7 ms` median ONNX observe. That costs `0` tokens via the SDK, or `1,715` as MCP text (`245` per step). [Full iOS results](./docs/BENCHMARKS.md#native-ios).
-> - **iOS lens accuracy** on 11 test frames from a Settings section it never trained on: F1 `0.785`, `94.7%` precision, `67.0%` recall, `100%` role accuracy and `17.8 ms` median ONNX. It misses about a third of the controls, and finds only `2/20` text inputs.
+> - **iOS lens accuracy** on 11 test frames from a Settings section it never trained on: F1 `0.785`, `94.7%` precision, `67.0%` recall, `100%` role accuracy and `17.8 ms` median ONNX. It misses about a third of the controls, and finds only `2/20` text inputs. The other `18` were read-only values that `v0.2.0` mislabeled as inputs. [Diagnosis](./docs/BENCHMARKS.md#ios-text-input).
 
 <a id="wayfare-clean"></a>
 
@@ -148,11 +148,26 @@ Every control in this demo is a real `@rive-app/canvas` state machine. Results o
 
 ---
 
+<a id="v021"></a>
+
+### New in `v0.2.1`
+
+Measured on Apple Silicon with 4 CPU threads. [Tables and caveats](./docs/BENCHMARKS.md#v021-upgrades) · [Changelog](./CHANGELOG.md)
+
+- **Embedded `<canvas>`:** `subLensRoi` points the sub-lens at the canvas, and `subLensRoiMinSize` keeps it at its training scale. Together they find `134/148` nodes (`90.5%`, `0.41 px` median center error) on 24 unseen `PulseBoard` seeds, up from `70/148`. On seed `9009`, `subLensRoi` alone goes from `2/30` to `30/30`; with the minimum size it is `27/30`.
+- **INT8 export:** `--quantize int8 --quantize-level balanced` shrinks a lens from `6.46` to `2.24 MB` (`-65%`). The model runs about `1.5×` faster on the CPU (`18.7 → 12.2 ms` web, `19.9 → 13.3 ms` Rive), with test F1 within `±0.004`. INT8 lenses always run on the CPU, even when you ask for CoreML.
+- **Raw pixels:** if your frames are already decoded, passing raw RGB makes a 4K `observe()` `2.01×` faster than PNG (RGBA: `1.17×`).
+- **Repeated frames:** with `skipIdentical`, a repeated `1024×640` frame returns in under `0.2 ms` (median), and 8 identical frames at once finish `6.74×` faster.
+- **Long sessions:** `uilens observe` takes several images or `--batch` and loads the lens once. The MCP server reloads a lens when you recompile it.
+- **Adapting to a redesign:** `--resume` with `--adapt-schedule local --reset-optimizer` raises mean `v2` F1 from `0.880` to `0.916` over 3 training seeds, in about `44 s`. The cost is the old design: `v1` F1 falls from `0.939` to `0.909`.
+
+---
+
 <a id="quick-start"></a>
 
 ## Quickstart
 
-You need Node 20+. Install the packages from npm (`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`), or run them directly with `npx`:
+This page describes version `0.2.1` ([changelog](./CHANGELOG.md), [spec](./docs/SPEC.md)). You need Node `20.9+`, or `20.19+` to run this repo's tests. Install the packages from npm (`@uilens/runtime`, `@uilens/mcp`, `@uilens/capture`), or run them directly with `npx`:
 
 ```bash
 npm install @uilens/runtime @uilens/capture
@@ -161,23 +176,40 @@ npx playwright install chromium   # needed for web capture
 
 ### 0. Try a prebuilt lens in 60 seconds
 
-No Python, no clone, and no training. Download the `PulseBoard` lens from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0) and read any screenshot locally:
+No Python, no clone, and no training. Download the `PulseBoard` lens from [Release `v0.2.0`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.0) and read the sample screenshot, a `PulseBoard` dialog from the test split that the lens never trained on:
 
 ```bash
 mkdir -p runs && curl -L https://github.com/ananjaemin/uilens/releases/download/v0.2.0/webapp-lens.tar.gz | tar xz -C runs
-npx -y @uilens/runtime observe path/to/screenshot.png --lens runs/webapp-lens --no-boxes
+curl -L -o runs/sample.png https://raw.githubusercontent.com/ananjaemin/uilens/main/docs/assets/sample-pulseboard-modal.png
+npx -y @uilens/runtime observe runs/sample.png --lens runs/webapp-lens --no-boxes
 ```
 
-<sub>Want the matching `PulseBoard` modal screenshot first? Clone this repo, run `pnpm install && pnpm build`, then `node packages/capture/dist/cli.js webapp --out data/try --count 12 --seed-start 9009` and observe `data/try/images/webapp_00006.png`.</sub>
+It finds the 6 controls in the dialog and leaves out 27 behind it. Your latency will differ:
+
+```yaml
+lens: uilens-webapp@0.1.0
+latency_ms: 34.9
+screen: [modal_dimmed]
+suppressed_occluded: 27
+elements:
+  - e1 checkbox_toggle [active_selected] @(336,505) 0.89
+  - e2 text_input [disabled] @(195,462) 0.80
+  - e3 button @(204,564) 0.80
+  - e4 button @(301,564) 0.75
+  - e5 modal_close @(341,286) 0.65
+  - e6 text_input @(195,389) 0.54
+```
+
+<sub>In a clone, the sample is [`docs/assets/sample-pulseboard-modal.png`](./docs/assets/sample-pulseboard-modal.png). This lens only knows `PulseBoard`. For screenshots of your own app, compile a lens in step 2.</sub>
 
 ### 1. Connect your agent
 
-Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex equivalent. Step 2 creates `runs/my-lens`; until then, `runs/webapp-lens` works on the demo.
+Add this to `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) or the Codex equivalent. Use an absolute path, because many clients start servers outside your project. Step 2 creates `runs/my-lens`; until then, `runs/webapp-lens` works on the demo.
 
 ```json
 {
   "mcpServers": {
-    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "runs/my-lens"] }
+    "uilens": { "command": "npx", "args": ["-y", "@uilens/mcp", "--lens", "/absolute/path/to/my-app/runs/my-lens"] }
   }
 }
 ```
@@ -190,6 +222,8 @@ Pick the capture path that fits. Each one writes its own labels.
 2. **You want to try your own app:** `record` opens a browser window. Click around for about 2 minutes, modals included.
 3. **You have many routes, a Storybook or a mobile app:** `routes` loads and scrolls every page but never clicks, so capture modals with path 1 or 2. `ios` needs Xcode, a booted simulator and `agent-device`.
 
+Run everything in this step from your app's folder.
+
 ```js
 import { createPlaywrightCollector } from "@uilens/capture";
 const collector = createPlaywrightCollector({ out: "data/my-app" });   // path 1
@@ -200,17 +234,23 @@ await collector.finish();                                              // writes
 
 ```bash
 npx -y @uilens/capture record --url http://localhost:3000 --out data/my-app                          # path 2
-npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings --out data/my-app     # path 3: web routes
+npx -y @uilens/capture routes --url http://localhost:3000 --routes /,/settings,/billing --out data/my-app   # path 3: web routes
 npx -y @uilens/capture routes --storybook http://localhost:6006 --out data/my-app                    # Storybook
 npx -y @uilens/capture android --package com.example.app --out data/my-app --count 60                # Android
 npx -y @uilens/capture ios --bundle com.apple.Preferences --out data/my-app --count 60               # iOS Simulator
 
-# Compile on MPS, CUDA or CPU using trainer/ from this repo (needs uv: docs.astral.sh/uv).
+# Compile on MPS, CUDA or CPU with trainer/ from this repo, cloned next to your app (needs uv: docs.astral.sh/uv).
 # Add --no-rare-aug for <canvas>, Rive, Android and iOS.
-git clone https://github.com/ananjaemin/uilens.git && cd uilens
-uv sync --project trainer --python 3.12
-uv run --project trainer python -m uilens_trainer.train --dataset /path/to/data/my-app --out runs/my-lens --preset webapp
+git clone https://github.com/ananjaemin/uilens.git ../uilens
+uv sync --project ../uilens/trainer --python 3.12
+uv run --project ../uilens/trainer python -m uilens_trainer.train --dataset data/my-app --out runs/my-lens --preset webapp
+uv run --project ../uilens/trainer python -m uilens_trainer.eval --lens runs/my-lens --dataset data/my-app   # scores the test split
 ```
+
+- **Give `routes` at least 3 routes.** Each route goes whole into `train`, `val` or `test`. With only 2 there is no `test` split, so add `--split val` to the last command.
+- **Pages behind a login:** `routes --storage-state auth.json` uses a session saved with Playwright's `context.storageState({ path })`. The file holds cookies, so keep it out of git.
+- **Your own role names:** pass the same `--roles a,b,c` to the capture and to the trainer, with every role the dataset may contain.
+- **A `<canvas>` inside a normal page:** `--merge-canvas-hook` keeps the HTML labels as well as those from your canvas hook.
 
 ### 3. Use it in your loop
 
@@ -225,13 +265,15 @@ const seen = await lens.observe(png, { requiredRoles: [role], uniqueRoles: [role
 console.log(seen.activeScreenStates, seen.needsFallback);             // ["modal_dimmed"] false
 
 const { element, reason } = selectTarget(seen, { role });             // one match or a reason, never a substitute
-if (element) await page.mouse.click(...element.center);
-else console.log(reason);                                             // "missing_role:modal_close": ask a VLM
+if (!seen.needsFallback && element) await page.mouse.click(...element.center);
+else console.log(reason ?? seen.fallbackReasons);                     // "missing_role:modal_close": ask a VLM
 ```
+
+Check both. `selectTarget()` judges only the target. `needsFallback` covers the whole reading: low confidence, invalid model output and the roles you required.
 
 It runs on the CPU. In long loops on Apple Silicon, `UiLensEngine.load(dir, { execution: "coreml" })` runs the model about `4–5×` faster after `0.5 s` of setup, which takes 31–43 frames to earn back. [When it helps](./docs/BENCHMARKS.md#coreml).
 
-Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
+Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [Playwright fixture](./examples/recipes/playwright-fixture.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
 
 <details>
 <summary><b>What your agent sees over MCP: a real modal screen in compact text</b></summary>
@@ -263,11 +305,11 @@ elements:
 | Surface | Where labels come from | Change to your app |
 |---|---|---|
 | **Web app, Storybook** | DOM and ARIA roles, with a 25-point visibility test, via Playwright `attach()`, `record` or `routes` | None |
-| **`<canvas>`, Rive, custom UI** | A dev-only hook, `window.__UILENS_CANVAS_GT__()`, or one VLM teacher pass | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
+| **`<canvas>`, Rive, custom UI** | A dev-only ground-truth hook, `window.__UILENS_CANVAS_GT__()`. Labeling from VLM traces is planned, not built yet | ~10 lines ([example](./demos/canvas-bench/public/app.js)) |
 | **Native Android** | `adb screencap` paired with `adb uiautomator dump` | None, no SDK |
 | **Native iOS (Simulator)** | `xcrun simctl io screenshot` paired with `agent-device` accessibility JSON | None, no SDK |
 
-Rare states such as toasts and error banners are synthesized. When the lens meets a new edge case, save the frame, verify its labels and warm-start with `--resume`. The `PulseBoard v1 → v2` recovery took **`51.5 s`** on 84 frames. [Capture rules and dataset format](./docs/BENCHMARKS.md#formats).
+For web lenses, the trainer also draws synthetic modals, toasts and button spinners. Error banners are not synthesized, so capture those. When the lens meets a new edge case, save the frame, verify its labels and warm-start with `--resume`. The `PulseBoard v1 → v2` recovery took **`51.5 s`** on 84 frames. [Capture rules and dataset format](./docs/BENCHMARKS.md#formats).
 
 ---
 
@@ -286,7 +328,7 @@ The model is `MobileNetV4-Small + FPN + CenterNet` with extra heads for element 
 ### Where this breaks
 
 - **Apps you did not train on:** use [AetherUI](https://github.com/minpeter/aether) or a frontier VLM.
-- **Full redesigns:** recapture and warm-start with `--resume`. In our [redesign test](./docs/BENCHMARKS.md#drift-resume) F1 came back to `0.880`, not to the original `0.963`.
+- **Full redesigns:** recapture and warm-start with `--resume`. In our [redesign test](./docs/BENCHMARKS.md#drift-resume) F1 came back to `0.880`, or `0.916` with the [`v0.2.1` options](./docs/BENCHMARKS.md#v021-resume), not to the original `0.963`.
 - **Tiny look-alike map pins:** `Wayfare Clean` finishes `19/45` rides and falls back safely on the rest. Let a VLM take those steps.
 - **Reading text:** there is no OCR. Pair it with the DOM, `agent-device` or OCR.
 - **Business-logic judgment:** whether the copy or the price is right is still a job for a frontier LLM.

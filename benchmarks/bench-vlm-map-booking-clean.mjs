@@ -448,6 +448,8 @@ async function playAll({ browser, url, player, seeds, tracesDir }) {
       }),
       attempts: total("attempts"),
       medianBoardMs: median(boards.map((board) => board.boardTotalMs)),
+      // Null when no board was completed.
+      medianCompletedBoardMs: median(boards.filter((board) => board.completed).map((board) => board.boardTotalMs)),
       medianStepMs: median(allSteps.map((step) => step.stepMs)),
       inputTokens: total("inputTokens"),
       outputTokens: total("outputTokens"),
@@ -621,7 +623,7 @@ async function main() {
         "uilens taps only the element that selectTarget returns. fallbackSteps counts steps where it refused, which ends the board with no tap. endReason holds the reason.",
         "The color filter also ends its board when it finds no amber pixel. guidedStaticControlHit runs the same filter on stored guided test frames, one tap per frame and no live board: a hit is a centroid inside the highlighted control.",
         "wrongClicks comes from the page: every tap that did not advance the board. Taps are sent as mouse clicks, because the app listens for click.",
-        "Latency covers screenshot, inference and tap. Scoring is off the clock. medianBoardMs includes boards that ended early, so read it with boardsCompleted.",
+        "Latency covers screenshot, inference and tap. Scoring is off the clock. medianBoardMs includes boards that ended early, so read it with boardsCompleted. medianCompletedBoardMs covers completed boards only and is null when there are none.",
         "VLM latency includes the network. customEndpoint means the requests did not go straight to the provider's public API.",
         "The uilens lens was trained on other seeds of this same app. The VLMs saw it for the first time.",
         "a11y-tree reads the accessibility snapshot and counts DOM controls on each fresh board. It makes no taps, because there is nothing to target.",

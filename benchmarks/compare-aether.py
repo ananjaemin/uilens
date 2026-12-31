@@ -13,6 +13,7 @@ Run from trainer/ venv (after installing aether-ui):
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 import time
@@ -57,6 +58,34 @@ def measure_uilens_py_e2e(lens_dir: Path, dataset: Path, manifest: dict, split: 
     }
 
 
+def load_aether_detector(model_id: str, threads: int):
+    """The detector on CPU, and what is known about its ONNX Runtime thread count.
+
+    ONNX Runtime fixes the thread count when a session is created, so it can only be passed to the
+    constructor. ``applied`` is read back from the live session. It is None when the installed
+    aether-ui does not expose one, because then nothing confirms the setting.
+    """
+    from aether_ui import AetherDetector
+
+    accepts_threads = "threads" in inspect.signature(AetherDetector.__init__).parameters
+    options = {"threads": threads} if accepts_threads else {}
+    detector = AetherDetector(model_id, providers=["CPUExecutionProvider"], **options)
+
+    session = getattr(detector, "session", None)
+    effective = None
+    if hasattr(session, "get_session_options"):
+        effective = session.get_session_options().intra_op_num_threads  # 0 is ORT's own default
+    report = {
+        "requested": threads,
+        "passed_to_constructor": accepts_threads,
+        "session_intra_op_num_threads": effective,
+        "applied": None if effective is None else effective == threads,
+    }
+    if not report["applied"]:
+        print(f"[warn] {model_id}: {threads} threads not confirmed: {report}", file=sys.stderr)
+    return detector, report
+
+
 def evaluate_aether_model(
     model_id: str,
     dataset: Path,
@@ -64,12 +93,7 @@ def evaluate_aether_model(
     split: str = "test",
     threads: int = 4,
 ) -> dict:
-    from aether_ui import AetherDetector
-
-    detector = AetherDetector(model_id, providers=["CPUExecutionProvider"])
-    # Match 4-thread CPU setting if exposed on session
-    if hasattr(detector, "session"):
-        pass
+    detector, thread_report = load_aether_detector(model_id, threads)
 
     records = load_records(
         dataset, split, manifest["roles"], manifest["elemStates"], manifest["screenStates"]
@@ -127,10 +151,14 @@ def evaluate_aether_model(
             "median": float(np.median(latencies)),
             "p95": float(np.percentile(latencies, 95)),
             "runs": len(latencies),
+            "threads": thread_report,
             "note": "AetherDetector.detect() full E2E (preprocess + ORT + decode)",
         },
         "onnx_size_mb": model_size_mb,
     }
+
+
+THREADS = 4
 
 
 def main() -> None:
@@ -146,8 +174,8 @@ def main() -> None:
     lens_dir = Path(args.uilens)
     manifest = json.loads((lens_dir / "lens.json").read_text())
 
-    uilens_res = evaluate_lens(lens_dir, dataset, split=args.split, threads=4)
-    uilens_res["py_e2e_latency_ms"] = measure_uilens_py_e2e(lens_dir, dataset, manifest, split=args.split, threads=4)
+    uilens_res = evaluate_lens(lens_dir, dataset, split=args.split, threads=THREADS)
+    uilens_res["py_e2e_latency_ms"] = measure_uilens_py_e2e(lens_dir, dataset, manifest, split=args.split, threads=THREADS)
     results = {
         "dataset": str(dataset),
         "split": args.split,
@@ -158,7 +186,7 @@ def main() -> None:
     had_error = False
     for m in args.models:
         try:
-            res = evaluate_aether_model(m, dataset, manifest, split=args.split)
+            res = evaluate_aether_model(m, dataset, manifest, split=args.split, threads=THREADS)
             results["baselines"].append(res)
         except Exception as exc:
             had_error = True
