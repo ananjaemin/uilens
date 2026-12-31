@@ -1,6 +1,10 @@
 import { writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { chromium } from "playwright";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { scrollPage, withBrowser } from "../browser.js";
 import { captureRoutes } from "../capture-routes.js";
 import { groupsOf, readFrames, splitsByGroup, startWebApp, tempDir, type WebApp } from "./web-app.js";
 
@@ -110,5 +114,134 @@ describe.concurrent("captureRoutes", () => {
     await expect(captureRoutes({ out, storybook: `${app.url}/none` })).rejects.toThrow(/No Storybook index at .*\/none\/ \(.*index\.json: HTTP 404\)/);
     await expect(captureRoutes({ out, storybook: `${app.url}/broken/index.html`, log })).rejects.toThrow(/No frames were captured/);
     expect(messages).toEqual(["Left out x--y: the story failed to render"]);
+  });
+});
+
+// These count the open pages of a run through a spy on Playwright, so they run one by one.
+describe("captureRoutes prefetching", () => {
+  const listen = async (server: Server) => {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+  const close = (server: Server) => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  });
+  /** `/slow/300` answers after 300 ms, `/poll` never goes idle, and `/hangup` drops the connection. */
+  const server = createServer((request, response) => {
+    const path = new URL(request.url!, "http://localhost").pathname;
+    if (path === "/hangup") return void request.socket.destroy();
+    const body = path === "/away" ? `<script>setInterval(() => location.replace("/away?" + Math.random()), 40)</script>`
+      : path === "/poll" ? `<script>setInterval(() => fetch("/ping?" + Math.random()), 100)</script>`
+      : path === "/bad-role" ? `<script>window.__UILENS_CANVAS_GT__ = () => ({ screen_states: [], elements: [{ bbox: [1, 2, 30, 40], role: "node_1", states: [], text: "" }] });</script>` : "";
+    setTimeout(() => {
+      response.writeHead(path === "/500" ? 500 : 200, { "content-type": "text/html" });
+      response.end(`<!doctype html><meta name="viewport" content="width=device-width">
+        <style>@media (prefers-color-scheme:dark){body{background:#111}}</style><h1>${path}</h1><button>Go</button>${body}`);
+    }, Number(/^\/slow\/(\d+)/.exec(path)?.[1] ?? 0));
+  });
+  let url: string;
+  let contexts: { opened: number; live: number; peak: number };
+
+  beforeAll(async () => void (url = await listen(server)));
+  afterAll(() => close(server));
+  beforeEach(() => {
+    const counts = (contexts = { opened: 0, live: 0, peak: 0 });
+    const launch = chromium.launch.bind(chromium);
+    vi.spyOn(chromium, "launch").mockImplementation(async (options) => {
+      const browser = await launch(options);
+      const close = browser.close.bind(browser);
+      // Closing the browser would close leaked contexts too, so look just before.
+      browser.close = async (reason) => {
+        counts.live = browser.contexts().length;
+        await close(reason);
+      };
+      browser.on("context", () => {
+        counts.opened++;
+        counts.peak = Math.max(counts.peak, browser.contexts().length);
+      });
+      return browser;
+    });
+  });
+  afterEach(() => void vi.restoreAllMocks());
+
+  it("keeps the order of a run without prefetching when pages load out of order", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    // The first page is the slowest to answer, and the second round waits behind the one that never goes idle.
+    await captureRoutes({ out, url, routes: ["/slow/900", "/slow/300", "/a", "/b", "/poll"], count: 9, log });
+    const frames = await readFrames(out);
+    expect(messages).toEqual([]);
+    expect(frames.map(({ id, width, meta }) => `${id} ${meta!.screenGroup} ${width}`)).toEqual([
+      "routes_00000 /slow/900 1280", "routes_00001 /slow/300 1024", "routes_00002 /a 390", "routes_00003 /b 1280", "routes_00004 /poll 1024",
+      "routes_00005 /slow/900 1024", "routes_00006 /slow/300 390", "routes_00007 /a 1280", "routes_00008 /b 1024",
+    ]);
+    // One page per frame: nothing was loaded in vain near the end.
+    expect(contexts).toEqual({ opened: 9, live: 0, peak: 4 });
+  });
+
+  it("opens a target alone until it gave a frame", async ({ expect, onTestFinished }) => {
+    const { dir, out } = await setUp();
+    onTestFinished(dir.remove);
+    const openAtRequest: number[] = [];
+    const watch = ({ url: path }: { url?: string }) => void (path === "/slow/301" && openAtRequest.push(contexts.opened));
+    server.on("request", watch);
+    onTestFinished(() => void server.off("request", watch));
+    const summary = await captureRoutes({ out, url, routes: ["/slow/301"] });
+    expect(openAtRequest).toHaveLength(6);
+    expect(openAtRequest[0]).toBe(1);
+    expect(summary.frames).toBe(6);
+    expect(contexts).toEqual({ opened: 6, live: 0, peak: 4 });
+  });
+
+  it("opens every broken or redirecting route once and reports them in order", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    const gone = createServer();
+    const refused = await listen(gone);
+    await close(gone);
+    await captureRoutes({ out, url, routes: ["/away", "/500", `${refused}/`, "/hangup", "/a"], log });
+    expect(messages).toEqual([
+      "Left out /away: it navigated away during the capture",
+      expect.stringMatching(/^Left out \/500: .*HTTP 500/),
+      expect.stringMatching(/^Left out http.*ERR_CONNECTION_REFUSED/),
+      expect.stringMatching(/^Left out \/hangup: .*ERR_EMPTY_RESPONSE/),
+    ]);
+    expect((await readFrames(out)).map(({ meta }) => meta!.screenGroup)).toEqual(Array(6).fill("/a"));
+    expect(contexts).toMatchObject({ opened: 4 + 6, live: 0 });
+    expect(contexts.peak).toBeLessThanOrEqual(4);
+  });
+
+  it("closes pages that are still loading when the run fails", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    const started = performance.now();
+    await expect(captureRoutes({ out, url, routes: ["/bad-role", "/slow/20000", "/slow/20001", "/hangup"], log })).rejects.toThrow(/unknown role "node_1"/);
+    expect(performance.now() - started).toBeLessThan(15_000);
+    // The dropped connection comes after the failure in capture order, so it is not reported.
+    expect(messages).toEqual([]);
+    expect(contexts).toEqual({ opened: 4, live: 0, peak: 4 });
+  });
+
+  it("waits for a repaint only after a scroll that moved the page", async ({ expect }) => {
+    await withBrowser(async (browser) => {
+      const page = await browser.newPage();
+      const wait = vi.spyOn(page, "waitForTimeout");
+      await page.setContent("<p>Short</p>");
+      await scrollPage(page, 0);
+      await scrollPage(page, 300);
+      expect(wait).not.toHaveBeenCalled();
+
+      await page.setContent(`<div style="height:5000px"></div>`);
+      await scrollPage(page, 0);
+      expect(wait).not.toHaveBeenCalled();
+      await scrollPage(page, 300);
+      expect(wait.mock.calls).toEqual([[150]]);
+      expect(await page.evaluate(() => scrollY)).toBe(300);
+      await scrollPage(page, 300);
+      expect(wait).toHaveBeenCalledTimes(1);
+      await scrollPage(page, 0);
+      expect(wait).toHaveBeenCalledTimes(2);
+    });
   });
 });
