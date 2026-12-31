@@ -1,6 +1,6 @@
 {
   "name": "uilens-monorepo",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Compile your app's UI into a ~5MB local CPU-first ONNX perception lens for automated QA and MCP agents.",
   "license": "Apache-2.0",

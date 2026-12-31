@@ -7,6 +7,7 @@ import math
 import random
 from collections import defaultdict
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,27 @@ def load_image(root: str | Path, rec: dict[str, Any]) -> Image.Image:
             f"{rec['image']} is {img.size}, record says {rec['width']}x{rec['height']}"
         )
     return img
+
+
+def check_images(root: str | Path, records: list[dict[str, Any]]) -> None:
+    """Reject missing, corrupt or wrongly sized images without decoding any pixels."""
+
+    def problem(rec: dict[str, Any]) -> str | None:
+        try:
+            with Image.open(Path(root) / rec["image"]) as img:
+                size = img.size
+                img.verify()  # PNG checksums also reveal truncated files
+        except Exception as error:  # Pillow plugins raise many types, SyntaxError included
+            return f"{rec['image']}: {type(error).__name__}: {error}"
+        if size != (rec["width"], rec["height"]):
+            return f"{rec['image']} is {size}, record says {rec['width']}x{rec['height']}"
+        return None
+
+    with ThreadPoolExecutor(8) as pool:
+        problems = [p for p in pool.map(problem, records) if p]
+    if problems:
+        shown = "\n  ".join(problems[:5])
+        raise ValueError(f"{len(problems)} unusable image(s) in {root}, first ones:\n  {shown}")
 
 
 def gaussian_radius(w: float, h: float, min_overlap: float = 0.7) -> int:

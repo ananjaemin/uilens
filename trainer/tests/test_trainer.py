@@ -3,8 +3,10 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import random
 from functools import partial
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -17,6 +19,7 @@ from PIL import Image
 from synth import draw_frame, write_dataset
 
 from uilens_trainer import dataset as dataset_module
+from uilens_trainer import export_onnx as export_module
 from uilens_trainer import quantize as quantize_module
 from uilens_trainer import train as train_module
 from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rare_state_augment
@@ -39,7 +42,7 @@ from uilens_trainer.preprocess import (
     unmap_box,
 )
 from uilens_trainer.presets import ELEM_STATES, SCREEN_STATES, WEBAPP_ROLES, build_manifest
-from uilens_trainer.quantize import quantize_onnx_model
+from uilens_trainer.quantize import _stratified_sample, quantize_onnx_model
 from uilens_trainer.train import ValidationBatches, build_parser, lr_at, train, validate
 
 MANIFEST = build_manifest("test", WEBAPP_ROLES)
@@ -176,6 +179,41 @@ def test_onnx_dynamic_axes_and_parity(net, tmp_path):
     assert max(check_parity(net, path).values()) < 1e-4
 
 
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_parity_check_rejects_non_finite_outputs(net, tmp_path, monkeypatch, bad):
+    path = tmp_path / "model.onnx"
+    export_onnx(net, path)
+
+    def broken(session, tensor):
+        outputs = {k: v.copy() for k, v in run_session(session, tensor).items()}
+        outputs["reg"].flat[3] = bad
+        return outputs
+
+    monkeypatch.setattr(export_module, "run_session", broken)
+    with pytest.raises(RuntimeError, match="non-finite values in the exported output 'reg'"):
+        check_parity(net, path)
+
+
+def test_calibration_sample_covers_minority_buckets():
+    def rec(width, height, states=()):
+        return {"width": width, "height": height, "screen_states": list(states)}
+
+    records = [rec(1280, 720) for _ in range(200)]
+    records += [rec(768, 1024) for _ in range(10)]
+    records += [rec(1280, 720, ["toast_visible", "modal_dimmed"]), {"width": 390, "height": 844}]
+    records += [rec(1280, 720, ["modal_dimmed", "toast_visible"])]  # same bucket in any order
+
+    sample = _stratified_sample(records, 24)
+    assert len(sample) == len({id(r) for r in sample}) == 24
+    # 2 + 1 frames exhaust the small buckets, and the other two share the remaining 21.
+    assert sum(r["width"] == 768 for r in sample) == 10
+    assert sum(r["width"] == 390 for r in sample) == 1
+    assert sum(bool(r.get("screen_states")) for r in sample) == 2
+    assert _stratified_sample(records, 24) == sample
+    assert len(_stratified_sample(records, 1000)) == len(records)
+    assert _stratified_sample(records, 1) == [records[0]]
+
+
 def test_export_lens_int8(net, tmp_path):
     root = write_dataset(tmp_path / "data", {"train": 2, "val": 5})
     source, out = tmp_path / "source", tmp_path / "lens"
@@ -201,9 +239,23 @@ def test_export_lens_int8(net, tmp_path):
     assert {"/net/lateral.0/lateral.0.0/Conv", "/net/hm/hm.1/Conv"} <= set(excluded)
     assert all(not n.startswith(("/net/backbone/", "/net/screen_state/")) for n in excluded)
     assert (out / "parity_fixture.json").is_file()
-    assert json.loads((out / "lens.json").read_text()) == build_manifest(
-        "mixed-int8", WEBAPP_ROLES, max_side=256
-    )
+    assert json.loads((out / "lens.json").read_text()) == {
+        **build_manifest("mixed-int8", WEBAPP_ROLES, max_side=256),
+        "quantization": {"mode": "int8", "level": "balanced", "calibrationFrames": 3},
+    }
+    validation = report["validation"]
+    assert (validation["split"], validation["frames"]) == ("val", 5)
+    assert set(validation["max_abs_diff"]) == set(OUTPUT_NAMES)
+    assert all(np.isfinite(v) for v in validation["max_abs_diff"].values())
+    assert max(validation["max_abs_diff"].values()) > 0
+    for precision in ("fp32", "int8"):
+        assert set(validation[precision]) == {
+            "control_f1", "precision", "recall", "role_accuracy",
+            "screen_state_f1", "screen_state_accuracy",
+        }
+        assert 0 <= validation[precision]["screen_state_accuracy"] <= 1
+    saved = json.loads((out / "metrics.json").read_text())["quantization"]
+    assert (saved["mode"], saved["validation"]) == ("int8", validation)
 
     path = out / "model.onnx"
     model = onnx.load(path)
@@ -222,7 +274,8 @@ def test_export_lens_int8(net, tmp_path):
         assert output["hm"].shape == (1, len(WEBAPP_ROLES), h // 4, w // 4)
         assert all(v.dtype == np.float32 and np.isfinite(v).all() for v in output.values())
     assert set(p.name for p in source.iterdir()) == {"best.pt"}
-    assert set(p.name for p in out.iterdir()) == {"model.onnx", "lens.json", "parity_fixture.json"}
+    lens_files = {"model.onnx", "lens.json", "parity_fixture.json", "metrics.json"}
+    assert set(p.name for p in out.iterdir()) == lens_files
 
     fp32 = source / "model.onnx"
     export_onnx(net, fp32)
@@ -230,22 +283,43 @@ def test_export_lens_int8(net, tmp_path):
                                   calib_samples=2, max_side=128)
     sensitive = accurate["sensitive_backbone_convs"]
     assert len(set(sensitive)) == 5 and all(n.startswith("/net/backbone/") for n in sensitive)
-    assert set(accurate["excluded_nodes"]) == set(excluded) | set(sensitive)
+    # `accurate` also protects the screen-state head, which `balanced` quantizes.
+    screen_nodes = {n.name for n in onnx.load(fp32).graph.node if "/screen_state/" in n.name}
+    assert {f"/net/screen_state/screen_state.{i}/Gemm" for i in (0, 2)} <= screen_nodes
+    assert set(accurate["excluded_nodes"]) == set(excluded) | set(sensitive) | screen_nodes
+    for file, dtype in (("model", "INT8"), ("accurate", "FLOAT")):
+        graph = onnx.load(out / f"{file}.onnx").graph
+        types = {item.name: item.data_type for item in graph.initializer}
+        # A quantized weight reaches the node through a DequantizeLinear.
+        sources = {o: n.input[0] for n in graph.node if n.input for o in n.output}
+        gemms = [n for n in graph.node if n.op_type == "Gemm"]
+        assert len(gemms) == 2
+        for gemm in gemms:
+            weight = gemm.input[1]
+            weight = weight if weight in types else sources[weight]
+            assert types[weight] == getattr(onnx.TensorProto, dtype)
+    # Without a manifest there is nothing to decode with, so only the differences are reported.
+    assert set(accurate["validation"]) == {"split", "frames", "max_abs_diff"}
     assert accurate["onnx_size_mb"] < accurate["fp32_size_mb"]
     assert set(p.name for p in source.iterdir()) == {"best.pt", "model.onnx"}
-    assert set(p.name for p in out.iterdir()) == {
-        "model.onnx", "lens.json", "parity_fixture.json", "accurate.onnx",
-    }
+    assert set(p.name for p in out.iterdir()) == lens_files | {"accurate.onnx"}
+
+    # Going back to FP32 must not leave INT8 metadata behind.
+    export_lens(checkpoint, out)
+    assert "quantization" not in json.loads((out / "lens.json").read_text())
+    assert "quantization" not in json.loads((out / "metrics.json").read_text())
 
 
-def test_calibration_skips_excluded_tensors_and_keeps_ranges(net, tmp_path):
+@pytest.mark.parametrize("level", quantize_module.QUANTIZE_LEVELS)
+def test_calibration_skips_excluded_tensors_and_keeps_ranges(net, tmp_path, level):
     export_onnx(net, tmp_path / "raw.onnx")
     model = tmp_path / "prepared.onnx"
     quant_pre_process(
         tmp_path / "raw.onnx", model, skip_optimization=True, skip_symbolic_shape=True
     )
     nodes = onnx.load(model).graph.node
-    excluded = [n.name for n in nodes if not n.name.startswith(quantize_module.QUANTIZED_PREFIXES)]
+    prefixes = quantize_module.QUANTIZED_PREFIXES[level]
+    excluded = [n.name for n in nodes if not n.name.startswith(prefixes)]
     rng = np.random.default_rng(0)
     frames = [rng.standard_normal((1, 3, h, w), np.float32) for h, w in ((64, 96), (96, 64))]
 
@@ -309,6 +383,100 @@ def test_int8_rejects_bad_input_and_leaves_nothing_behind(net, tmp_path, problem
     if problem == "empty split":
         assert "is empty" in str(error.value)
     assert not out.exists() or not list(out.iterdir())
+
+
+def lens_checkpoint(net, path):
+    torch.save({
+        "model": net.state_dict(),
+        "config": {
+            "name": "atomic", "roles": WEBAPP_ROLES, "max_side": 128, "fpn_channels": 64,
+            "elem_states": ELEM_STATES, "screen_states": SCREEN_STATES,
+        },
+    }, path)
+    return path
+
+
+def fail_export_at(monkeypatch, step):
+    """Make one export step raise. The ``replace`` steps fail when that file is committed."""
+    def fail(*args, **kwargs):
+        raise OSError(f"injected: {step}")
+
+    if step == "parity":
+        monkeypatch.setattr(export_module, "check_parity", fail)
+    elif step == "int8 validation":
+        monkeypatch.setattr(quantize_module, "_compare_models", fail)
+    elif step == "parity fixture":
+        monkeypatch.setattr(export_module, "write_parity_fixture", fail)
+    elif step == "metrics":
+        monkeypatch.setattr(export_module, "record_quantization", fail)
+    elif step == "manifest write":
+        write_text = Path.write_text
+
+        def partial_write(path, text, *args, **kwargs):
+            if path.name == "lens.json":
+                write_text(path, text[:10])
+                fail()
+            return write_text(path, text, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", partial_write)
+    else:
+        replace, name = os.replace, step.removeprefix("replace ")
+
+        def replace_or_fail(source, target):
+            if Path(source).name == name and Path(target).parent.name == "lens":
+                fail()
+            replace(source, target)
+
+        monkeypatch.setattr(export_module.os, "replace", replace_or_fail)
+
+
+EXPORT_FAILURES = [
+    (mode, step, existing)
+    for mode in ("fp32", "int8")
+    for step in (
+        "parity", "int8 validation", "manifest write", "parity fixture", "metrics",
+        "replace model.onnx", "replace lens.json", "replace parity_fixture.json",
+        "replace metrics.json",
+    )
+    for existing in (True, False)
+    if (mode, step) != ("fp32", "int8 validation")
+    # A new FP32 lens has no metrics.json to replace.
+    and (mode, step, existing) != ("fp32", "replace metrics.json", False)
+]
+
+
+@pytest.mark.parametrize(("mode", "step", "existing"), EXPORT_FAILURES)
+def test_failed_export_leaves_the_lens_unchanged(net, tmp_path, monkeypatch, mode, step, existing):
+    root = write_dataset(tmp_path / "data", {"train": 1, "val": 1})
+    checkpoint, out = lens_checkpoint(net, tmp_path / "best.pt"), tmp_path / "lens"
+    before = {}
+    if existing:
+        before = {
+            "model.onnx": b"old model", "lens.json": b"old manifest",
+            "parity_fixture.json": b"old fixture",
+            "metrics.json": b'{"score": 1, "quantization": {"mode": "old"}}',
+        }
+    out.mkdir()
+    for name, data in before.items():
+        (out / name).write_bytes(data)
+
+    fail_export_at(monkeypatch, step)
+    with pytest.raises(OSError, match=f"injected: {step}"):
+        export_lens(checkpoint, out, parity_image=root / "images/val_0000.png", quantize=mode,
+                    calib_dataset=root, calib_samples=1)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
+def test_failed_int8_validation_keeps_the_existing_model(net, tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 1})
+    model = tmp_path / "lens" / "model.onnx"
+    model.parent.mkdir()
+    export_onnx(net, model)
+    before = model.read_bytes()
+    fail_export_at(monkeypatch, "int8 validation")
+    with pytest.raises(OSError, match="injected"):
+        quantize_onnx_model(model, model, root, calib_samples=1, max_side=128)  # in place
+    assert {p.name: p.read_bytes() for p in model.parent.iterdir()} == {"model.onnx": before}
 
 
 # --- targets and decoding ----------------------------------------------------------------------
@@ -381,6 +549,71 @@ def test_decode_nms_threshold_and_top_k():
     assert [d["role"] for d in found] == ["button", "link"]
     assert found[0]["bbox"] == [24, 24, 56, 56]
     assert len(decode(out, spec, manifest, max_detections=1)["elements"]) == 1
+
+
+@pytest.mark.parametrize(("size", "axis", "edge"), [((1280, 720), 1, 90), ((390, 844), 0, 74)])
+def test_decode_drops_centers_in_the_padding(size, axis, edge):
+    # The content ends at 360 of 384 px, or at 296 of 320 px: the first padding cell is `edge`.
+    spec = compute_dynamic_canvas(*size)
+    assert (spec.resized_w, spec.resized_h)[axis] == edge * 4
+
+    def found(cell, reg):
+        out = blank_outputs(spec.canvas_h // 4, spec.canvas_w // 4)
+        gx, gy = (cell, 20) if axis == 0 else (20, cell)
+        out["hm"][0, 0, gy, gx] = 0.9
+        out["wh"][0, :, gy, gx] = 12  # reaches the image from either side of the edge
+        out["reg"][0, axis, gy, gx] = reg
+        return decode(out, spec, MANIFEST)["elements"]
+
+    [inside] = found(edge - 1, 0.99)
+    assert inside["bbox"][axis + 2] == size[axis]  # clamped to the image
+    assert found(edge, 0.0) == found(edge - 1, 1.0) == found(edge + 1, 0.5) == []
+    assert len(found(0, 0.0)) == 1
+    assert found(0, -0.01) == []
+
+
+@pytest.mark.parametrize(("key", "channel", "bad"), [
+    ("wh", 0, 0.0), ("wh", 1, -3.0), ("wh", 0, np.nan), ("wh", 1, np.inf),
+    ("reg", 0, np.nan), ("reg", 1, np.inf), ("elem_state", 3, np.nan), ("elem_state", 0, np.inf),
+    ("hm", 0, np.nan), ("hm", 0, np.inf),
+])
+def test_decode_skips_only_the_invalid_candidate(key, channel, bad):
+    spec = compute_dynamic_canvas(640, 640)
+    out = blank_outputs(spec.canvas_h // 4, spec.canvas_w // 4)
+    out["hm"][0, 0, 10, 10] = 0.9
+    # The neighbor is no valid peak while the first candidate is, unless its own score is NaN.
+    out["hm"][0, 0, 10, 11] = 0.8
+    out["hm"][0, 1, 60, 60] = 0.7
+    out["wh"][0] = 8
+    roles = [WEBAPP_ROLES[0], WEBAPP_ROLES[1]]
+    assert [d["role"] for d in decode(out, spec, MANIFEST)["elements"]] == roles
+    out[key][0, channel, 10, 10] = bad
+    found = decode(out, spec, MANIFEST)["elements"]
+    if key == "hm" and np.isnan(bad):
+        assert [(d["role"], round(d["score"], 2)) for d in found] == [(roles[0], 0.8), (roles[1], 0.7)]
+    else:
+        assert [d["role"] for d in found] == roles[1:]
+
+
+def test_decode_center_stays_on_a_clickable_pixel():
+    spec = compute_dynamic_canvas(1280, 720)
+    out = blank_outputs(spec.canvas_h // 4, spec.canvas_w // 4)
+    # A sliver at the bottom right corner of the image, and a control well inside it.
+    out["hm"][0, 0, 89, 159] = out["hm"][0, 0, 20, 20] = 0.9
+    out["reg"][0, :, 89, 159] = 0.99
+    out["wh"][0, :, 89, 159] = 0.1
+    inner, corner = decode(out, spec, MANIFEST)["elements"]
+    assert inner["center"] == [160, 160]
+    assert corner["bbox"][2:] == [1280, 720]
+    assert corner["bbox"][0] > 1279 and corner["bbox"][1] > 719
+    assert corner["center"] == [1279, 719]
+
+
+def test_decode_ignores_non_finite_screen_states():
+    spec = compute_dynamic_canvas(640, 640)
+    out = blank_outputs(spec.canvas_h // 4, spec.canvas_w // 4)
+    out["screen_state"][0, :3] = np.nan, np.inf, 0.9
+    assert decode(out, spec, MANIFEST)["screen_states"] == [SCREEN_STATES[2]]
 
 
 def test_modal_does_not_suppress_its_own_controls():
@@ -835,13 +1068,105 @@ def test_train_resume_export_eval_end_to_end(tmp_path, monkeypatch):
 
     # Same-dir resume preserves a better existing best.pt when resumed steps score lower.
     previous_best = resume.read_bytes()
-    scores = iter([0.95, 0.50])
+    scores = iter([0.95, 0.60, 0.50])  # existing best.pt, resumed last.pt, new step
     monkeypatch.setattr(train_module, "selection_score", lambda _: next(scores))
     preserved = run("--steps", start + 5, "--resume", out / "last.pt", *sub_lens)
     assert preserved["best_score"] == pytest.approx(0.95)
     assert preserved["exported_checkpoint"] == "best.pt"
+    assert preserved["resume_baseline"] == {"step": start + 4, "score": 0.60}
     assert resume.read_bytes() == previous_best
     assert preserved["adapt_schedule"] == "global" and preserved["reset_optimizer"] is False
     assert local_lrs[4:] == [(start + 4, start + 5, lr_at(start + 4, start + 5, preserved["lr"]))]
     last_optimizer = torch.load(out / "last.pt", map_location="cpu", weights_only=True)["optimizer"]
     assert {state["step"].item() for state in last_optimizer["state"].values()} == {5}
+
+
+def small_run(root, out, *extra):
+    argv = ["--dataset", root, "--out", out, "--batch-size", 2, "--max-side", 128]
+    argv += ["--device", "cpu", "--workers", 0, "--no-pretrained", *extra]
+    return train(build_parser().parse_args([str(a) for a in argv]))
+
+
+def test_resume_keeps_the_better_baseline_and_the_cli_metadata(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    first, fresh = tmp_path / "first", tmp_path / "fresh"
+    small_run(root, first, "--steps", 1, "--name", "old", "--sub-lens", "embedded_canvas=../old")
+    resumed = torch.load(first / "last.pt", map_location="cpu", weights_only=True)
+
+    def exported(out):
+        manifest = json.loads((out / "lens.json").read_text())
+        return manifest["name"], [rule["lensDir"] for rule in manifest["subLenses"]]
+
+    def stored(out):
+        return torch.load(out / "best.pt", map_location="cpu", weights_only=True)
+
+    def assert_resumed_weights(checkpoint):
+        assert checkpoint["step"] == 1
+        for name, value in resumed["model"].items():
+            assert torch.equal(value, checkpoint["model"][name]), name
+
+    # A fresh --out has no best.pt, so the starting checkpoint itself is the one to beat.
+    scores = iter([0.9, 0.2])
+    monkeypatch.setattr(train_module, "selection_score", lambda _: next(scores))
+    report = small_run(root, fresh, "--steps", 2, "--resume", first / "last.pt",
+                       "--name", "new", "--sub-lens", "embedded_canvas=../new")
+    assert report["resume_baseline"] == {"step": 1, "score": 0.9}
+    assert (report["best_score"], report["exported_step"]) == (0.9, 1)
+    assert_resumed_weights(stored(fresh))
+    assert torch.load(fresh / "last.pt", weights_only=True)["step"] == 2
+    assert exported(fresh) == ("new", ["../new"])
+
+    # An existing best.pt wins. It takes the new metadata too, as later exports read it from there.
+    scores = iter([0.9, 0.3, 0.2])
+    report = small_run(root, fresh, "--steps", 3, "--resume", fresh / "last.pt",
+                       "--name", "newer", "--sub-lens", "embedded_canvas=../newer")
+    assert (report["best_score"], report["exported_step"]) == (0.9, 1)
+    assert_resumed_weights(stored(fresh))
+    assert exported(fresh) == ("newer", ["../newer"])
+    export_lens(fresh / "best.pt", tmp_path / "again")
+    assert exported(tmp_path / "again") == ("newer", ["../newer"])
+
+    # A better new step still wins, and metadata left off the command line carries over.
+    scores = iter([0.1, 0.2, 0.8])
+    report = small_run(root, fresh, "--steps", 4, "--resume", fresh / "last.pt")
+    assert (report["best_score"], report["exported_step"]) == (0.8, 4)
+    assert exported(fresh) == ("newer", ["../newer"])
+
+
+@pytest.mark.parametrize("option", [
+    ("--steps", "0"), ("--batch-size", "-1"), ("--lr", "0"), ("--lr", "nan"),
+    ("--eval-every", "0"), ("--eval-limit", "0"), ("--max-side", "0"),
+])
+def test_preflight_rejects_non_positive_numbers(tmp_path, capsys, option):
+    out = tmp_path / "lens"
+    with pytest.raises(SystemExit) as error:
+        train_module.main(["--dataset", "missing", "--out", str(out), "--device", "cpu", *option])
+    assert error.value.code == 2
+    assert f"{option[0]} must be positive" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("device", "module"), [
+    ("cuda", torch.cuda), ("mps", torch.backends.mps),
+])
+def test_preflight_rejects_unavailable_devices(tmp_path, monkeypatch, device, module):
+    monkeypatch.setattr(module, "is_available", lambda: False)
+    with pytest.raises(ValueError, match=f"--device {device} is not available"):
+        small_run("missing", tmp_path / "lens", "--device", device)
+
+
+@pytest.mark.parametrize("split", ["train", "val"])
+@pytest.mark.parametrize("damage", ["missing", "truncated", "resized"])
+def test_preflight_rejects_unusable_images(tmp_path, monkeypatch, split, damage):
+    root = write_dataset(tmp_path / "data", {"train": 1, "val": 1})
+    image = root / f"images/{split}_0000.png"
+    if damage == "missing":
+        image.unlink()
+    elif damage == "truncated":
+        image.write_bytes(image.read_bytes()[:-200])
+    else:
+        Image.new("RGB", (10, 10)).save(image)
+    monkeypatch.setattr(train_module, "UiLensNet", None)  # must fail before building the model
+    with pytest.raises(ValueError, match=rf"1 unusable image.*\n  images/{split}_0000.png"):
+        small_run(root, tmp_path / "lens", "--steps", 1)
+    assert not (tmp_path / "lens").exists()

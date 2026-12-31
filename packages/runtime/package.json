@@ -1,6 +1,6 @@
 {
   "name": "@uilens/runtime",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "CPU-first ONNX runtime and CLI for uilens UI perception lenses.",
   "license": "Apache-2.0",
   "repository": {

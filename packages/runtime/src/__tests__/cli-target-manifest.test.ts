@@ -10,7 +10,7 @@ import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parseManifest } from '../manifest.js';
 import { selectTarget, targetFallbackReasons, type TargetQuery } from '../target.js';
-import type { DetectedElement, ObserveOptions } from '../types.js';
+import type { DetectedElement, ObserveOptions, TruncatedCandidate } from '../types.js';
 import { TINY_LENS_MANIFEST, TINY_LENS_ONNX_BASE64 } from './tiny-lens.js';
 
 const src = fileURLToPath(new URL('..', import.meta.url));
@@ -128,6 +128,7 @@ describe('cli', () => {
       [['observe', red, '--lens', lens, '--batch'], '--batch reads image paths from stdin only'],
       [['bench', red, blue, '--lens', lens], 'Expected exactly one image path'],
       [['bench', '--batch', '--lens', lens], '--batch and --skip-identical only work with observe'],
+      [['observe', '--batch', '--lens', lens, '--roi', '9,0,1,9'], '--roi must be x1,y1,x2,y2 with x1 < x2 and y1 < y2'],
       [['observe', red, '--lens', lens, '--threads', '0'], '--threads must be an integer of at least 1'],
     ];
     await Promise.all(
@@ -156,6 +157,34 @@ describe('cli', () => {
       expect(lines.map(({ imagePath }) => imagePath)).toEqual([red, blue]);
       expect(lines.map(detections)).toEqual(expected);
     }
+  });
+
+  it('applies --roi and --target-role to every image', async () => {
+    const spots = path.join(work, 'spots.png');
+    const spot = await sharp(red).resize(4, 4).png().toBuffer();
+    await sharp({ create: { width: 640, height: 320, channels: 3, background: '#000' } })
+      .composite([{ input: spot, left: 200, top: 100 }, { input: spot, left: 400, top: 200 }])
+      .png()
+      .toFile(spots);
+    const roi = ['--roi', '160,80,320,160'];
+    const args = ['--lens', lens, '--target-role', 'button', ...roi];
+    const empty = path.join(work, 'empty.png');
+    await sharp(blue).resize(640, 320).png().toFile(empty);
+    const [json, compact, single, bench] = await Promise.all([
+      run(['observe', '--batch', ...args, '--format', 'json'], `${spots}\n${empty}`),
+      run(['observe', spots, empty, ...args]),
+      run(['observe', spots, ...args, '--format', 'json']),
+      run(['bench', spots, '--lens', lens, ...roi, '--runs', '1', '--warmup', '0']),
+    ]);
+    const [first, second] = ndjson(json.stdout);
+    expect(first.targetSelection).toMatchObject({ confident: true, element: { center: [202, 102] } });
+    expect(second.targetSelection).toEqual({ element: null, confident: false, reason: 'missing_role:button' });
+    expect(first.targetSelection).toEqual(JSON.parse(single.stdout).targetSelection);
+
+    const blocks = compact.stdout.split('\n\n');
+    expect(blocks[0]).toMatch(/\ntarget: e1 button @\(202,102\) \d\.\d\d$/);
+    expect(blocks[1]).toMatch(/\ntarget: none \(missing_role:button\)$/);
+    expect([json, compact, single, bench].map(({ code }) => code)).toEqual([0, 0, 0, 0]);
   });
 
   it('reports a failed image in its place and goes on', async () => {
@@ -235,7 +264,7 @@ function mulberry32(seed: number): () => number {
 
 describe('target checks match their plain definition', () => {
   // Slow but obvious: every requirement scans all elements.
-  function plainReasons(elements: DetectedElement[], opts: ObserveOptions): string[] {
+  function plainReasons(elements: DetectedElement[], opts: ObserveOptions, cutOff: TruncatedCandidate[]): string[] {
     const minScore = opts.minTargetScore ?? opts.fallbackThreshold ?? 0.5;
     const confident = elements.filter((el) => el.score >= minScore);
     const count = (role: string) => confident.filter((el) => el.role === role).length;
@@ -245,22 +274,28 @@ describe('target checks match their plain definition', () => {
         ...(opts.requiredStates ?? [])
           .filter((s) => !confident.some((el) => el.states.includes(s)))
           .map((s) => `missing_state:${s}`),
-        ...(opts.uniqueRoles ?? []).filter((r) => count(r) > 1).map((r) => `ambiguous_role:${r}`),
+        ...(opts.uniqueRoles ?? []).flatMap((r) => {
+          if (count(r) > 1) return [`ambiguous_role:${r}`];
+          return cutOff.some((el) => el.role === r && el.score >= minScore) ? [`truncated_role:${r}`] : [];
+        }),
       ]),
     ];
   }
 
-  function plainSelect(elements: DetectedElement[], query: TargetQuery) {
+  function plainSelect(elements: DetectedElement[], query: TargetQuery, cutOff: TruncatedCandidate[]) {
     const { role, state, minScore = 0.5, allowMultiple = false } = query;
     if (role === undefined && state === undefined) return 'no_criteria';
-    const withRole = elements.filter(
-      (el) => el.score >= minScore && (role === undefined || el.role === role),
-    );
+    const hasRole = (el: TruncatedCandidate) =>
+      el.score >= minScore && (role === undefined || el.role === role);
+    const withRole = elements.filter(hasRole);
     if (role !== undefined && withRole.length === 0) return `missing_role:${role}`;
     const matches = withRole.filter((el) => state === undefined || el.states.includes(state));
     if (matches.length === 0) return `missing_state:${state}`;
     if (matches.length > 1 && !allowMultiple) {
       return role === undefined ? `ambiguous_state:${state}` : `ambiguous_role:${role}`;
+    }
+    if (!allowMultiple && cutOff.some((el) => hasRole(el) && (state === undefined || el.states.includes(state)))) {
+      return role === undefined ? `truncated_state:${state}` : `truncated_role:${role}`;
     }
     return matches.reduce((best, el) => (el.score > best.score ? el : best));
   }
@@ -284,6 +319,11 @@ describe('target checks match their plain definition', () => {
         center: [0, 0],
         score: score(),
       }));
+      const truncated = Array.from({ length: below(3) }, (): TruncatedCandidate => ({
+        role: `r${below(6)}`,
+        states: list('s', 3),
+        score: score(),
+      }));
       const opts: ObserveOptions = {
         requiredRoles: maybe(list('r', 5)),
         requiredStates: maybe(list('s', 5)),
@@ -291,7 +331,8 @@ describe('target checks match their plain definition', () => {
         minTargetScore: maybe(score()),
         fallbackThreshold: maybe(score()),
       };
-      expect(targetFallbackReasons(elements, opts)).toEqual(plainReasons(elements, opts));
+      expect(targetFallbackReasons(elements, opts)).toEqual(plainReasons(elements, opts, []));
+      expect(targetFallbackReasons(elements, opts, truncated)).toEqual(plainReasons(elements, opts, truncated));
 
       const query: TargetQuery = {
         role: maybe(`r${below(6)}`),
@@ -299,8 +340,8 @@ describe('target checks match their plain definition', () => {
         minScore: maybe(score()),
         allowMultiple: maybe(random() < 0.5),
       };
-      const selection = selectTarget({ elements }, query);
-      const expected = plainSelect(elements, query);
+      const selection = selectTarget({ elements, truncated }, query);
+      const expected = plainSelect(elements, query, truncated);
       expect(selection.reason ?? selection.element).toBe(expected);
       expect(selection.confident).toBe(typeof expected !== 'string');
       seen.add(typeof expected === 'string' ? expected.split(':')[0] : 'selected');
@@ -312,6 +353,8 @@ describe('target checks match their plain definition', () => {
       'missing_state',
       'no_criteria',
       'selected',
+      'truncated_role',
+      'truncated_state',
     ]);
   });
 });

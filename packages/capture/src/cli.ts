@@ -2,7 +2,9 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { validateRoles } from "./dataset.js";
 import type { AndroidCaptureOptions, CaptureSummary, IosCaptureOptions, RecordCaptureOptions, RoutesCaptureOptions, Viewport } from "./types.js";
+import { redactUrl } from "./url.js";
 
 type CliOptions = AndroidCaptureOptions & IosCaptureOptions & RoutesCaptureOptions & RecordCaptureOptions;
 
@@ -41,7 +43,8 @@ Options
 
 Generic, routes and record options
   --roles <a,b,c>      Every role the dataset may contain (default: the 12 web roles).
-                       Any other role on a page stops the capture
+                       Any other role on a page stops the capture. Use the same list for
+                       the trainer
   --merge-canvas-hook  On pages that define window.__UILENS_CANVAS_GT__(), keep the
                        labels from the HTML as well as those from the hook
 
@@ -49,6 +52,8 @@ Routes options
   --routes <a,b,c>     Paths below --url, or full URLs, separated by commas
   --routes-file <path> The same, one per line. Blank lines and # comments are skipped
   --storybook <url>    Capture every story in this Storybook
+  --storage-state <path>  Sign in with cookies and local storage that Playwright saved with
+                       context.storageState({ path })
 
 Record options
   --viewport <WxH>     Page size (default 1280x720)
@@ -104,6 +109,7 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       routes: { type: "string" },
       "routes-file": { type: "string" },
       storybook: { type: "string" },
+      "storage-state": { type: "string" },
       viewport: { type: "string" },
       serial: { type: "string" },
       package: { type: "string" },
@@ -127,9 +133,11 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
   if (name !== "android" && (values.serial || values.package)) throw new Error("--serial and --package only apply to android");
   if (name !== "ios" && (values.udid || values.bundle)) throw new Error("--udid and --bundle only apply to ios");
 
-  const roles = list(values.roles);
+  // Not `list`: the trainer refuses empty entries too, so a typo has to show up here already.
+  const roles = values.roles?.split(",").map((role) => role.trim());
   if (!["generic", "routes", "record"].includes(name) && (roles || values["merge-canvas-hook"])) throw new Error("--roles and --merge-canvas-hook only apply to generic, routes and record");
-  if (roles && !roles.length) throw new Error("--roles must list at least one role, such as button,link");
+  if (roles?.some((role) => !role)) throw new Error("--roles must be a comma-separated list of non-empty roles, such as button,link");
+  if (roles) validateRoles(roles);
 
   const routes = list(values.routes);
   const listed = values.routes !== undefined || values["routes-file"] !== undefined;
@@ -139,6 +147,7 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
     if (!listed && !values.storybook) throw new Error("routes needs --routes, --routes-file or --storybook");
     if (routes && !routes.length) throw new Error("--routes must list at least one path, such as /,/settings");
   }
+  if (name !== "routes" && values["storage-state"] !== undefined) throw new Error("--storage-state only applies to routes");
   if (name === "record" && !values.url) throw new Error("record needs --url");
   if (name !== "record" && values.viewport !== undefined) throw new Error("--viewport only applies to record");
   if ((name === "routes" || name === "record") && values["seed-start"] !== undefined) throw new Error(`--seed-start does not apply to ${name}`);
@@ -156,6 +165,7 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
       routes,
       routesFile: values["routes-file"],
       storybook: values.storybook,
+      storageState: values["storage-state"],
       viewport: values.viewport === undefined ? undefined : viewportSize(values.viewport),
       serial: values.serial,
       package: values.package,
@@ -187,7 +197,8 @@ async function main(): Promise<void> {
 // Package managers start the bin through a link. Tests import this file without running it.
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error: unknown) => {
-    console.error(error instanceof Error ? error.message : error);
+    // The last line of defence: an error from anywhere may quote the URL it was given.
+    console.error(redactUrl(error instanceof Error ? error.message : String(error)));
     process.exitCode = 1;
   });
 }

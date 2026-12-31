@@ -1,6 +1,6 @@
 {
   "name": "@uilens/capture",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Playwright capture pipeline that turns web UIs into labelled uilens datasets.",
   "license": "Apache-2.0",
   "repository": {

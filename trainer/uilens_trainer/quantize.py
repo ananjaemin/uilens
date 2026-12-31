@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections import defaultdict
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,17 +23,26 @@ from onnxruntime.quantization.qdq_quantizer import QDQQuantizer
 from onnxruntime.quantization.quant_utils import load_model_with_shape_infer
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
-from .dataset import iter_split_records, load_image
-from .export_onnx import PARITY_SHAPES, make_session, run_session
+from .dataset import iter_split_records, load_image, load_records
+from .decode import decode
+from .export_onnx import PARITY_SHAPES, make_session, max_abs_diff, run_session
+from .metrics import MetricAccumulator
+from .model import OUTPUT_NAMES
 from .preprocess import OUTPUT_STRIDE, preprocess_pil
 from .presets import INPUT_STRIDE
 
 QUANTIZE_LEVELS = ("balanced", "accurate")
 OP_TYPES = ["Conv", "Gemm", "Relu", "Add"]
 BACKBONE_PREFIX = "/net/backbone/"
-QUANTIZED_PREFIXES = (BACKBONE_PREFIX, "/net/screen_state/")
+# Everything outside these scopes stays in FP32. `balanced` keeps the FPN and the detection heads.
+# `accurate` keeps every output head, and also the most sensitive backbone Convs.
+QUANTIZED_PREFIXES = {
+    "balanced": (BACKBONE_PREFIX, "/net/screen_state/"),
+    "accurate": (BACKBONE_PREFIX,),
+}
 SENSITIVITY_FRAMES = 8
 SENSITIVE_CONVS = 5
+VALIDATION_FRAMES = 200
 MAX_WORKERS = 6
 
 
@@ -73,6 +83,30 @@ class _PercentileCalibrater(PercentileCalibrater):
 
 def _sample_indices(length: int, count: int) -> list[int]:
     return np.linspace(0, length - 1, min(length, count), dtype=int).tolist()
+
+
+def _stratified_sample(records: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """Take turns between the (width, height, screen states) buckets until ``count`` is reached.
+
+    Larger buckets go first, so they are the ones covered when there are more buckets than frames.
+    """
+    buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        states = tuple(sorted(rec.get("screen_states") or []))
+        buckets[rec["width"], rec["height"], states].append(rec)
+    groups = sorted(buckets.values(), key=len, reverse=True)
+    quotas = [0] * len(groups)
+    left = min(count, len(records))
+    while left:
+        for i, group in enumerate(groups):
+            if left and quotas[i] < len(group):
+                quotas[i] += 1
+                left -= 1
+    return [
+        group[i]
+        for group, quota in zip(groups, quotas, strict=True)
+        for i in _sample_indices(len(group), quota)
+    ]
 
 
 def _frames(
@@ -157,6 +191,45 @@ def _sensitive_convs(model: Path, convs: list[str], frames: list[np.ndarray]) ->
     return sorted(convs, key=scores.__getitem__, reverse=True)[:SENSITIVE_CONVS]
 
 
+def _accuracy(acc: MetricAccumulator) -> dict[str, Any]:
+    summary = acc.summary()
+    states = summary["screen_states"].values()
+    wrong = sum(s["fp"] + s["fn"] for s in states)
+    keys = ("control_f1", "precision", "recall", "role_accuracy", "screen_state_f1")
+    return {
+        **{key: summary[key] for key in keys},
+        "screen_state_accuracy": 1 - wrong / (acc.images * len(states)),
+    }
+
+
+def _compare_models(
+    fp32: Path,
+    int8: Path,
+    root: Path,
+    records: list[dict[str, Any]],
+    max_side: int,
+    input_stride: int,
+    manifest: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """FP32 vs INT8 on real frames. Accuracy needs labels, so it is skipped without a manifest."""
+    sessions = {"fp32": make_session(fp32), "int8": make_session(int8)}
+    scores = {key: MetricAccumulator(manifest) for key in sessions} if manifest else {}
+    worst = dict.fromkeys(OUTPUT_NAMES, 0.0)
+    for rec in records:
+        tensor, spec = preprocess_pil(load_image(root, rec), max_side, input_stride)
+        outputs = {key: run_session(session, tensor) for key, session in sessions.items()}
+        for name in OUTPUT_NAMES:
+            diff = max_abs_diff(name, outputs["fp32"][name], outputs["int8"][name])
+            worst[name] = max(worst[name], diff)
+        for key, acc in scores.items():
+            acc.add(decode(outputs[key], spec, manifest), rec)
+    return {
+        "frames": len(records),
+        "max_abs_diff": worst,
+        **{key: _accuracy(acc) for key, acc in scores.items()},
+    }
+
+
 def quantize_onnx_model(
     model_path: str | Path,
     output_path: str | Path,
@@ -167,8 +240,13 @@ def quantize_onnx_model(
     level: str = "balanced",
     max_side: int = 640,
     input_stride: int = INPUT_STRIDE,
+    manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Write and validate a mixed-precision QDQ model from a UiLens FP32 export."""
+    """Write a mixed-precision QDQ model and compare it with its UiLens FP32 export.
+
+    The comparison runs on the ``val`` split, or on the calibration frames when there is none.
+    With a ``manifest``, both models are also scored against the ``val`` labels.
+    """
     if level not in QUANTIZE_LEVELS:
         raise ValueError(f"unknown quantization level: {level}")
     if calib_split not in ("train", "val"):
@@ -179,7 +257,15 @@ def quantize_onnx_model(
     records = [rec for _, rec in iter_split_records(root, calib_split)]
     if not records:
         raise ValueError(f"calibration split {calib_split!r} is empty in {root}")
-    records = [records[i] for i in _sample_indices(len(records), calib_samples)]
+    records = _stratified_sample(records, calib_samples)
+    # Read the labels now, so that a dataset for another lens fails before calibration.
+    if manifest:
+        val = load_records(
+            root, "val", manifest["roles"], manifest["elemStates"], manifest["screenStates"]
+        )
+    else:
+        val = [rec for _, rec in iter_split_records(root, "val")]
+    val = [val[i] for i in _sample_indices(len(val), VALIDATION_FRAMES)] if val else []
 
     source, destination = Path(model_path), Path(output_path)
     fp32_size = source.stat().st_size
@@ -195,12 +281,10 @@ def quantize_onnx_model(
         convs = [n.name for n in nodes if n.op_type == "Conv" and n.name.startswith(BACKBONE_PREFIX)]
         if not convs:
             raise ValueError("ONNX model has no UiLens backbone Conv nodes")
-        # `balanced` keeps the FPN and detection heads in FP32 while quantizing the backbone
-        # and screen-state head; `accurate` also keeps the 5 most sensitive backbone Convs in FP32.
-        excluded = [n.name for n in nodes if not n.name.startswith(QUANTIZED_PREFIXES)]
+        excluded = [n.name for n in nodes if not n.name.startswith(QUANTIZED_PREFIXES[level])]
         sensitive = []
         if level == "accurate":
-            sample = (records[i] for i in _sample_indices(len(records), SENSITIVITY_FRAMES))
+            sample = _stratified_sample(records, SENSITIVITY_FRAMES)
             frames = list(_frames(root, sample, max_side, input_stride))
             sensitive = _sensitive_convs(model, convs, frames)
             excluded.extend(sensitive)
@@ -219,6 +303,13 @@ def quantize_onnx_model(
                 )
                 if value.shape[2:] != expected_shape or not np.isfinite(value).all():
                     raise RuntimeError(f"invalid INT8 ONNX output {name} at shape {(h, w)}")
+        validation = {
+            "split": "val" if val else calib_split,
+            **_compare_models(
+                original, target, root, val or records, max_side, input_stride,
+                manifest if val else None,
+            ),
+        }
         int8_size = target.stat().st_size
         target.replace(destination)
 
@@ -230,4 +321,5 @@ def quantize_onnx_model(
         "calib_samples": len(records),
         "excluded_nodes": excluded,
         "sensitive_backbone_convs": sensitive,
+        "validation": validation,
     }

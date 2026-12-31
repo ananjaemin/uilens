@@ -29,9 +29,12 @@ export interface IosNode {
   rect?: IosRect;
   enabled?: boolean;
   selected?: boolean;
+  focused?: boolean;
   checked?: boolean;
   password?: boolean;
+  /** agent-device reports true for every text field and text view, also for those that only show text. */
   editable?: boolean;
+  /** False when the control is disabled or its centre is off screen. */
   hittable?: boolean;
   interactionBlocked?: string;
 }
@@ -54,6 +57,8 @@ export interface IosControl extends AndroidControl {
   labels: string;
   /** Row of a list that has a selected row, so tapping it may pick another value. */
   choice: boolean;
+  /** A tap on its centre reaches it. */
+  hittable: boolean;
 }
 
 export interface IosScreen extends AndroidScreen {
@@ -65,9 +70,14 @@ export interface IosScreen extends AndroidScreen {
 /** Sizes in points. */
 const MAX_ICON = 64;
 const MIN_CARD_HEIGHT = 84;
+/** One line of text without the padding of a field. */
+const MAX_VALUE_HEIGHT = 24;
+/** Largest share of its row that a value takes up. Fields fill what the title leaves free. */
+const MAX_VALUE_WIDTH = 0.4;
 
 const TOGGLE = /^(switch|checkbox|toggle|togglebutton|radiobutton)$/;
 const TEXT_INPUT = /^(searchfield|textfield|securetextfield|textview|search)$/;
+const SECRET = /^securetextfield$/;
 const BUTTON = /^(button|backbutton|popupbutton|menubutton)$/;
 const ROW = /^(cell|menuitem)$/;
 const SCROLLER = /^(scrollview|collectionview|collection|table|tableview|webview)$/;
@@ -104,8 +114,8 @@ const BLOCKED = new RegExp(
 
 /** Whether the explorer may tap a control. Only navigation is allowed: no buttons and nothing that toggles. */
 export function isSafeToOpenIos(control: IosControl, level: { root: boolean }): boolean {
-  const { element, title, toggles, choice, id, labels } = control;
-  if (toggles || !title || element.states.length || (choice && !level.root)) return false;
+  const { element, title, toggles, choice, hittable, id, labels } = control;
+  if (toggles || !hittable || !title || element.states.length || (choice && !level.root)) return false;
   // Going back does not return from a tab, so tabs only start a branch.
   const opens = element.role === "menu_item" || element.role === "card" || (element.role === "tab" && level.root);
   // Korean text can arrive with its letters decomposed.
@@ -144,6 +154,8 @@ interface Item {
   inSystem: boolean;
   inTabBar: boolean;
   inButton: boolean;
+  /** Its text may show a password: this is the field itself or anything inside it. */
+  inSecret: boolean;
   /** Outermost modal ancestor, excluding this node. */
   inModal?: Item;
   hasCheckmark: boolean;
@@ -172,6 +184,7 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
       inSystem: !!parent?.inSystem || type === "statusbar" || type === "keyboard" || type === "key",
       inTabBar: !!parent?.inTabBar || parent?.type === "tabbar",
       inButton: !!parent && (parent.inButton || BUTTON.test(parent.type)),
+      inSecret: !!parent?.inSecret || isSecret({ node, type, kind }),
       inModal: parent?.inModal ?? (parent && isModal(parent) ? parent : undefined),
       hasCheckmark: false,
     };
@@ -200,6 +213,10 @@ function descendants(item: Item): Item[] {
   }
   return ordered ? inside : inside.sort((a, b) => a.order - b.order);
 }
+
+/** Agent-device can name the control in either field, for example `type: "Other"` with `kind: "SecureTextField"`. */
+const isA = ({ type, kind }: Pick<Item, "type" | "kind">, pattern: RegExp) => pattern.test(type) || pattern.test(kind);
+const isSecret = (item: Pick<Item, "node" | "type" | "kind">) => item.node.password === true || isA(item, SECRET);
 
 const isCovered = ({ node }: Item) => node.interactionBlocked === "covered";
 const isDecoration = ({ node, type }: Item) =>
@@ -232,7 +249,7 @@ function findTitle(items: Item[], modal: Item | null): string {
   const bar = bars.filter((item) => modal && item.inModal === modal).at(-1) ?? bars.at(-1);
   if (!bar) return "";
   const heading = descendants(bar).find(
-    ({ type, node, inButton }) => /^(statictext|heading|text)$/.test(type) && str(node.label) && !inButton,
+    ({ type, node, inButton, inSecret }) => /^(statictext|heading|text)$/.test(type) && str(node.label) && !inButton && !inSecret,
   );
   // Without a title UIKit falls back to a class name such as "Module.DetailView".
   const id = str(bar.node.identifier);
@@ -242,6 +259,7 @@ function findTitle(items: Item[], modal: Item | null): string {
 interface Found extends IosControl {
   element: DatasetElement & { role: WebappRole };
   inModal: boolean;
+  secret: boolean;
 }
 
 export function parseIosSnapshot(json: unknown, size: { width: number; height: number }): IosScreen {
@@ -256,16 +274,30 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   const statusBar = barTops.length ? Math.min(...barTops, 62 * scale.y) : (size.height / size.width > 2 ? 44 : 20) * scale.y;
   const inModal = (item: Item) => modal !== null && (!modal.root || item.inModal === modal.root);
 
+  /**
+   * Text views and fields that only show text: explanations below a list, and values at the end of a
+   * row, such as "Not Set", that become fields after a tap on Edit. `editable` cannot tell them apart.
+   */
+  function isReadOnly(item: Item): boolean {
+    const { node, box } = item;
+    if (node.editable === false) return true;
+    if (isA(item, /^textview$/)) {
+      // UIKit splits a text view into paragraphs only when it cannot be edited.
+      if (node.editable !== true || item.children.some((child) => /TextViewParagraph/.test(child.node.role ?? ""))) return true;
+    } else if (!isA(item, /^textfield$/)) return false;
+    if (node.focused === true || isSecret(item) || height(box) > MAX_VALUE_HEIGHT * scale.y) return false;
+    return rowValues.has(item);
+  }
+
   function roleOf(item: Item): WebappRole | null {
-    const { node, type, kind, box } = item;
-    const is = (pattern: RegExp) => pattern.test(type) || pattern.test(kind);
+    const { node, type, box } = item;
+    const is = (pattern: RegExp) => isA(item, pattern);
     const w = width(box) / scale.x;
     const h = height(box) / scale.y;
     const squarish = w / h < 1.8 && h / w < 1.8;
 
     if (is(TOGGLE)) return "checkbox_toggle";
-    // A text view that cannot be edited is only text.
-    if (is(TEXT_INPUT)) return node.editable === false ? null : "text_input";
+    if (is(TEXT_INPUT)) return isReadOnly(item) ? null : "text_input";
     if (type === "tab" || type === "tabbaritem" || (is(BUTTON) && (/TabBarButton/.test(node.role ?? "") || item.inTabBar))) return "tab";
     if (is(/^link$/)) return "link";
     if (is(/^activityindicator$/)) return "spinner";
@@ -292,6 +324,21 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     if (ROW.test(type) && (node.selected === true || node.checked === true || item.hasCheckmark)) choiceLists.add(item.parent);
   }
 
+  /** Text inputs small enough, and far enough to the right in a row, to be its value. */
+  const rowValues = new Set<Item>();
+  for (const row of items) {
+    if (!isA(row, ROW)) continue;
+    const [x1, y1, x2, y2] = row.box;
+    for (const index of touchy.within(row.box)) {
+      const item = items[index]!;
+      const { box } = item;
+      if (
+        isA(item, TEXT_INPUT) && box[0] >= x1 && box[1] >= y1 && box[2] <= x2 && box[3] <= y2 &&
+        width(box) < width(row.box) * MAX_VALUE_WIDTH && box[0] > (x1 + x2) / 2
+      ) rowValues.add(item);
+    }
+  }
+
   let found: Found[] = [];
   for (const item of items) {
     const { node, box } = item;
@@ -300,7 +347,9 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     if (!role) continue;
 
     const inside = descendants(item);
-    const secret = node.password === true || item.type === "securetextfield";
+    // Also true below a password field: whatever is inside one can repeat what was typed.
+    const secret = item.inSecret;
+    const readable = inside.filter((child) => !child.inSecret);
     const isRow = role === "menu_item" || role === "card";
     const on = role === "checkbox_toggle" && (node.checked === true || /^(on|true|1)$/i.test(str(node.value)));
     const states: ElementState[] = [];
@@ -313,9 +362,9 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     else if (role === "text_input") lines = [str(node.value) || str(node.placeholder) || str(node.label)];
     else if (str(node.label)) {
       // Rows show their value next to the title. For other controls it is only a state.
-      const value = isRow ? str(node.value) : "";
+      const value = isRow && readable.length === inside.length ? str(node.value) : "";
       lines = [str(node.label), str(node.label).includes(value) ? "" : value];
-    } else lines = [...new Set(inside.filter((child) => !child.node.password && child.type !== "securetextfield").map((child) => str(child.node.label)))];
+    } else lines = [...new Set(readable.map((child) => str(child.node.label)))];
     lines = lines.filter(Boolean);
 
     found.push({
@@ -323,8 +372,10 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
       title: clean(lines[0] ?? ""),
       toggles: role === "checkbox_toggle" || (isRow && touchy.first(box) !== undefined),
       id: str(node.identifier),
-      labels: secret ? "" : [node, ...inside.filter((child) => !child.node.password).map((child) => child.node)].flatMap((part) => [str(part.label), splitWords(str(part.identifier))]).filter(Boolean).join("\n"),
+      labels: secret ? "" : [node, ...readable.map((child) => child.node)].flatMap((part) => [str(part.label), splitWords(str(part.identifier))]).filter(Boolean).join("\n"),
       choice: isRow && choiceLists.has(item.parent),
+      hittable: node.hittable !== false,
+      secret,
       inModal: inModal(item),
     });
   }
@@ -342,7 +393,7 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   return {
     screen_states: modal ? ["modal_dimmed"] : [],
     elements: controls.map(({ element }) => element),
-    controls: controls.map(({ inModal: _, ...control }) => control),
+    controls: controls.map(({ inModal: _, secret: __, ...control }) => control),
     package: (typeof system === "string" ? system : system && (system.bundleId ?? "system")) || snapshot.appBundleId || "",
     title: findTitle(items, modal?.root ?? null),
     dialog: modal?.box ?? null,
@@ -376,19 +427,24 @@ class CenterIndex {
     strip.set(index, box);
   }
 
-  first(box: BBox, matches?: (index: number) => boolean): number | undefined {
-    let first: number | undefined;
+  /** Every index whose centre lies in `box`, in no particular order. */
+  *within(box: BBox): Generator<number> {
     for (let key = Math.floor(box[1] / this.step); key <= Math.floor(box[3] / this.step); key++) {
       const strip = this.strips.get(key);
       if (!strip) continue;
       for (const [index, other] of strip) {
-        if (first !== undefined && first <= index) continue;
         const x = (other[0] + other[2]) / 2;
         const y = (other[1] + other[3]) / 2;
-        if (x < box[0] || x > box[2] || y < box[1] || y > box[3]) continue;
-        if (!matches) return index;
-        if (matches(index)) first = index;
+        if (x >= box[0] && x <= box[2] && y >= box[1] && y <= box[3]) yield index;
       }
+    }
+  }
+
+  first(box: BBox, matches?: (index: number) => boolean): number | undefined {
+    let first: number | undefined;
+    for (const index of this.within(box)) {
+      if (!matches) return index;
+      if ((first === undefined || index < first) && matches(index)) first = index;
     }
     return first;
   }
@@ -418,12 +474,15 @@ function dedupe(found: Found[], screenHeight: number): Found[] {
       ...winner,
       element: {
         ...winner.element,
-        text: winner.element.text || loser.element.text,
+        // The other box can repeat what was typed into a password field.
+        text: winner.secret || loser.secret ? "" : winner.element.text || loser.element.text,
         states: [...new Set([...winner.element.states, ...loser.element.states])],
       },
       title: winner.title || loser.title,
       toggles: winner.toggles || loser.toggles,
       choice: winner.choice || loser.choice,
+      hittable: winner.hittable && loser.hittable,
+      secret: winner.secret || loser.secret,
       labels: `${winner.labels}\n${loser.labels}`,
     };
   }

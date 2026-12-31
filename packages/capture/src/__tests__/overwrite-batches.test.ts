@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -8,7 +8,7 @@ import { readFrames, tempDir } from "./web-app.js";
 
 vi.mock("node:fs/promises", async (original) => {
   const fs = await original<typeof import("node:fs/promises")>();
-  return { ...fs, rename: vi.fn(fs.rename), unlink: vi.fn(fs.unlink) };
+  return { ...fs, unlink: vi.fn(fs.unlink) };
 });
 
 let dir: Awaited<ReturnType<typeof tempDir>>;
@@ -39,49 +39,41 @@ afterEach(async () => {
   await dir.remove();
 });
 
-it("moves images in bounded batches between manifests and only then removes stale files", async () => {
+/** The new dataset must be in place before the first old file goes. */
+async function expectNewDataset() {
+  const frames = await readFrames(dir.path);
+  expect(frames).toHaveLength(35);
+  for (const { image } of frames) expect(existsSync(join(dir.path, image))).toBe(true);
+}
+
+it("removes stale files in bounded batches, and only once the new dataset is in place", async () => {
   const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-  let moving = 0, deleting = 0, moved = 0, maxMoves = 0, maxDeletes = 0;
-  vi.mocked(rename).mockImplementation(async (from, to) => {
-    if (to === manifest) {
-      expect(moved).toBe(35);
-      return fs.rename(from, to);
-    }
-    expect(existsSync(manifest)).toBe(false);
-    maxMoves = Math.max(maxMoves, ++moving);
-    await fs.rename(from, to);
-    moving--;
-    moved++;
-  });
+  let deleting = 0, maxDeletes = 0;
   vi.mocked(unlink).mockImplementation(async (path) => {
-    expect(existsSync(manifest)).toBe(true);
     maxDeletes = Math.max(maxDeletes, ++deleting);
+    await expectNewDataset();
     await fs.unlink(path);
     deleting--;
   });
   await writer.finish();
-  expect([maxMoves, maxDeletes]).toEqual([16, 16]);
-  expect(await readFrames(dir.path)).toHaveLength(35);
-  expect(await readdir(images)).toHaveLength(36);
+  expect(unlink).toHaveBeenCalledTimes(35);
+  expect(maxDeletes).toBe(16);
+  await expectNewDataset();
+  // The folder with the new images, and the file that is not ours.
+  expect(await readdir(images)).toEqual([expect.stringMatching(/^batch-gen-[\da-f]{8}$/), "mine.png"]);
   expect(await readFile(join(images, "mine.png"), "utf8")).toBe("user image");
 });
 
-it.each(["rename", "unlink"])("drains the failing %s batch and reports its first error", async (phase) => {
+it("finishes when some stale files cannot be removed, after trying all of them", async () => {
   let settled = 0;
-  const operation = phase === "rename" ? vi.mocked(rename) : vi.mocked(unlink);
-  operation.mockRejectedValueOnce(new Error("first")).mockRejectedValueOnce(new Error("second"))
+  vi.mocked(unlink).mockRejectedValueOnce(new Error("first")).mockRejectedValueOnce(new Error("second"))
     .mockImplementation(async () => {
       await setImmediate();
       settled++;
     });
-  await expect(writer.finish()).rejects.toThrow("first");
-  expect(operation).toHaveBeenCalledTimes(16);
-  expect(settled).toBe(14);
-  if (phase === "rename") {
-    expect(existsSync(manifest)).toBe(false);
-    expect(unlink).not.toHaveBeenCalled();
-  } else {
-    expect(await readFrames(dir.path)).toHaveLength(35);
-  }
+  expect((await writer.finish()).frames).toBe(35);
+  expect(unlink).toHaveBeenCalledTimes(35);
+  expect(settled).toBe(33);
+  await expectNewDataset();
   expect(await readFile(join(images, "mine.png"), "utf8")).toBe("user image");
 });

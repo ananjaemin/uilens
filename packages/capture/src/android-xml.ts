@@ -30,7 +30,7 @@ export interface AndroidControl {
   element: DatasetElement;
   /** First line of the label, such as the title of a settings row. */
   title: string;
-  /** Tapping it may flip a setting, because it is a toggle or holds one. */
+  /** Tapping it may change a setting, because it is a toggle or slider or holds one. */
   toggles: boolean;
 }
 
@@ -53,6 +53,8 @@ const MAX_TEXT = 80;
 const MIN_VISIBLE = 0.4;
 
 const LIST = /(RecyclerView|ListView|GridView)$/;
+/** Controls that change a value when tapped, also when a dump does not mark them as checkable. */
+const ADJUSTABLE = /(SeekBar|Slider|RatingBar|NumberPicker|DatePicker|TimePicker|Switch|SwitchCompat|SwitchMaterial|CheckBox|RadioButton|ToggleButton|CheckedTextView)$/;
 const SYSTEM_UI = "com.android.systemui";
 
 export const width = (b: BBox) => Math.max(0, b[2] - b[0]);
@@ -202,6 +204,7 @@ interface Frame {
   controlStart: number;
   spinners: number;
   toggles: number;
+  adjustables: number;
 }
 
 export function parseAndroidHierarchy(xml: string, size: { width: number; height: number }): AndroidScreen {
@@ -220,7 +223,10 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
   const controls: BBox[] = [];
   const ordered: (Found | undefined)[] = [];
   let spinners = 0;
+  /** Labelled controls that hold something adjustable. */
   let toggles = 0;
+  /** Nodes that change a value when tapped. Most of these get no element of their own. */
+  let adjustables = 0;
   let scrollArea: BBox | null = null;
   let title = "";
   let collapsingTitle: string | undefined;
@@ -282,7 +288,7 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
 
     // Reserve document order now. A control claims its unlabelled text only on exit.
     stack.push({
-      box, order: ordered.length, spinners, toggles,
+      box, order: ordered.length, spinners, toggles, adjustables,
       textStart: texts.length, descStart: descs.length, controlStart: controls.length,
       visible: node.scrollable || isList ? box : visible,
       inList: !!parent?.inList || isList,
@@ -291,6 +297,7 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
       inToolbar: !!parent?.inToolbar || /^(action_bar|toolbar)$/i.test(node.id) || /Toolbar$/.test(node.cls),
     });
     ordered.push(undefined);
+    if (node.checkable || ADJUSTABLE.test(node.cls)) adjustables++;
     if (!node.password && node.text.trim()) texts.push(node.text);
     if (!node.password && node.desc.trim()) descs.push(node.desc);
   }
@@ -313,16 +320,16 @@ export function parseAndroidHierarchy(xml: string, size: { width: number; height
     if (node.checked || node.selected) states.push("active_selected");
     if (spinners > context.spinners && (role === "button" || role === "icon_button")) states.push("loading_inline");
     const lines = node.password ? [] : texts.length > textStart ? texts.slice(textStart) : descs.slice(descStart);
-    const hasToggle = role === "checkbox_toggle" || node.checkable || toggles > context.toggles;
+    const adjusts = adjustables > context.adjustables;
     ordered[context.order] = {
       element: { bbox: box, role, states, text: clean(lines.join(" ")) },
       title: clean(lines[0] ?? ""),
-      toggles: hasToggle,
+      toggles: adjusts,
       inDialog: context.inDialog,
     };
     texts.length = textStart;
     descs.length = descStart;
-    if (hasToggle) toggles++;
+    if (adjusts) toggles++;
     if (role === "spinner") spinners++;
     else controls.push(box);
   }

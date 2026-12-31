@@ -4,6 +4,8 @@ import { isSize } from './manifest.js';
 import type { BBox, CanvasSpec, ImageInput, ObserveOptions, RawImageInput } from './types.js';
 
 const PAD = 114;
+/** Largest padded `roi` crop, about 200 MB of RGB. */
+const MAX_ROI_PIXELS = 2 ** 26;
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 
@@ -92,6 +94,11 @@ function planCanvas(
   if (!isSize(roiMinSize)) throw new Error('roiMinSize must be two positive integers');
   const width = Math.max(crop[2] - crop[0], roiMinSize[0]);
   const height = Math.max(crop[3] - crop[1], roiMinSize[1]);
+  if (width * height > MAX_ROI_PIXELS) {
+    throw new Error(
+      `roi padded to ${width}x${height} exceeds ${MAX_ROI_PIXELS} pixels, use a smaller roi or roiMinSize`,
+    );
+  }
   return { ...computeDynamicCanvas(width, height, maxSide, stride), crop };
 }
 
@@ -278,14 +285,19 @@ function samplePoint(i: number, outSize: number, inSize: number) {
   return { lo, hi: Math.min(lo + 1, inSize - 1), t: pos - lo };
 }
 
+/** The part of the original image that the canvas shows, without any padding. */
+export function contentBox({ origW, origH, crop }: CanvasSpec): BBox {
+  return crop ?? [0, 0, origW, origH];
+}
+
 /**
  * Maps a box from canvas pixels (center + size) to original image pixels, clamped to the image or to
  * the part of it that was cropped out.
  */
 export function unmapBox(cx: number, cy: number, bw: number, bh: number, spec: CanvasSpec): BBox {
-  const { origW, origH, crop: [left, top, right, bottom] = [0, 0, origW, origH] } = spec;
-  const scaleX = spec.resizedW / origW;
-  const scaleY = spec.resizedH / origH;
+  const [left, top, right, bottom] = contentBox(spec);
+  const scaleX = spec.resizedW / spec.origW;
+  const scaleY = spec.resizedH / spec.origH;
   const toX = (x: number) => Math.min(Math.max(left + x / scaleX, left), right);
   const toY = (y: number) => Math.min(Math.max(top + y / scaleY, top), bottom);
   return [toX(cx - bw / 2), toY(cy - bh / 2), toX(cx + bw / 2), toY(cy + bh / 2)];

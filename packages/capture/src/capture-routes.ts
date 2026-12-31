@@ -1,12 +1,13 @@
 import { readFile } from "node:fs/promises";
-import type { Browser, BrowserContext, Page, Request } from "playwright";
+import type { Browser, BrowserContext, BrowserContextOptions, Page, Request } from "playwright";
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
+import { redactInvalidUrl, redactUrl } from "./url.js";
 
 interface Target {
   url: URL;
-  /** Route or story ID. Its frames stay in one split. */
+  /** Route without credentials, or story ID. Its frames stay in one split. */
   group: string;
   story: boolean;
 }
@@ -25,11 +26,11 @@ interface StoryEntry {
 
 function routeTargets(routes: readonly string[], base?: URL): Target[] {
   const urls = routes.map((route) => {
-    if (!base && !URL.canParse(route)) throw new Error(`"${route}" is a path, so it needs --url`);
+    if (!base && !URL.canParse(route)) throw new Error(`"${redactInvalidUrl(route)}" is a path, so it needs --url`);
     return httpUrl(route, base);
   });
   const origin = (base ?? urls[0])?.origin;
-  return urls.map((url) => ({ url, group: url.origin === origin ? url.pathname + url.search + url.hash : url.href, story: false }));
+  return urls.map((url) => ({ url, group: redactUrl(url.origin === origin ? url.pathname + url.search + url.hash : url.href), story: false }));
 }
 
 async function storyTargets(address: string): Promise<Target[]> {
@@ -47,20 +48,20 @@ async function storyTargets(address: string): Promise<Target[]> {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       index = (await response.json()) as typeof index;
     } catch (error) {
-      reason ||= `${url.href}: ${error instanceof Error ? error.message : String(error)}`;
+      reason ||= `${redactUrl(url.href)}: ${redactUrl(error instanceof Error ? error.message : String(error))}`;
       continue;
     }
     const entries = index?.entries ?? index?.stories;
     if (!entries) continue;
     const ids = Object.entries(entries).filter(([, { type, parameters }]) => type !== "docs" && !parameters?.docsOnly).map(([key, { id }]) => id ?? key);
-    if (!ids.length) throw new Error(`${url.href} lists no stories`);
+    if (!ids.length) throw new Error(`${redactUrl(url.href)} lists no stories`);
     return ids.map((id) => {
       const story = new URL("iframe.html", root);
       story.search = new URLSearchParams({ id, viewMode: "story" }).toString();
       return { url: story, group: id, story: true };
     });
   }
-  throw new Error(`No Storybook index at ${root.href}${reason && ` (${reason})`}`);
+  throw new Error(`No Storybook index at ${redactUrl(root.href)}${reason && ` (${reason})`}`);
 }
 
 async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCaptureOptions): Promise<Target[]> {
@@ -93,7 +94,7 @@ async function openTarget(page: Page, { url, story }: Target): Promise<void> {
     if (story) await waitForStory(page);
   } catch (error) {
     // Playwright adds a call log below the first line.
-    throw new PageError((error instanceof Error ? error.message : String(error)).split("\n")[0]);
+    throw new PageError(redactUrl((error instanceof Error ? error.message : String(error)).split("\n")[0]!));
   } finally {
     page.off("request", onRequest);
   }
@@ -113,14 +114,14 @@ class Prefetcher {
   /** Targets that gave a frame. Any other target is opened once at a time, as it may be broken. */
   private readonly trusted = new Set<Target>();
 
-  constructor(private readonly browser: Browser) {}
+  constructor(private readonly browser: Browser, private readonly storageState: BrowserContextOptions["storageState"]) {}
 
   /** Start loading `visits`, given in capture order. */
   fill(visits: readonly Visit[]): void {
     for (const visit of visits) {
       if (this.open.has(visit)) continue;
       if (!this.trusted.has(visit.target) && [...this.open.keys()].some(({ target }) => target === visit.target)) continue;
-      const context = this.browser.newContext({ ...visit.variant, deviceScaleFactor: 1, reducedMotion: "reduce" });
+      const context = this.browser.newContext({ ...visit.variant, storageState: this.storageState, deviceScaleFactor: 1, reducedMotion: "reduce" });
       const page = context.then(async (opened) => {
         const page = await opened.newPage();
         await openTarget(page, visit.target);
@@ -151,6 +152,18 @@ class Prefetcher {
   }
 }
 
+/** Read up front, so that a wrong path fails before anything is written. */
+async function readStorageState(path: string): Promise<BrowserContextOptions["storageState"]> {
+  try {
+    const state = JSON.parse(await readFile(path, "utf8")) as { cookies?: unknown; origins?: unknown } | null;
+    if (Array.isArray(state?.cookies) && Array.isArray(state.origins)) return state as Exclude<BrowserContextOptions["storageState"], string>;
+  } catch (error) {
+    // The message of a syntax error quotes the file, which holds session cookies.
+    if (!(error instanceof SyntaxError)) throw new Error(`Cannot read the storage state: ${(error as Error).message}`);
+  }
+  throw new Error(`${path} is not a Playwright storage state. Write one with context.storageState({ path })`);
+}
+
 /**
  * Capture a list of routes, a Storybook, or both, at several viewports and in
  * light and dark. It only loads and scrolls; it never clicks or types. Every
@@ -159,6 +172,7 @@ class Prefetcher {
  */
 export async function captureRoutes(options: RoutesCaptureOptions): Promise<CaptureSummary> {
   const { out, overwrite, roles, mergeCanvasHook, count = 120, log = () => {} } = options;
+  const storageState = options.storageState === undefined ? undefined : await readStorageState(options.storageState);
   const targets = await findTargets(options);
   if (count < targets.length) log(`${targets.length} pages found, but only ${count} frames requested: the last ${targets.length - count} pages are left out`);
 
@@ -169,7 +183,7 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
   let jobs: Visit[] = PAGE_VARIANTS.flatMap((_, round) =>
     targets.map((target, index) => ({ target, variant: PAGE_VARIANTS[(round + index) % PAGE_VARIANTS.length]! })));
   await withBrowser(async (browser) => {
-    const prefetcher = new Prefetcher(browser);
+    const prefetcher = new Prefetcher(browser, storageState);
     try {
       for (let job = jobs[0]; job && collector.size < count; job = jobs[0]) {
         const { target, variant } = job;

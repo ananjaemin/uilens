@@ -1,6 +1,6 @@
 import sharp from 'sharp';
 import { describe, expect, it, vi } from 'vitest';
-import { findPeaks } from '../decode.js';
+import { findPeaks, iou } from '../decode.js';
 import {
   computeDynamicCanvas,
   decodeDetections,
@@ -11,7 +11,7 @@ import {
   type RawDetections,
   type RawImageInput,
 } from '../index.js';
-import { sharedPreprocessor } from '../preprocess.js';
+import { sharedPreprocessor, unmapBox } from '../preprocess.js';
 
 /**
  * The plain pipeline the fast paths must reproduce bit for bit: strip alpha from the whole image,
@@ -261,7 +261,56 @@ describe('bounded peak selection', () => {
     };
     const spec = computeDynamicCanvas(W * 4, H * 4, W * 4, 4);
     const decode = (heat: Float32Array) => decodeDetections({ ...raw, hm: heat }, manifest, spec, { threshold: 0.05 });
-    expect(decode(hm)).toEqual(decode(alone));
+    // Only the crowded one has peaks beyond the limit.
+    expect(decode(hm).truncated).not.toHaveLength(0);
+    expect({ ...decode(hm), truncated: undefined }).toEqual(decode(alone));
     expect(decode(hm).elements.length).toBeGreaterThan(5);
+  });
+
+  it.each([1, 5, 64, 300, 2.5, 0, -3, NaN, Infinity])('finds what a limit of %d cut off', (maxDetections) => {
+    const roles = ['a', 'b', 'c', 'd'];
+    const elemStates = ['on', 'off', 'occluded_behind_modal'];
+    const manifest = parseManifest({
+      schemaVersion: 1, name: 'x', version: '1', roles, elemStates, screenStates: ['s'],
+    });
+    const area = W * H;
+    // The last rows and columns of cells are padding.
+    const spec = { ...computeDynamicCanvas(220, 180, 220, 4), canvasW: W * 4, canvasH: H * 4 };
+    let cutOff = 0;
+    for (const [seed, levels] of [[1, 1], [2, 3], [3, 20], [4, 1e6], [5, 1e6]]) {
+      const next = random(seed + 50);
+      const maps = (channels: number, scale: number) =>
+        Float32Array.from({ length: channels * area }, () => (next() - 0.05) * scale);
+      const raw: RawDetections = {
+        hm: heatmap(levels, seed), wh: maps(2, 9), reg: maps(2, 1), elemState: maps(3, 0.7),
+        screenState: new Float32Array(1), featW: W, featH: H,
+      };
+      if (seed === 5) for (const map of [raw.hm, raw.wh, raw.reg, raw.elemState]) {
+        for (let i = 0; i < map.length; i += 89) map[i] = [NaN, Infinity, -Infinity][i % 3];
+      }
+      const threshold = levels === 1 ? 0 : 0.3;
+      const result = decodeDetections(raw, manifest, spec, { threshold, maxDetections });
+
+      // Slow but obvious: list and sort every peak, then decode each one past the limit.
+      const kept = [...result.elements, ...result.occludedElements];
+      const expected = new Map<string, object>();
+      const all = findPeaks(raw.hm, ROLES, W, H, threshold).sort((a, b) => b.score - a.score);
+      for (const { role, gx, gy, score } of all.slice(maxDetections)) {
+        const cell = gy * W + gx;
+        const [cx, cy] = [(gx + raw.reg[cell]) * 4, (gy + raw.reg[area + cell]) * 4];
+        const [w, h] = [raw.wh[cell] * 4, raw.wh[area + cell] * 4];
+        const scores = elemStates.map((_, s) => raw.elemState[s * area + cell]);
+        if (![score, cx, cy, w, h, ...scores].every(Number.isFinite)) continue;
+        if (cx < 0 || cy < 0 || cx >= 220 || cy >= 180 || w <= 0 || h <= 0) continue;
+        const states = elemStates.filter((_, s) => scores[s] >= 0.5);
+        if (states.includes('occluded_behind_modal')) continue;
+        if (kept.some(({ bbox }) => iou(bbox, unmapBox(cx, cy, w, h, spec)) > 0.45)) continue;
+        const key = [role, ...states].join();
+        if (!expected.has(key)) expected.set(key, { role: roles[role], states, score });
+      }
+      expect(result.truncated ?? []).toEqual([...expected.values()]);
+      cutOff += expected.size;
+    }
+    expect(cutOff > 0).toBe(maxDetections !== Infinity);
   });
 });

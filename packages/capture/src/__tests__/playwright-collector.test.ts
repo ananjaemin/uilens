@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { chromium, type Browser, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { captureGeneric } from "../capture-generic.js";
 import { createPlaywrightCollector, planSplits, screenGroupOfUrl } from "../playwright-collector.js";
 import { DatasetWriter } from "../dataset.js";
 import { pngSize } from "../android-device.js";
@@ -259,6 +260,29 @@ describe("createPlaywrightCollector", () => {
     expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
   });
 
+  it.each(["collector", "generic"])("leaves out a page whose text keeps changing in place (%s)", async (kind) => {
+    const url = `${app.url}/counting`;
+    if (kind === "generic") {
+      await expect(captureGeneric({ out, url, count: 1, seedStart: 0 })).rejects.toThrow(/No frames were captured.*kept changing/);
+    } else {
+      const collector = createPlaywrightCollector({ out });
+      await page.goto(url);
+      expect(await collector.capture(page)).toBe(false);
+      await collector.abort();
+    }
+    expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
+  });
+
+  it("does not write a dataset when it is aborted while finishing", async () => {
+    await page.goto(app.url);
+    const collector = createPlaywrightCollector({ out });
+    await collector.capture(page);
+    const finished = expect(collector.finish()).rejects.toThrow(/was aborted/);
+    await collector.abort();
+    await finished;
+    expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
+  });
+
   it("reads the canvas hook where a page has one, and can insist on it", async () => {
     const detected = createPlaywrightCollector({ out, roles: CANVAS_ROLES, prefix: "canvas" });
     await page.goto(`${app.url}/canvas`);
@@ -284,6 +308,19 @@ describe("createPlaywrightCollector", () => {
     expect((await readFrames(out))[0]).toMatchObject({
       screen_states: ["embedded_canvas"], elements: [{ text: "Home" }, { text: "Settings" }, { text: "User" }, { role: "node_1", bbox: [10, 20, 60, 70] }],
     });
+  });
+
+  it("keeps one label for a control that the HTML and the hook both describe", async () => {
+    const collector = createPlaywrightCollector({ out, mergeCanvasHook: true, roles: ["button", "port"] });
+    await page.setContent(`<button aria-pressed="true" style="position:absolute;left:10px;top:20px;width:100px;height:50px">Run</button>
+      <button style="position:absolute;left:300px;top:20px;width:100px;height:50px">Stop</button>
+      <script>window.__UILENS_CANVAS_GT__ = () => ({ screen_states: [], elements: [{ bbox: [11, 20, 110, 70], role: "port", states: [], text: "" }] })</script>`);
+    await collector.capture(page, { screenGroup: "canvas" });
+    await collector.finish();
+    expect((await readFrames(out))[0]!.elements).toEqual([
+      { bbox: [300, 20, 400, 70], role: "button", states: [], text: "Stop" },
+      { bbox: [11, 20, 110, 70], role: "port", states: ["active_selected"], text: "Run" },
+    ]);
   });
 
   it("does not repeat a screen state that the HTML and the hook both report", async () => {
@@ -315,5 +352,9 @@ describe("createPlaywrightCollector", () => {
     expect(await readFrames(out)).toHaveLength(1);
     expect(() => createPlaywrightCollector({ out, prefix: "../x" })).toThrow(/prefix/);
     expect(() => createPlaywrightCollector({ out, maxFrames: 0 })).toThrow(/maxFrames/);
+    for (const [roles, message] of [[["button", " "], /empty/], [["button", "button"], /unique/], [["a,b"], /commas/], [[" a"], /space/]] as const) {
+      expect(() => createPlaywrightCollector({ out, roles })).toThrow(message);
+      await expect(DatasetWriter.create(out, "x", roles, true)).rejects.toThrow(message);
+    }
   });
 });

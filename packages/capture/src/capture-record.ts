@@ -1,8 +1,9 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium, type BrowserContext, type Page } from "playwright";
-import { httpUrl } from "./browser.js";
+import { goto, httpUrl } from "./browser.js";
 import { createPlaywrightCollector } from "./playwright-collector.js";
 import type { CaptureSummary, RecordCaptureOptions } from "./types.js";
+import { redactUrl } from "./url.js";
 
 /** A person needs time to see a change, so captures can wait longer than in a test. */
 const SETTLE_MS = 350;
@@ -60,8 +61,8 @@ export async function captureRecord(options: RecordCaptureOptions): Promise<Capt
       context.on("close", () => stop("The browser window was closed"));
 
       const page = await context.newPage();
-      const opened = page.goto(url.href, { waitUntil: "commit", timeout: 45_000 }).then(() => stopped);
-      log(`Recording ${url.href}. Use the app as usual; Alt+Shift+S or Ctrl+Shift+S captures a hover or a toast. Close the window or press Ctrl+C to finish`);
+      const opened = goto(page, url, { waitUntil: "commit", timeout: 45_000 }).then(() => stopped);
+      log(`Recording ${redactUrl(url.href)}. Use the app as usual; Alt+Shift+S or Ctrl+Shift+S captures a hover or a toast. Close the window or press Ctrl+C to finish`);
       log(`${await Promise.race([stopped, opened])}, finishing`);
       context.off("page", watch);
 

@@ -1,4 +1,9 @@
-import type { DetectedElement, ObserveOptions, ScreenObservation } from './types.js';
+import type {
+  DetectedElement,
+  ObserveOptions,
+  ScreenObservation,
+  TruncatedCandidate,
+} from './types.js';
 
 export const DEFAULT_FALLBACK_THRESHOLD = 0.5;
 
@@ -17,7 +22,11 @@ export type TargetSelection =
   | {
       element: null;
       confident: false;
-      /** `missing_role:x`, `missing_state:x`, `ambiguous_role:x`, `ambiguous_state:x` or `no_criteria`. */
+      /**
+       * `missing_role:x`, `missing_state:x`, `ambiguous_role:x`, `ambiguous_state:x` or
+       * `no_criteria`. `truncated_role:x` or `truncated_state:x` when `maxDetections` cut off
+       * another match.
+       */
       reason: string;
     };
 
@@ -27,31 +36,41 @@ export type TargetSelection =
  * target alone, so also check `obs.needsFallback` for the requirements passed to `observe`.
  */
 export function selectTarget(
-  obs: Pick<ScreenObservation, 'elements'>,
+  obs: Pick<ScreenObservation, 'elements' | 'truncated'>,
   { role, state, minScore = DEFAULT_FALLBACK_THRESHOLD, allowMultiple = false }: TargetQuery,
 ): TargetSelection {
   const refuse = (reason: string): TargetSelection => ({ element: null, confident: false, reason });
   // Without criteria every element matches, and the best one would be an arbitrary click.
   if (role === undefined && state === undefined) return refuse('no_criteria');
 
+  const hasRole = (el: TruncatedCandidate) =>
+    el.score >= minScore && (role === undefined || el.role === role);
+  const hasState = (el: TruncatedCandidate) => state === undefined || el.states.includes(state);
+  const subject = role === undefined ? `state:${state}` : `role:${role}`;
+
   let element: DetectedElement | null = null;
-  let hasRole = false;
+  let roleFound = false;
   for (const el of obs.elements) {
-    if (!(el.score >= minScore) || (role !== undefined && el.role !== role)) continue;
-    hasRole = true;
-    if (state !== undefined && !el.states.includes(state)) continue;
-    if (element && !allowMultiple) {
-      return refuse(role === undefined ? `ambiguous_state:${state}` : `ambiguous_role:${role}`);
-    }
+    if (!hasRole(el)) continue;
+    roleFound = true;
+    if (!hasState(el)) continue;
+    if (element && !allowMultiple) return refuse(`ambiguous_${subject}`);
     // On equal scores the first element wins.
     if (!element || el.score > element.score) element = el;
   }
-  if (element) return { element, confident: true, reason: null };
-  return refuse(role !== undefined && !hasRole ? `missing_role:${role}` : `missing_state:${state}`);
+  if (element) {
+    const isCutOff = !allowMultiple && obs.truncated?.some((el) => hasRole(el) && hasState(el));
+    return isCutOff ? refuse(`truncated_${subject}`) : { element, confident: true, reason: null };
+  }
+  return refuse(role !== undefined && !roleFound ? `missing_role:${role}` : `missing_state:${state}`);
 }
 
 /** Reasons the caller's required targets cannot be trusted. Empty when nothing was required. */
-export function targetFallbackReasons(elements: DetectedElement[], opts: ObserveOptions): string[] {
+export function targetFallbackReasons(
+  elements: DetectedElement[],
+  opts: ObserveOptions,
+  truncated: TruncatedCandidate[] = [],
+): string[] {
   const { requiredRoles, requiredStates, uniqueRoles } = opts;
   if (!requiredRoles?.length && !requiredStates?.length && !uniqueRoles?.length) return [];
 
@@ -64,6 +83,8 @@ export function targetFallbackReasons(elements: DetectedElement[], opts: Observe
     for (const state of el.states) states.add(state);
   }
 
+  const cutOffRoles = new Set(truncated.filter((el) => el.score >= minScore).map((el) => el.role));
+
   // A set, because callers may list the same role twice.
   const reasons = new Set<string>();
   for (const role of requiredRoles ?? []) {
@@ -74,6 +95,7 @@ export function targetFallbackReasons(elements: DetectedElement[], opts: Observe
   }
   for (const role of uniqueRoles ?? []) {
     if ((roleCounts.get(role) ?? 0) > 1) reasons.add(`ambiguous_role:${role}`);
+    else if (cutOffRoles.has(role)) reasons.add(`truncated_role:${role}`);
   }
   return [...reasons];
 }

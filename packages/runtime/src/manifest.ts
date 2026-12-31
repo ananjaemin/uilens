@@ -59,7 +59,21 @@ export function parseManifest(json: unknown, source = 'lens.json'): LensManifest
       fail('sub-lens "roiMinSize" must be two positive integers');
     }
   }
+  if (manifest.quantization !== undefined && !isQuantization(manifest.quantization)) {
+    fail('"quantization" must be a string or { mode, level?, calibrationFrames? }');
+  }
   return manifest;
+}
+
+function isQuantization(value: unknown): value is LensManifest['quantization'] {
+  if (typeof value === 'string') return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const { mode, level, calibrationFrames: frames } = value as Record<string, unknown>;
+  return (
+    typeof mode === 'string' &&
+    (level === undefined || typeof level === 'string') &&
+    (frames === undefined || (Number.isInteger(frames) && (frames as number) >= 0))
+  );
 }
 
 /** Whether `value` is a `[width, height]` in whole pixels. */

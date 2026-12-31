@@ -217,6 +217,11 @@ describe("safety", () => {
     expect(isSafeToOpen(control("Network & internet", "Wi-Fi, hotspot"), root)).toBe(true);
     expect(isSafeToOpen(control("System", "Reset"), deep)).toBe(false);
     expect(isSafeToOpen(control("Dark theme", "", [toggle(400)]), deep)).toBe(false);
+    // Tapping the middle of these rows would move the slider. The dump marks none of them as checkable.
+    for (const cls of ["SeekBar", "com.google.android.material.slider.Slider", "RatingBar", "NumberPicker", "Switch", "CheckBox"]) {
+      const slider = node("FrameLayout", "[60,500][1020,590]", {}, node(cls, "[60,500][1020,590]", { focusable: true }));
+      expect(isSafeToOpen(control("Brightness level", "", [slider]), root), cls).toBe(false);
+    }
   });
 });
 
@@ -248,10 +253,9 @@ class FakePhone {
   readonly taps: string[] = [];
   readonly commands: string[] = [];
   private stack: string[] = [];
-  private night = "no";
   private dumped = "";
 
-  constructor(private readonly locale = "en-US") {}
+  constructor(private readonly locale = "en-US", private night = "no") {}
 
   private readonly pages: Record<string, string[]> = {
     Settings: ["Network", "Display", "Sound", "Apps", "Battery", "Storage", "Erase all data"],
@@ -365,6 +369,21 @@ describe("captureAndroid", () => {
     await expect(captureAndroid({ out, count: 5, seedStart: 0 }, phone.adb, 0)).rejects.toThrow(/English/);
     await expect(captureAndroid({ out, count: 5, seedStart: 0, package: "a.b; reboot" }, phone.adb, 0)).rejects.toThrow(/package name/);
     expect(existsSync(join(out, "images"))).toBe(false);
+  });
+
+  it.each(["yes", "auto", "custom", "custom_schedule", "custom_bedtime"])("puts night mode back to %s", async (mode) => {
+    const phone = new FakePhone("en-US", mode);
+    await captureAndroid({ out, count: 2, seedStart: 0, explore: false }, phone.adb, 0);
+    expect(phone.commands).toContain("cmd uimode night no");
+    expect(phone.commands.slice(-2)).toEqual([`cmd uimode night ${mode}`, "rm -f /sdcard/uilens-dump.xml"]);
+  });
+
+  it("says so when the night mode could not be read, instead of guessing one", async () => {
+    const phone = new FakePhone("en-US", "unknown");
+    const messages: string[] = [];
+    await captureAndroid({ out, count: 2, seedStart: 0, explore: false, log: (message) => messages.push(message) }, phone.adb, 0);
+    expect(phone.commands.filter((command) => command.startsWith("cmd uimode night ")).at(-1)).toBe("cmd uimode night yes");
+    expect(messages.join()).toMatch(/dark theme setting could not be read/);
   });
 
   it("restores the theme and removes the dump when the run fails", async () => {

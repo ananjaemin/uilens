@@ -1,6 +1,6 @@
 [project]
 name = "uilens-trainer"
-version = "0.1.0"
+version = "0.2.1"
 description = "Clean-room training, ONNX export and evaluation pipeline for uilens micro-perception lenses."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"

@@ -264,6 +264,14 @@ describe('preprocessImage', () => {
       await expect(preprocessImage(source, 640, 32, opts)).rejects.toThrow(/has no area inside the 1000x800 image/);
     });
 
+    it.each([[[30000, 30000]], [[1e300, 1e300]]] as [[number, number]][])(
+      'refuses to allocate a crop padded to %j',
+      async (roiMinSize) => {
+        const opts = { roi: [0, 0, 9, 9] as [number, number, number, number], roiMinSize };
+        await expect(preprocessImage(source, 640, 32, opts)).rejects.toThrow(/roi padded to .* exceeds/);
+      },
+    );
+
     it('rejects a bad roiMinSize, and ignores it without a roi', async () => {
       const roiMinSize: [number, number] = [640, 0];
       await expect(preprocessImage(source, 640, 32, { roi: [0, 0, 9, 9], roiMinSize })).rejects.toThrow(/roiMinSize/);
@@ -318,6 +326,141 @@ describe('decodeDetections', () => {
     const spec = computeDynamicCanvas(1280, 640); // rows 320..351 are padding
     const raw = rawOutputs([{ role: 'button', gx: 40, gy: 86, score: 0.9, size: [4, 2] }]);
     expect(decodeDetections(raw, manifest, spec).elements).toEqual([]);
+  });
+
+  describe('padding', () => {
+    it('drops a box whose center is in the padding, even when it reaches into the image', () => {
+      const spec = computeDynamicCanvas(1280, 640); // content ends at canvas row 320
+      const at = (gy: number) => {
+        const raw = rawOutputs([{ role: 'button', gx: 40, gy, score: 0.9, size: [10, 20] }]);
+        return decodeDetections(raw, manifest, spec).elements;
+      };
+      expect(at(80)).toEqual([]); // center row 322
+      expect(at(79)).toHaveLength(1); // center row 318
+      const raw = rawOutputs([{ role: 'button', gx: 0, gy: 40, score: 0.9 }]);
+      raw.reg.fill(-0.1);
+      expect(decodeDetections(raw, manifest, spec).elements).toEqual([]);
+    });
+
+    it('uses the edges of the crop, not of its padding, with a roi', () => {
+      const crop: [number, number, number, number] = [900, 300, 1100, 400]; // 100x50 on the canvas
+      const at = (gx: number, gy: number) => {
+        const raw = rawOutputs([{ role: 'button', gx, gy, score: 0.9 }]);
+        return decodeDetections(raw, manifest, { ...SPEC, crop }).elements;
+      };
+      expect(at(24, 5)).toMatchObject([{ bbox: [1056, 324, 1100, 364], center: [1078, 344] }]);
+      expect(at(25, 5)).toEqual([]);
+      expect(at(5, 12)).toEqual([]);
+    });
+
+    it('keeps click centers on the last pixel, also in the compact text', () => {
+      const raw = rawOutputs([{ role: 'button', gx: 159, gy: 87, score: 0.9, size: [0.05, 0.05] }]);
+      raw.reg.fill(0.999);
+      const decoded = decodeDetections(raw, manifest, SPEC);
+      expect(decoded.elements).toMatchObject([{ center: [1279, 703] }]);
+      const text = formatCompactSummary({
+        ...decoded,
+        lens: manifest,
+        image: { width: 1280, height: 704 },
+        ortLatencyMs: 0,
+        totalLatencyMs: 0,
+      });
+      expect(text).toContain('@(1279,703)');
+    });
+
+    it('handles a 1x1 image', () => {
+      const spec = computeDynamicCanvas(1, 1, 640);
+      const raw = rawOutputs([{ role: 'button', gx: 80, gy: 80, score: 0.9 }]);
+      expect(decodeDetections(raw, manifest, spec).elements).toMatchObject([{ center: [0, 0] }]);
+    });
+  });
+
+  describe('broken model output', () => {
+    const cells: Cell[] = [
+      { role: 'button', gx: 40, gy: 40, score: 0.9 },
+      { role: 'link', gx: 100, gy: 40, score: 0.8 },
+    ];
+    const area = 160 * 88;
+    const button = 40 * 160 + 40;
+
+    it.each([
+      ['hm', button, NaN],
+      ['hm', button, Infinity],
+      ['wh', button, NaN],
+      ['wh', area + button, Infinity],
+      ['reg', button, NaN],
+      ['reg', area + button, -Infinity],
+      ['elemState', 3 * area + button, NaN], // occluded_behind_modal
+      ['elemState', 3 * area + button, -Infinity],
+    ] as const)('leaves out the element and falls back: %s[%i] = %d', (output, index, value) => {
+      const raw = rawOutputs(cells);
+      raw[output][index] = value;
+      const { elements, needsFallback, fallbackReasons } = decodeDetections(raw, manifest, SPEC);
+      expect(elements.map((el) => el.role)).toEqual(['link']);
+      expect({ needsFallback, fallbackReasons }).toEqual({
+        needsFallback: true,
+        fallbackReasons: ['non_finite_output'],
+      });
+    });
+
+    it.each([NaN, Infinity])('does not activate a screen state of %d', (value) => {
+      const raw = rawOutputs(cells);
+      raw.screenState[2] = value;
+      const result = decodeDetections(raw, manifest, SPEC);
+      expect(result.activeScreenStates).toEqual([]);
+      expect(result.fallbackReasons).toEqual(['non_finite_output']);
+    });
+
+    it.each([[[-10, -5]], [[-10, 5]], [[0, 5]]] as [[number, number]][])('drops a box of size %j', (size) => {
+      expect(decode([{ ...cells[0], size }, cells[1]]).elements.map((el) => el.role)).toEqual(['link']);
+    });
+  });
+
+  describe('truncation by maxDetections', () => {
+    const first: Cell = { role: 'button', gx: 20, gy: 40, score: 0.95 };
+    const second: Cell = { role: 'button', gx: 60, gy: 40, score: 0.9 };
+    const link: Cell = { role: 'link', gx: 100, gy: 40, score: 0.8 };
+    const unique = { maxDetections: 1, uniqueRoles: ['button'] };
+
+    it('does not hide a duplicate of a unique role', () => {
+      const result = decode([first, second], [], unique);
+      expect(result.elements).toHaveLength(1);
+      expect(result.truncated).toMatchObject([{ role: 'button', states: [] }]);
+      expect(result.needsFallback).toBe(true);
+      expect(result.fallbackReasons).toEqual(['truncated_role:button']);
+      expect(selectTarget(result, { role: 'button' }).reason).toBe('truncated_role:button');
+      expect(selectTarget(result, { role: 'button', allowMultiple: true }).confident).toBe(true);
+      expect(selectTarget(result, { role: 'button', minScore: 0.92 }).confident).toBe(true);
+      // Two visible ones are still reported as before.
+      const three = decode([first, second, { ...second, gx: 140 }], [], { ...unique, maxDetections: 2 });
+      expect(three.fallbackReasons).toEqual(['ambiguous_role:button']);
+      expect(selectTarget(three, { role: 'button' }).reason).toBe('ambiguous_role:button');
+    });
+
+    it('matches states, also of a weaker cut-off element', () => {
+      const states = ['active_selected'];
+      const cells = [{ ...first, states }, second, { ...second, gx: 140, score: 0.7, states }];
+      const result = decode(cells, [], { maxDetections: 1 });
+      expect(selectTarget(result, { state: 'active_selected' }).reason).toBe('truncated_state:active_selected');
+      const both = { role: 'button', state: 'active_selected' };
+      expect(selectTarget(result, both).reason).toBe('truncated_role:button');
+      expect(selectTarget(decode(cells.slice(0, 2), [], { maxDetections: 1 }), both).confident).toBe(true);
+    });
+
+    it.each<[string, Cell]>([
+      ['another role', link],
+      ['a box that overlaps the kept one', { ...second, gx: 22 }],
+      ['an unconfident duplicate', { ...second, score: 0.45 }],
+      ['an occluded duplicate', { ...second, states: ['occluded_behind_modal'] }],
+    ])('ignores %s', (_, other) => {
+      const result = decode([first, other], [], unique);
+      expect(result.fallbackReasons).toEqual([]);
+      expect(selectTarget(result, { role: 'button' }).confident).toBe(true);
+    });
+
+    it('is absent when nothing was cut off', () => {
+      expect(decode([first, link])).not.toHaveProperty('truncated');
+    });
   });
 
   describe('behind-modal suppression', () => {
@@ -562,6 +705,13 @@ describe('parseManifest', () => {
     expect(manifest).toMatchObject({ maxSide: 640, outputStride: 4, defaultThreshold: 0.35, subLenses: [] });
   });
 
+  it.each([undefined, 'int8', { mode: 'int8' }, { mode: 'int8', level: 'balanced', calibrationFrames: 64 }])(
+    'accepts quantization %j',
+    (quantization) => {
+      expect(parseManifest({ ...WEBAPP, quantization }).quantization).toEqual(quantization);
+    },
+  );
+
   it.each([
     [{ schemaVersion: 2 }, /schemaVersion/],
     [{ roles: [] }, /roles/],
@@ -569,6 +719,9 @@ describe('parseManifest', () => {
     [{ subLenses: [{ triggerScreenState: 'typo', lensDir: '../x' }] }, /typo/],
     [{ subLenses: [{ triggerScreenState: 'toast_visible', lensDir: '../x', roiMinSize: [960] }] }, /roiMinSize/],
     [{ subLenses: [{ triggerScreenState: 'toast_visible', lensDir: '../x', roiMinSize: [960, 0] }] }, /roiMinSize/],
+    [{ quantization: 8 }, /quantization/],
+    [{ quantization: { level: 'balanced' } }, /quantization/],
+    [{ quantization: { mode: 'int8', calibrationFrames: '64' } }, /quantization/],
   ])('rejects %j', (override, message) => {
     expect(() => parseManifest({ ...WEBAPP, ...override })).toThrow(message);
   });
@@ -827,6 +980,32 @@ describe('UiLensEngine', () => {
       expect(run).toHaveBeenCalledTimes(2);
     });
 
+    it('decides and caches by the options at the call, whatever the caller changes later', async () => {
+      const { engine, run } = await loadMain();
+      const options = (): Required<Pick<ObserveOptions, 'requiredRoles' | 'requiredStates' | 'uniqueRoles' | 'roi' | 'roiMinSize'>> => ({
+        requiredRoles: ['link'],
+        requiredStates: ['disabled'],
+        uniqueRoles: ['button'],
+        roi: [0, 0, 1280, 704],
+        roiMinSize: [1280, 704],
+      });
+      const file = path.join(root, 'screen.png');
+      await writeFile(file, screenshot);
+      const opts: ObserveOptions & ReturnType<typeof options> = options();
+      const pending = engine.observe(file, opts);
+      opts.requiredRoles[0] = 'button';
+      opts.requiredStates.length = 0;
+      opts.uniqueRoles.push('link');
+      opts.roi[2] = 10;
+      opts.roiMinSize[0] = 1;
+      opts.threshold = 0.99;
+      const expected = { fallbackReasons: ['missing_role:link', 'missing_state:disabled'] };
+      const first = await pending;
+      expect(first).toMatchObject({ ...expected, elements: [{ role: 'button' }] });
+      expect(await engine.observe(file, options())).toMatchObject({ ...expected, frameSkipped: true });
+      expect(run).toHaveBeenCalledTimes(1);
+    });
+
     it('is not affected by changes to a returned result', async () => {
       const { engine } = await loadMain();
       const first = await engine.observe(screenshot);
@@ -949,6 +1128,20 @@ describe('UiLensEngine', () => {
         expect((await engine.observe(rawFrame(0))).frameSkipped).toBeUndefined();
       });
 
+      it('matches running frames by their options at the call', async () => {
+        const { engine, run } = await loadMain();
+        const opts = { uniqueRoles: ['button'], requiredRoles: ['link'] };
+        const first = engine.observe(screenshot, opts);
+        opts.requiredRoles[0] = 'button';
+        const changed = engine.observe(screenshot, opts);
+        opts.requiredRoles[0] = 'dialog';
+        const twin = engine.observe(screenshot, { uniqueRoles: ['button'], requiredRoles: ['link'] });
+        const observations = await Promise.all([first, changed, twin]);
+        expect(observations.map((o) => o.fallbackReasons)).toEqual([['missing_role:link'], [], ['missing_role:link']]);
+        expect(observations.map((o) => o.frameSkipped ?? false)).toEqual([false, false, true]);
+        expect(run).toHaveBeenCalledTimes(2);
+      });
+
       it('shares an error with the frames that waited, then runs again', async () => {
         const { engine, run } = await loadMain();
         run.mockRejectedValueOnce(new Error('out of memory'));
@@ -970,9 +1163,19 @@ describe('UiLensEngine', () => {
         expect(large.run).toHaveBeenCalledTimes(2);
 
         const { engine, run } = await loadMain({ skipIdentical: true, maxRecentBytes: 2 * length });
-        const frames = Promise.all([1, 2, 3, 3, 1].map((fill) => engine.observe(rawFrame(fill))));
+        // Only the two frames that finish last are remembered, so the third one must not finish first.
+        const answer = run.getMockImplementation()!;
+        let finishThird = () => {};
+        const othersDone = new Promise<void>((resolve) => (finishThird = resolve));
+        run.mockImplementation(async (feeds) => {
+          if (feeds.image.data[0] === Math.fround(normalize(3, 0))) await othersDone;
+          return answer(feeds);
+        });
+        const frames = [1, 2, 3, 3, 1].map((fill) => engine.observe(rawFrame(fill)));
         expect(inFlight(engine).map(({ bytes }) => bytes[0])).toEqual([1, 2]);
-        expect((await frames).map((o) => o.frameSkipped ?? false)).toEqual([false, false, false, false, true]);
+        await Promise.all(frames.slice(0, 2));
+        finishThird();
+        expect((await Promise.all(frames)).map((o) => o.frameSkipped ?? false)).toEqual([false, false, false, false, true]);
         expect(run).toHaveBeenCalledTimes(4);
         // A frame there was no room for is still remembered once it is done.
         expect((await engine.observe(rawFrame(3))).frameSkipped).toBe(true);
@@ -1034,6 +1237,70 @@ describe('UiLensEngine', () => {
     expect(observation.image).toEqual({ width: 1600, height: 1200 });
     const button = half.elements.find((el) => el.role === 'button');
     expect(button?.bbox).toEqual([960, 680, 1040, 720]);
+  });
+
+  describe('command line', () => {
+    let exitCode: typeof process.exitCode;
+    beforeEach(() => {
+      exitCode = process.exitCode;
+      process.exitCode = undefined;
+    });
+    afterEach(() => {
+      process.exitCode = exitCode;
+      vi.restoreAllMocks();
+    });
+
+    /** Runs the real `cli.ts`, which starts on import, until it prints. */
+    async function runCli(...args: string[]) {
+      vi.resetModules();
+      vi.spyOn(process, 'argv', 'get').mockReturnValue(['node', 'uilens', ...args]);
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await import('../cli.js');
+      await vi.waitFor(() => expect(log.mock.calls.length + error.mock.calls.length).toBeGreaterThan(0), 5000);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const text = (spy: typeof log) => spy.mock.calls.map(([line]) => line).join('\n');
+      return { stdout: text(log), stderr: text(error), code: process.exitCode ?? 0 };
+    }
+
+    it('prints help and exits with 0', async () => {
+      const { stdout, stderr, code } = await runCli('--help');
+      expect(stdout).toMatch(/--roi .*--target-role/);
+      expect([stderr, code]).toEqual(['', 0]);
+    });
+
+    it.each([
+      ['--nope'],
+      ['--roi', '1,2,3'],
+      ['--roi', '1,,3,4'],
+      ['--roi', '1,2,x,4'],
+      ['--roi', '5,2,3,4'],
+    ])('exits with 2 on %s %s', async (...flags) => {
+      const { stdout, stderr, code } = await runCli('observe', 'a.png', '--lens', 'x', ...flags.filter(Boolean));
+      expect([stdout, code]).toEqual(['', 2]);
+      expect(stderr).toMatch(/--(roi must be|nope)/);
+    });
+
+    it('observes a roi and picks the target', async () => {
+      await writeLens('main', TINY_LENS_MANIFEST);
+      await writeFile(path.join(mainDir(), 'model.onnx'), Buffer.from(TINY_LENS_ONNX_BASE64, 'base64'));
+      const file = path.join(root, 'screen.png');
+      const red = await solidPng(4, 4, { r: 255, g: 0, b: 0 });
+      await sharp({ create: { width: 640, height: 320, channels: 3, background: { r: 0, g: 0, b: 0 } } })
+        .composite([{ input: red, left: 200, top: 100 }, { input: red, left: 400, top: 200 }])
+        .png()
+        .toFile(file);
+      const observe = (...flags: string[]) => runCli('observe', file, '--lens', mainDir(), '--target-role', 'button', ...flags);
+
+      expect((await observe()).stdout).toContain('target: none (ambiguous_role:button)');
+      vi.restoreAllMocks();
+      const { stdout, code } = await observe('--roi', '160,80,320,160');
+      expect(stdout).toMatch(/target: e1 button @\(202,102\) \d\.\d\d$/);
+      expect(code).toBe(0);
+      vi.restoreAllMocks();
+      const json = JSON.parse((await observe('--roi', '160,80,320,160', '--format', 'json')).stdout);
+      expect(json.targetSelection).toMatchObject({ confident: true, element: { id: 'e1' } });
+    });
   });
 
   it('rejects a model whose outputs do not match the manifest', async () => {

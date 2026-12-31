@@ -42,6 +42,26 @@ Clicks through the DOM, then asserts `modal_dimmed`, `toast_visible` and `suppre
 node examples/recipes/playwright-hybrid.mjs
 ```
 
+### Playwright Test fixture: [`playwright-fixture.mjs`](./playwright-fixture.mjs)
+
+Copy this file next to your `@playwright/test` specs. It loads the lens once per worker and adds two helpers:
+
+- `lens.see()` reads the page, and fails the test when `needsFallback` is true.
+- `lens.click({ role })` clicks only when `selectTarget` finds exactly one enabled match.
+
+When a test fails, the last screenshot the lens read and its result are attached to the report.
+
+```js
+import { test, expect } from "./playwright-fixture.mjs";
+test.use({ lensDir: "runs/my-lens" });
+
+test("closes the dialog", async ({ page, lens }) => {
+  await page.goto("/board?modal=1");
+  await lens.click({ role: "modal_close" });
+  expect((await lens.see()).activeScreenStates).not.toContain("modal_dimmed");
+});
+```
+
 ### Capture from Playwright: [`playwright-auto-capture.mjs`](./playwright-auto-capture.mjs)
 
 Turns a Playwright flow you already have into a labeled dataset. The test body stays the same: create a collector, `attach(page)`, then `finish()`. The recipe runs on the `PulseBoard` demo and needs no lens.
@@ -59,9 +79,14 @@ node packages/capture/dist/cli.js record --url http://localhost:3000 --out data/
 node packages/capture/dist/cli.js routes --storybook http://localhost:6006 --out data/my-app
 ```
 
+Two options for `generic`, `routes` and `record`:
+
+- `--roles button,link,node` lists every role the dataset may contain, instead of the 12 web roles. Any other role on a page stops the capture. Pass the same list to `uilens-train --roles`.
+- `--merge-canvas-hook` keeps the HTML labels as well as those from `window.__UILENS_CANVAS_GT__()`, for a `<canvas>` inside a normal page.
+
 ### Mobile: [`agent-device-loop.sh`](./agent-device-loop.sh)
 
-Takes a screenshot, finds a role, presses its center and prints the time for each part. It exits with code 3, without pressing, when the lens is unsure.
+Takes a screenshot, finds a role, presses its center and prints the time for each part. It presses only when exactly one enabled element matches. Otherwise it exits without pressing: code 3 when the lens is unsure or several elements match, code 1 when the role is missing or disabled.
 
 ```bash
 agent-device open MyApp
@@ -81,9 +106,51 @@ The script starts a new CLI for each step, so model loading is added to the infe
 
 ### Agents: [`mcp-config.json`](./mcp-config.json)
 
-Pairs Playwright MCP with `uilens` MCP. Copy it to your client's config, for example `.mcp.json` in the repo root. The paths are relative, so use absolute ones if your client starts servers elsewhere.
+Pairs Playwright MCP with `uilens` MCP. **Use absolute paths**: many clients start servers outside your project, where a relative `--lens` finds nothing. This prints the config with the paths of this clone filled in. Copy the output to your client's config, such as `.mcp.json` (Claude Code) or `.cursor/mcp.json` (Cursor):
+
+```bash
+sed "s|/ABSOLUTE/PATH/TO/uilens|$PWD|g" examples/recipes/mcp-config.json
+```
+
+Codex reads TOML, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.uilens]
+command = "node"
+args = ["/ABSOLUTE/PATH/TO/uilens/packages/mcp/dist/index.js", "--lens", "/ABSOLUTE/PATH/TO/uilens/runs/webapp-lens"]
+```
+
+Without a clone, use `npx` with `["-y", "@uilens/mcp", "--lens", "/absolute/path/to/my-lens"]`.
+
+The loop:
 
 1. `browser_take_screenshot` saves a PNG. Keep the default `css` scale so image pixels match click coordinates.
 2. `observe_screen` with `imagePath` returns compact text. Boxes are off by default to save tokens.
 3. `browser_mouse_click_xy` clicks a returned center. It needs `--caps=vision`, which the config sets.
 4. If the result says `needs_fallback: true`, the agent should look at the image itself.
+
+`observe_screen` options that make a click safer or a read cheaper:
+
+| Option | What it does |
+|---|---|
+| `target: { role, state, minScore }` | Returns the one element to act on, or `target: none (<reason>)` when it is missing or ambiguous |
+| `target.source: "sub_lens"` | Picks from the sub-lens, e.g. an embedded canvas. The checks in the next row then apply only to the sub-lens. If it did not run, the reason is `sub_lens_not_triggered` or `sub_lens_error` |
+| `requiredRoles`, `requiredStates`, `uniqueRoles` | Sets `needs_fallback` when a role or state is missing, or a role matches twice |
+| `roi: [x1, y1, x2, y2]` | Reads only this part of the image. Coordinates stay in full-image pixels |
+| `subLensRoi` | The same, for the sub-lens only |
+
+Unknown options are errors, so a typo cannot turn off a check. `list_lenses` shows the roles, element states and path of each loaded lens, and which one is the default.
+
+**Hot reload:** re-compile into the same directory and the next call uses the new lens, with no restart. This covers sub-lenses too. If the new files are incomplete or broken, calls return an error. The old lens stays loaded and serves again if you restore its files.
+
+### Long loops in your own code
+
+Two `@uilens/runtime` features that MCP does not expose:
+
+```js
+const engine = await UiLensEngine.load("runs/my-lens", { skipIdentical: true });
+const seen = await engine.observe({ data, width, height, channels: 3 }); // raw RGB, or 4 for RGBA
+```
+
+- **Raw pixels** skip PNG decoding when you already have a decoded frame, e.g. from a video stream.
+- **`skipIdentical`** returns the earlier result, marked `frameSkipped`, when the same bytes and options were seen in the last few frames.

@@ -1,4 +1,5 @@
-import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -26,7 +27,13 @@ beforeAll(async () => {
     "/old/iframe.html": story,
     "/broken/index.json": JSON.stringify({ v: 5, entries: { "x--y": { id: "x--y", type: "story" } } }),
     "/broken/iframe.html": `<body class="sb-show-errordisplay"><button>Error</button>`,
-    "/away": `<button>Away</button><script>setInterval(() => location.replace("/away?" + Math.random()), 40)</script>`,
+    // Moves on whenever its labels are read. The next address and the label both change each time, so
+    // no two reads can match, whether or not the navigation is through in between.
+    "/away": `<script>let reads = 0; window.__UILENS_CANVAS_GT__ = () => {
+      location.replace("/away?" + (Number(location.search.slice(1)) + 1));
+      return { screen_states: [], elements: [{ bbox: [10, 10, 60, 60], role: "button", states: [], text: "Away " + reads++ }] };
+    }</script>`,
+    "/account": `<!doctype html><button></button><script>document.querySelector("button").textContent = document.cookie + " " + localStorage.getItem("user")</script>`,
   });
 });
 afterAll(() => app.close());
@@ -90,6 +97,33 @@ describe.concurrent("captureRoutes", () => {
     await expect(captureRoutes({ out, url: app.url, routes: ["/canvas"] })).rejects.toThrow(/unknown role "node_1"/);
   });
 
+  it("keeps credentials in addresses out of the dataset and the messages", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    await captureRoutes({ out, url: app.url, routes: ["/settings?tab=a&token=s3cr3t#/x?code=s3cr3t", "/missing?api_key=s3cr3t"], count: 2, log });
+    expect(groupsOf(await readFrames(out))).toEqual(["/settings?tab=a&token=REDACTED#/x?code=REDACTED"]);
+    expect(messages).toEqual([expect.stringMatching(/^Left out \/missing\?api_key=REDACTED: .*api_key=REDACTED returned HTTP 404/)]);
+    expect(await readFile(join(out, "dataset.jsonl"), "utf8") + messages.join()).not.toContain("s3cr3t");
+  });
+
+  it("signs in with a saved storage state", async ({ expect, onTestFinished }) => {
+    const { dir, out } = await setUp();
+    onTestFinished(dir.remove);
+    const storageState = join(dir.path, "state.json");
+    const options = { out, url: app.url, routes: ["/account"], count: 1, storageState };
+    await expect(captureRoutes(options)).rejects.toThrow(/Cannot read the storage state: .*ENOENT/);
+    await writeFile(storageState, "s3cr3t cookie");
+    await expect(captureRoutes(options)).rejects.toThrow(/^\S*state\.json is not a Playwright storage state/);
+    expect(existsSync(out)).toBe(false);
+
+    await writeFile(storageState, JSON.stringify({
+      cookies: [{ name: "sid", value: "1", domain: "127.0.0.1", path: "/", expires: -1, httpOnly: false, secure: false, sameSite: "Lax" }],
+      origins: [{ origin: app.url, localStorage: [{ name: "user", value: "Ada" }] }],
+    }));
+    await captureRoutes(options);
+    expect((await readFrames(out))[0]!.elements.map(({ text }) => text)).toEqual(["sid=1 Ada"]);
+  });
+
   it("discovers stories and skips docs", async ({ expect, onTestFinished }) => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);
@@ -112,6 +146,10 @@ describe.concurrent("captureRoutes", () => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);
     await expect(captureRoutes({ out, storybook: `${app.url}/none` })).rejects.toThrow(/No Storybook index at .*\/none\/ \(.*index\.json: HTTP 404\)/);
+    const authed = new URL(`${app.url}/none`);
+    authed.username = "alice";
+    authed.password = "s3cr3tpass";
+    await expect(captureRoutes({ out, storybook: authed.href })).rejects.toThrow(/^((?!s3cr3tpass).)*REDACTED@/);
     await expect(captureRoutes({ out, storybook: `${app.url}/broken/index.html`, log })).rejects.toThrow(/No frames were captured/);
     expect(messages).toEqual(["Left out x--y: the story failed to render"]);
   });

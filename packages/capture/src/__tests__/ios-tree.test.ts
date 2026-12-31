@@ -78,6 +78,58 @@ describe("parseIosSnapshot", () => {
     expect(JSON.stringify(screen)).not.toContain("hunter2");
   });
 
+  it("never keeps text from a password field, however the snapshot names it", () => {
+    const secret = (y: number, attrs: Tree["node"] = {}, ...children: Tree[]) =>
+      node("Other", [120, y, 250, 40], { kind: "SecureTextField", label: "s3cr3t", value: "s3cr3t", ...attrs }, ...children);
+    const screen = parse([
+      secret(200),
+      node("Other", [16, 260, 370, 40], { kind: "text-field", password: true, value: "s3cr3t" }),
+      // A row without a label takes its text from what is inside it.
+      node("Cell", [16, 320, 370, 52], { value: "s3cr3t" }, node("StaticText", [20, 330, 80, 20], { label: "PIN" }), secret(326, {}, node("StaticText", [130, 330, 90, 20], { label: "s3cr3t" }))),
+      // The same box twice, once without any sign that it is a password.
+      node("TextField", [120, 400, 250, 40], { value: "s3cr3t" }), secret(400),
+    ]);
+    expect(brief(screen)).toEqual([["text_input", ""], ["text_input", ""], ["menu_item", "PIN"], ["text_input", ""], ["text_input", ""]]);
+    expect(JSON.stringify(screen.elements)).not.toContain("s3cr3t");
+  });
+
+  it("keeps no text from a control inside a password field", () => {
+    const screen = parse([
+      navigation("Sign in", node("SecureTextField", [16, 70, 370, 40], {}, node("StaticText", [20, 75, 90, 20], { label: "s3cr3t" }))),
+      node("SecureTextField", [16, 200, 370, 60], {},
+        // Neither of these says that it is a password. The second one is two levels down.
+        node("TextField", [20, 205, 200, 20], { value: "s3cr3t" }),
+        node("Other", [20, 230, 300, 28], {}, node("TextField", [20, 232, 200, 20], { value: "s3cr3t", label: "s3cr3t" }))),
+      node("TextField", [16, 300, 370, 40], { value: "alice" }),
+    ]);
+    expect(brief(screen)).toEqual([["text_input", ""], ["text_input", ""], ["text_input", ""], ["text_input", ""], ["text_input", "alice"]]);
+    expect(screen.title).toBe("Sign in");
+    expect(JSON.stringify(screen)).not.toContain("s3cr3t");
+  });
+
+  it("does not take text that is only shown for a text field", () => {
+    // Attributes as agent-device 0.22 reports them on iOS 27. `editable` is true for all of these.
+    const text = { editable: true, password: false };
+    const paragraph = (y: number) => node("StaticText", [36, y, 310, 48], { role: "_AXUITextViewParagraphElement", value: "Allow Apple to store your searches." });
+    const footer = node("TextView", [36, 215, 330, 48], { ...text, kind: "text-view", role: "UITextView", value: "Allow Apple to store your searches." }, paragraph(215));
+    const note = node("TextView", [36, 535, 330, 22], { ...text, kind: "text-view", role: "UITextView", label: "Notes", value: "hello there" }, node("Other", [36, 535, 330, 22], { role: "_UIScrollViewScrollIndicator" }));
+    expect(brief(parse([footer, note]))).toEqual([["text_input", "hello there"]]);
+
+    const { editable: _, ...unknown } = text;
+    expect(brief(parse([node("TextView", [36, 215, 330, 48], { ...unknown, value: "Read only" }), node("TextField", [36, 300, 330, 40], { ...unknown, value: "Name" })]))).toEqual([["text_input", "Name"]]);
+
+    // Health Details: the value at the end of a row is no field until someone taps Edit.
+    const value = (y: number, attrs: Tree["node"] = {}) => node("TextField", [283, y + 16, 67.67, 22], { ...text, value: "Not Set", ...attrs });
+    expect(brief(parse([list(cell(420, "Blood Type", {}, value(420)), cell(480, "Sex", {}, value(480, { type: "TextView" })))]))).toEqual([["menu_item", "Blood Type"], ["menu_item", "Sex"]]);
+    // Fields in a form fill the row or what the title leaves of it, and one with focus is a field at any size.
+    expect(brief(parse([list(
+      cell(420, "", {}, node("TextField", [36, 435, 330, 22], { ...text, value: "First name" })),
+      cell(480, "Name", {}, node("TextField", [140, 495, 230, 22], { ...text, value: "iPhone" })),
+      cell(540, "Weight", {}, value(540, { focused: true })),
+      cell(600, "Code", {}, node("SecureTextField", [283, 616, 67, 22], text)),
+    )])).filter(([role]) => role === "text_input")).toEqual([["text_input", "First name"], ["text_input", "iPhone"], ["text_input", "Not Set"], ["text_input", ""]]);
+  });
+
   it("marks toggles and disabled controls", () => {
     const toggle = (y: number, attrs: Tree["node"]) => node("Switch", [320, y, 51, 31], attrs);
     expect(brief(parse([
@@ -236,6 +288,8 @@ describe("isSafeToOpenIos", () => {
     expect(isSafeToOpenIos(button, { root: true })).toBe(false);
     expect(isSafeToOpenIos(row(""), { root: true })).toBe(false);
     expect(isSafeToOpenIos(row("General", { enabled: false }), { root: true })).toBe(false);
+    // A tap on the centre of these would land on something else.
+    expect([true, false, undefined].map((hittable) => isSafeToOpenIos(row("General", { hittable }), { root: true }))).toEqual([true, false, true]);
     expect([true, false].map((root) => isSafeToOpenIos(tab, { root }))).toEqual([true, false]);
   });
 });

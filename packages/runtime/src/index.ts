@@ -26,4 +26,5 @@ export type {
   RawImageInput,
   ScreenObservation,
   SubLensRule,
+  TruncatedCandidate,
 } from './types.js';

@@ -83,7 +83,8 @@ export interface CaptureOptions {
   roles?: readonly string[];
   /**
    * Generic, routes and record only: on pages that define `window.__UILENS_CANVAS_GT__()`, keep the
-   * labels from the HTML as well as those from the hook. Default false.
+   * labels from the HTML as well as those from the hook. A control that both describe is kept once,
+   * as the hook labels it. Default false.
    */
   mergeCanvasHook?: boolean;
 }
@@ -121,6 +122,11 @@ export interface RoutesCaptureOptions extends Omit<CaptureOptions, "count" | "se
   routesFile?: string;
   /** Storybook address. Every story in its index is captured; docs pages are not. */
   storybook?: string;
+  /**
+   * File written by Playwright's `context.storageState({ path })`, to capture pages behind a login.
+   * The Storybook index itself is read without it.
+   */
+  storageState?: string;
   /** Receives progress messages. */
   log?: (message: string) => void;
 }

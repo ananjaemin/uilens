@@ -37,6 +37,8 @@ export interface LensManifest {
   elemStates: string[];
   screenStates: string[];
   subLenses: SubLensRule[];
+  /** How the model was quantized. Absent for FP32. Informational: the runtime does not use it. */
+  quantization?: string | { mode: string; level?: string; calibrationFrames?: number };
 }
 
 /**
@@ -63,9 +65,13 @@ export interface DetectedElement {
   role: string;
   states: string[];
   bbox: BBox;
+  /** Where to click: always a pixel inside the image. */
   center: [x: number, y: number];
   score: number;
 }
+
+/** An interactive element that `maxDetections` cut off. */
+export type TruncatedCandidate = Pick<DetectedElement, 'role' | 'states' | 'score'>;
 
 /** What runs the model. */
 export type Execution = 'cpu' | 'coreml';
@@ -91,11 +97,18 @@ export interface ScreenObservation {
   /** Elements hidden behind a modal, kept for inspection. */
   occludedElements: DetectedElement[];
   suppressedOccluded: number;
+  /**
+   * What `maxDetections` cut off: the best candidate of each combination of role and states that
+   * overlaps none of the elements above. Absent when nothing was.
+   */
+  truncated?: TruncatedCandidate[];
   /** True when this result is too weak to act on and a VLM should look instead. */
   needsFallback: boolean;
   /**
    * Why `needsFallback` is set, empty when it is not: `no_detections`, `low_mean_confidence`,
-   * `missing_role:x`, `missing_state:x` or `ambiguous_role:x`.
+   * `missing_role:x`, `missing_state:x`, `ambiguous_role:x`, `truncated_role:x` (`maxDetections`
+   * cut off an element of a unique role) or `non_finite_output` (the model returned NaN or
+   * infinite values; elements they affect are left out).
    */
   fallbackReasons: string[];
   subLensResult?: ScreenObservation;

@@ -1,4 +1,4 @@
-import { unmapBox } from './preprocess.js';
+import { contentBox, unmapBox } from './preprocess.js';
 import { DEFAULT_FALLBACK_THRESHOLD, targetFallbackReasons } from './target.js';
 import type {
   BBox,
@@ -7,6 +7,7 @@ import type {
   LensManifest,
   ObserveOptions,
   ScreenObservation,
+  TruncatedCandidate,
 } from './types.js';
 
 const DEFAULT_MAX_DETECTIONS = 64;
@@ -34,6 +35,7 @@ export type DecodedScreen = Pick<
   | 'elements'
   | 'occludedElements'
   | 'suppressedOccluded'
+  | 'truncated'
   | 'needsFallback'
   | 'fallbackReasons'
 >;
@@ -73,7 +75,7 @@ export function findPeaks(
       for (let gx = 0; gx < featW; gx++) {
         const score = hm[role * area + gy * featW + gx];
         if (!(score >= threshold) || score <= cutoff) continue;
-        if (!isLocalMax(role * area, gx, gy, score)) continue;
+        if (!isLocalMax(hm, role * area, gx, gy, featW, featH)) continue;
         peaks.push({ role, gx, gy, score });
         if (peaks.length >= bufferSize) {
           peaks = peaks.sort(byScore).slice(0, Math.ceil(limit));
@@ -83,15 +85,23 @@ export function findPeaks(
     }
   }
   return peaks;
+}
 
-  function isLocalMax(offset: number, gx: number, gy: number, score: number): boolean {
-    for (let y = Math.max(0, gy - 1); y <= Math.min(featH - 1, gy + 1); y++) {
-      for (let x = Math.max(0, gx - 1); x <= Math.min(featW - 1, gx + 1); x++) {
-        if (hm[offset + y * featW + x] > score) return false;
-      }
+function isLocalMax(
+  hm: Float32Array,
+  offset: number,
+  gx: number,
+  gy: number,
+  featW: number,
+  featH: number,
+): boolean {
+  const score = hm[offset + gy * featW + gx];
+  for (let y = Math.max(0, gy - 1); y <= Math.min(featH - 1, gy + 1); y++) {
+    for (let x = Math.max(0, gx - 1); x <= Math.min(featW - 1, gx + 1); x++) {
+      if (hm[offset + y * featW + x] > score) return false;
     }
-    return true;
   }
+  return true;
 }
 
 /** Highest first. Sorting is stable, so equal scores stay in scan order. */
@@ -107,6 +117,15 @@ export function iou(a: BBox, b: BBox): number {
   return intersection / (boxArea(a) + boxArea(b) - intersection);
 }
 
+/** Comparisons would silently drop NaN scores. NaN and infinity times zero are NaN. */
+export function isFiniteOutput({ hm, wh, reg, elemState, screenState }: RawDetections): boolean {
+  let sum = 0;
+  for (const data of [hm, wh, reg, elemState, screenState]) {
+    for (let i = 0; i < data.length; i++) sum += data[i] * 0;
+  }
+  return sum === 0;
+}
+
 export function decodeDetections(
   raw: RawDetections,
   manifest: LensManifest,
@@ -120,37 +139,58 @@ export function decodeDetections(
   const iouThreshold = opts.iouThreshold ?? DEFAULT_IOU_THRESHOLD;
 
   const activeScreenStates = manifest.screenStates.filter(
-    (_, i) => raw.screenState[i] >= manifest.screenStateThreshold,
+    (_, i) =>
+      Number.isFinite(raw.screenState[i]) && raw.screenState[i] >= manifest.screenStateThreshold,
   );
   const screenStateScores = Object.fromEntries(
     manifest.screenStates.map((name, i) => [name, raw.screenState[i]]),
   );
 
-  const limit = opts.maxDetections ?? DEFAULT_MAX_DETECTIONS;
-  const candidates = findPeaks(raw.hm, manifest.roles.length, featW, featH, threshold, limit)
-    .sort(byScore)
-    .slice(0, limit);
+  const [left, top, right, bottom] = contentBox(spec);
+  const contentW = (right - left) * (spec.resizedW / spec.origW);
+  const contentH = (bottom - top) * (spec.resizedH / spec.origH);
 
   const kept: Omit<DetectedElement, 'id'>[] = [];
+  /** Null when a score is broken: a NaN state must not pass for "not occluded". */
+  const statesAt = (cell: number): string[] | null => {
+    const states: string[] = [];
+    for (let s = 0; s < manifest.elemStates.length; s++) {
+      const score = raw.elemState[s * area + cell];
+      if (!Number.isFinite(score)) return null;
+      if (score >= manifest.elemStateThreshold) states.push(manifest.elemStates[s]);
+    }
+    return states;
+  };
+  /** Null when there is no real box at the cell or it overlaps a better one in `kept`. */
+  const boxAt = (cell: number): BBox | null => {
+    const cx = ((cell % featW) + raw.reg[cell]) * stride;
+    const cy = (Math.floor(cell / featW) + raw.reg[area + cell]) * stride;
+    const w = raw.wh[cell] * stride;
+    const h = raw.wh[area + cell] * stride;
+    // Written so that a NaN center fails too. A center in the padding is not on the screen.
+    if (!(cx >= 0 && cx < contentW && cy >= 0 && cy < contentH)) return null;
+    if (!(w > 0 && w < Infinity && h > 0 && h < Infinity)) return null;
+    const bbox = unmapBox(cx, cy, w, h, spec);
+    if (!(boxArea(bbox) > 0)) return null;
+    return kept.some((other) => iou(other.bbox, bbox) > iouThreshold) ? null : bbox;
+  };
+
+  const limit = opts.maxDetections ?? DEFAULT_MAX_DETECTIONS;
+  const peaks = findPeaks(raw.hm, manifest.roles.length, featW, featH, threshold, limit).sort(byScore);
+  const candidates = peaks.slice(0, limit);
   for (const { role, gx, gy, score } of candidates) {
-    const cell = gy * featW + gx;
-    const bbox = unmapBox(
-      (gx + raw.reg[cell]) * stride,
-      (gy + raw.reg[area + cell]) * stride,
-      raw.wh[cell] * stride,
-      raw.wh[area + cell] * stride,
-      spec,
-    );
-    // A box that lies entirely in the padding collapses to zero area once clamped.
-    if (!(boxArea(bbox) > 0)) continue;
-    if (kept.some((other) => iou(other.bbox, bbox) > iouThreshold)) continue;
+    const states = statesAt(gy * featW + gx);
+    const bbox = boxAt(gy * featW + gx);
+    if (!states || !bbox || !Number.isFinite(score)) continue;
     kept.push({
       role: manifest.roles[role],
-      states: manifest.elemStates.filter(
-        (_, s) => raw.elemState[s * area + cell] >= manifest.elemStateThreshold,
-      ),
+      states,
       bbox,
-      center: [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2],
+      // The right and bottom edges of a box are one past the last pixel, which cannot be clicked.
+      center: [
+        Math.min((bbox[0] + bbox[2]) / 2, right - 1),
+        Math.min((bbox[1] + bbox[3]) / 2, bottom - 1),
+      ],
       score,
     });
   }
@@ -161,13 +201,17 @@ export function decodeDetections(
   const isHidden = (el: { states: string[] }) => suppress && el.states.includes(OCCLUDED_STATE);
   const elements = kept.filter((el) => !isHidden(el)).map((el, i) => ({ id: `e${i + 1}`, ...el }));
   const occludedElements = kept.filter(isHidden).map((el, i) => ({ id: `o${i + 1}`, ...el }));
+  // `findPeaks` drops peaks only once it has found more than the limit.
+  const truncated = peaks.length < limit ? [] : findTruncated(candidates.at(-1));
+
   const fallbackReasons = [
+    ...(isFiniteOutput(raw) ? [] : ['non_finite_output']),
     ...weaknessReasons(
       elements,
       activeScreenStates,
       opts.fallbackThreshold ?? DEFAULT_FALLBACK_THRESHOLD,
     ),
-    ...targetFallbackReasons(elements, opts),
+    ...targetFallbackReasons(elements, opts, truncated),
   ];
 
   return {
@@ -176,9 +220,71 @@ export function decodeDetections(
     elements,
     occludedElements,
     suppressedOccluded: occludedElements.length,
+    ...(truncated.length > 0 && { truncated }),
     needsFallback: fallbackReasons.length > 0,
     fallbackReasons,
   };
+
+  /**
+   * Of the peaks that rank after `last`, the best of each role and states: enough to tell that a
+   * target may not be the only one. A second scan, so that a crowded heatmap needs neither a list of
+   * all its peaks nor a sort. The cheap checks come first, and what does not depend on the role is
+   * worked out once per cell.
+   */
+  function findTruncated(last: Peak | undefined): TruncatedCandidate[] {
+    const { hm } = raw;
+    const lastIndex = last ? (last.role * featH + last.gy) * featW + last.gx : -1;
+    const lastScore = last?.score ?? Infinity;
+    /** Per cell: 0 when not looked at yet, -1 when unusable, else 1 + index in `stateSets`. */
+    const cells = new Int32Array(area);
+    const hasBox = new Uint8Array(area);
+    const stateSets: string[][] = [];
+    const stateSetIds = new Map<string, number>();
+    const found: { index: number; candidate: TruncatedCandidate }[] = [];
+    for (let role = 0; role < manifest.roles.length; role++) {
+      /** By index in `stateSets`. */
+      const best: typeof found = [];
+      const bestScores: number[] = [];
+      for (let cell = 0; cell < area; cell++) {
+        const index = role * area + cell;
+        const score = hm[index];
+        if (!(score >= threshold) || score > lastScore || !Number.isFinite(score)) continue;
+        if (score === lastScore && index <= lastIndex) continue;
+        if (cells[cell] === 0) cells[cell] = stateSetId(cell);
+        if (cells[cell] < 0) continue;
+        const id = cells[cell] - 1;
+        if (score <= bestScores[id]) continue;
+        if (!isLocalMax(hm, role * area, cell % featW, Math.floor(cell / featW), featW, featH)) continue;
+        if (!hasBox[cell]) {
+          if (!boxAt(cell)) {
+            cells[cell] = -1;
+            continue;
+          }
+          hasBox[cell] = 1;
+        }
+        bestScores[id] = score;
+        best[id] = { index, candidate: { role: manifest.roles[role], states: stateSets[id], score } };
+      }
+      // `filter` skips the holes.
+      found.push(...best.filter(() => true));
+    }
+    return found
+      .sort((a, b) => b.candidate.score - a.candidate.score || a.index - b.index)
+      .map(({ candidate }) => candidate);
+
+    /** What `cells` holds for the cell, before its box is checked. */
+    function stateSetId(cell: number): number {
+      const states = statesAt(cell);
+      if (!states || isHidden({ states })) return -1;
+      const key = states.join('\n');
+      let id = stateSetIds.get(key);
+      if (id === undefined) {
+        id = stateSets.push(states);
+        stateSetIds.set(key, id);
+      }
+      return id;
+    }
+  }
 }
 
 function weaknessReasons(

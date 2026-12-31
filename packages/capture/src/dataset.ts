@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import {
   ELEMENT_STATES,
   SCREEN_STATES,
@@ -13,13 +13,10 @@ import {
   type Viewport,
 } from "./types.js";
 
-/** Wait for every operation in a batch before returning an error or starting the next batch. */
+/** Try `run` on every item, a bounded number at a time. A failure stops neither its batch nor the next ones. */
 async function inBatches<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
   const size = 16;
-  for (let i = 0; i < items.length; i += size) {
-    const results = await Promise.allSettled(items.slice(i, i + size).map(run));
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-  }
+  for (let i = 0; i < items.length; i += size) await Promise.allSettled(items.slice(i, i + size).map(run));
 }
 
 export interface FrameInput extends PageGroundTruth {
@@ -34,29 +31,57 @@ export function validatePrefix(prefix: string): void {
   if (!/^\w[\w-]*$/.test(prefix)) throw new Error(`prefix "${prefix}" may only contain letters, digits, "_" and "-"`);
 }
 
+/** The rules of the trainer's `--roles`, so that every dataset can be trained with the roles it was captured with. */
+export function validateRoles(roles: readonly string[]): void {
+  for (const role of roles) {
+    if (!role.trim()) throw new Error("roles must not be empty");
+    if (role !== role.trim() || role.includes(",")) throw new Error(`role "${role}" must not contain commas or start or end with a space`);
+  }
+  const repeated = roles.find((role, index) => roles.indexOf(role) !== index);
+  if (repeated !== undefined) throw new Error(`roles must be unique, but "${repeated}" is listed twice`);
+}
+
+const alreadyExists = (manifest: string) => new Error(`${manifest} already exists. Pass --overwrite to replace it, or choose another --out.`);
+
 /**
  * Writes images as they arrive and `dataset.jsonl` once, when the run is complete.
- * With `overwrite`, new images wait in a staging folder until then, so a run that
- * fails leaves the previous dataset as it was.
+ * With `overwrite`, every run puts its images in a folder of its own below `images/`.
+ * Replacing `dataset.jsonl` is then the only step that touches the previous dataset,
+ * so a run that fails at any point leaves it as it was.
+ *
+ * Runs that overwrite the same dataset at once need no lock: the last one to finish wins. Each has its
+ * own folder and temporary file, and a folder is published at most once. So a folder that was read from
+ * `dataset.jsonl` and then replaced is never used again and is safe to delete.
+ * If two processes switch within the same instant, the folder of the first can stay behind unused.
  */
 export class DatasetWriter {
   private readonly frames: DatasetFrame[] = [];
   private readonly hashes = new Set<string>();
-  /** Folder with the new images of an `overwrite` run. Created with the first frame. */
-  private staging?: string;
+  /** Unique to this run. Folder name for the images of an `overwrite` run. */
+  private readonly generation: string;
+  private readonly target: string;
+  /** Becomes `target`. Has a name of its own, or a run that finishes at the same time would publish or delete it. */
+  private readonly temporary: string;
+  /** The folder of this run, while `dataset.jsonl` does not point at it yet. Created with the first frame. */
+  private unpublished?: string;
 
   private constructor(
     readonly out: string,
     private readonly prefix: string,
     private readonly roles: ReadonlySet<string>,
     private readonly overwrite: boolean,
-  ) {}
+  ) {
+    this.generation = `${prefix}-gen-${randomUUID().slice(0, 8)}`;
+    this.target = join(out, "dataset.jsonl");
+    this.temporary = `${this.target}.${this.generation}.tmp`;
+  }
 
   static async create(out: string, prefix: string, roles: readonly string[], overwrite = false): Promise<DatasetWriter> {
     validatePrefix(prefix);
+    validateRoles(roles);
     const root = resolve(out);
     const manifest = join(root, "dataset.jsonl");
-    if (!overwrite && existsSync(manifest)) throw new Error(`${manifest} already exists. Pass --overwrite to replace it, or choose another --out.`);
+    if (!overwrite && existsSync(manifest)) throw alreadyExists(manifest);
     await mkdir(join(root, "images"), { recursive: true });
     return new DatasetWriter(root, prefix, new Set(roles), overwrite);
   }
@@ -67,13 +92,17 @@ export class DatasetWriter {
 
   /** Returns false when an identical image is already in the dataset. */
   async add({ split, viewport, png, screen_states, elements, meta }: FrameInput): Promise<boolean> {
+    const id = `${this.prefix}_${String(this.frames.length).padStart(5, "0")}`;
+    const image = `images/${this.overwrite ? `${this.generation}/` : ""}${id}.png`;
+    const frame: DatasetFrame = { id, split, image, ...viewport, screen_states, elements, ...(meta && { meta }) };
+    // Before the duplicate check, or a known picture would hide a broken label.
+    this.validate(frame, png);
     const hash = createHash("sha256").update(png).digest("hex");
     if (this.hashes.has(hash)) return false;
 
-    const id = `${this.prefix}_${String(this.frames.length).padStart(5, "0")}`;
-    const frame: DatasetFrame = { id, split, image: `images/${id}.png`, ...viewport, screen_states, elements, ...(meta && { meta }) };
-    this.validate(frame, png);
-    await writeFile(join(this.overwrite ? await this.stage() : join(this.out, "images"), `${id}.png`), png);
+    if (this.overwrite) await this.openGeneration();
+    // Flushed when it replaces something, so a power cut cannot leave new labels with half-written images.
+    await writeFile(join(this.out, image), png, { flush: this.overwrite });
     this.hashes.add(hash);
     this.frames.push(frame);
     return true;
@@ -88,19 +117,39 @@ export class DatasetWriter {
     for (const frame of this.frames) frame.split = splitOf(frame);
   }
 
-  /** Delete the staged images of an `overwrite` run that will not finish. */
+  /** Delete the new images of an `overwrite` run that will not finish. Does nothing after `finish`. */
   abort(): void {
     process.off("exit", this.discard);
     this.discard();
   }
 
-  async finish(): Promise<CaptureSummary> {
-    const target = join(this.out, "dataset.jsonl");
-    if (this.overwrite && !this.frames.length && existsSync(target)) throw new Error(`No frames were captured. ${target} was left as it was`);
-    await writeFile(`${target}.tmp`, this.frames.map((frame) => `${JSON.stringify(frame)}\n`).join(""));
-    if (this.overwrite) await this.replaceImages(target);
-    await rename(`${target}.tmp`, target);
-    if (this.overwrite) await this.removeStaleImages();
+  /**
+   * Write `dataset.jsonl`. When this fails, or `signal` aborts before the last step, the previous
+   * dataset is untouched and nothing of an `overwrite` run is left behind.
+   */
+  async finish(signal?: AbortSignal): Promise<CaptureSummary> {
+    const { target, temporary } = this;
+    let previous: string[];
+    try {
+      await writeFile(temporary, this.frames.map((frame) => `${JSON.stringify(frame)}\n`).join(""), { flush: true });
+      signal?.throwIfAborted();
+      // Synchronous from here on, so that no abort, exit handler or other writer in this process can come
+      // between looking at the old dataset, replacing it and forgetting that ours was unpublished.
+      if (existsSync(target)) {
+        // Another run can have finished since `create`, and may have deleted images this one shares with it.
+        if (!this.overwrite) throw alreadyExists(target);
+        if (!this.frames.length) throw new Error(`No frames were captured. ${target} was left as it was`);
+      }
+      previous = this.overwrite ? this.previousImages() : [];
+      renameSync(temporary, target);
+      process.off("exit", this.discard);
+      this.unpublished = undefined;
+    } catch (error) {
+      this.abort();
+      throw error;
+    }
+    // The new dataset is complete by now, so leftovers of the old one are no reason to fail.
+    if (this.overwrite) await this.removeImages(previous).catch(() => {});
 
     const summary: CaptureSummary = {
       out: this.out,
@@ -123,39 +172,45 @@ export class DatasetWriter {
   }
 
   private readonly discard = () => {
-    if (this.staging) rmSync(this.staging, { recursive: true, force: true });
-    this.staging = undefined;
+    if (this.unpublished) rmSync(this.unpublished, { recursive: true, force: true });
+    this.unpublished = undefined;
+    rmSync(this.temporary, { force: true });
   };
 
-  private async stage(): Promise<string> {
-    if (!this.staging) {
-      // Next to the final images, so that moving them never crosses a file system.
-      this.staging = await mkdtemp(join(this.out, "images", ".uilens-staging-"));
-      // Playwright exits the process on Ctrl+C, before any other cleanup can run.
-      process.once("exit", this.discard);
-    }
-    return this.staging;
+  private async openGeneration(): Promise<void> {
+    if (this.unpublished) return;
+    const folder = join(this.out, "images", this.generation);
+    await mkdir(folder);
+    this.unpublished = folder;
+    // Playwright exits the process on Ctrl+C, before any other cleanup can run.
+    process.once("exit", this.discard);
   }
 
-  private async replaceImages(manifest: string): Promise<void> {
-    const { staging } = this;
-    if (!staging) return;
-    // From here on the staged images are the dataset, so a failure must not delete them.
-    process.off("exit", this.discard);
-    this.staging = undefined;
-    // Old labels must never point at new images, not even after a crash halfway.
-    await rm(manifest, { force: true });
-    await inBatches(this.frames, ({ id }) => rename(join(staging, `${id}.png`), join(this.out, "images", `${id}.png`)));
-    await rm(staging, { recursive: true, force: true }).catch(() => {});
+  /**
+   * Images of the dataset that is about to be replaced. Only files this writer names itself;
+   * anything else in the folder is left alone.
+   */
+  private previousImages(): string[] {
+    const plain = new RegExp(`^${this.prefix}_\\d{5}\\.png$`);
+    const generated = new RegExp(`^images/${this.prefix}-gen-[\\da-f]{8}/${this.prefix}_\\d{5}\\.png$`);
+    const listed = (existsSync(this.target) ? readFileSync(this.target, "utf8") : "").split("\n").flatMap((line) => {
+      try {
+        return [(JSON.parse(line) as DatasetFrame).image];
+      } catch {
+        return [];
+      }
+    });
+    return [
+      ...readdirSync(join(this.out, "images")).filter((name) => plain.test(name)).map((name) => `images/${name}`),
+      ...listed.filter((image) => generated.test(image)),
+    ];
   }
 
-  /** Only files this writer names itself; anything else in the folder is left alone. */
-  private async removeStaleImages(): Promise<void> {
-    const images = join(this.out, "images");
-    const generated = new RegExp(`^${this.prefix}_\\d{5}\\.png$`);
-    const current = new Set(this.frames.map(({ id }) => `${id}.png`));
-    const stale = (await readdir(images)).filter((name) => generated.test(name) && !current.has(name));
-    await inBatches(stale, (name) => unlink(join(images, name)));
+  private async removeImages(images: readonly string[]): Promise<void> {
+    await inBatches(images, (image) => unlink(join(this.out, image)));
+    const folders = new Set(images.map((image) => dirname(image)).filter((folder) => folder !== "images"));
+    // Fails on purpose when someone else's file is still in there.
+    for (const folder of folders) await rmdir(join(this.out, folder)).catch(() => {});
   }
 
   /** The contract is checked here so a labelling bug stops the run instead of reaching the trainer. */

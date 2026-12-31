@@ -18,7 +18,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from .dataset import CanvasBucketSampler, UiLensDataset, load_image
+from .dataset import CanvasBucketSampler, UiLensDataset, check_images, load_image
 from .decode import decode
 from .export_onnx import export_lens, parse_sub_lens
 from .losses import UiLensLoss
@@ -27,6 +27,8 @@ from .model import UiLensNet, activate, count_parameters
 from .preprocess import CanvasSpec, preprocess_pil
 from .presets import ELEM_STATES, PRESETS, SCREEN_STATES, build_manifest
 
+# A checkpoint can only be resumed or compared when these config entries match.
+ARCHITECTURE_KEYS = ("roles", "elem_states", "screen_states", "fpn_channels", "max_side")
 VAL_BATCH_SIZE = 8
 VAL_CACHE_BYTES = 128 * 2**20
 
@@ -37,6 +39,21 @@ def pick_device(name: str) -> torch.device:
     if torch.cuda.is_available():
         return torch.device("cuda")
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+
+
+def check_args(args: argparse.Namespace) -> None:
+    """Reject settings that would only fail, or be silently replaced, once training is running."""
+    for key in ("steps", "batch_size", "lr", "eval_every", "eval_limit", "max_side"):
+        value = getattr(args, key)
+        if key == "eval_every" and value is None:
+            continue  # derived from --steps
+        if not (math.isfinite(value) and value > 0):
+            raise ValueError(f"--{key.replace('_', '-')} must be positive, got {value}")
+    available = {"cuda": torch.cuda.is_available, "mps": torch.backends.mps.is_available}
+    if args.device in available and not available[args.device]():
+        raise ValueError(
+            f"--device {args.device} is not available on this machine, use --device auto or cpu"
+        )
 
 
 def lr_at(step: int, total: int, base: float) -> float:
@@ -110,14 +127,21 @@ def validate(
     return acc.summary()
 
 
+def write_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
+    with tempfile.TemporaryDirectory(prefix=".uilens-checkpoint-", dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        torch.save(checkpoint, staged)
+        staged.replace(path)
+
+
 def selection_score(metrics: dict[str, Any]) -> float:
     """Controls dominate. Screen states break near ties."""
     return metrics["control_f1"] + 0.25 * (metrics["screen_state_f1"] or 0.0)
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
+    check_args(args)
     out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = pick_device(args.device)
     preset = PRESETS[args.preset]
@@ -141,6 +165,19 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "max_side": args.max_side,
         "sub_lenses": args.sub_lens or [],
     }
+    ckpt = None
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
+        for key in ARCHITECTURE_KEYS:
+            if ckpt["config"][key] != config[key]:
+                raise ValueError(f"--resume checkpoint has a different {key}")
+        if ckpt["step"] >= args.steps:
+            raise ValueError(f"checkpoint is at step {ckpt['step']}, --steps must be larger")
+        # Metadata that is not given on the command line carries over from the resumed run.
+        if args.name is None:
+            config["name"] = ckpt["config"]["name"]
+        if args.sub_lens is None:
+            config["sub_lenses"] = ckpt["config"].get("sub_lenses") or []
     manifest = build_manifest(config["name"], roles, max_side=args.max_side)
 
     train_set = UiLensDataset(
@@ -151,6 +188,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     if not len(val_set):
         print("warning: no val split, selecting the checkpoint on training frames")
         val_set, val_split = UiLensDataset(args.dataset, "train", roles, args.max_side), "train"
+    if not len(train_set):
+        raise ValueError("the training split is empty")
+    check_images(train_set.root, train_set.records)
+    if val_split == "val":
+        check_images(val_set.root, val_set.records)
+    out.mkdir(parents=True, exist_ok=True)
 
     val_batches = ValidationBatches(val_set, args.eval_limit)
 
@@ -160,31 +203,29 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     start, best = 0, -1.0
     best_written = False
     history: list[dict[str, Any]] = []
-    ckpt = None
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
-        for key in ("roles", "elem_states", "screen_states", "fpn_channels", "max_side"):
-            if ckpt["config"][key] != config[key]:
-                raise ValueError(f"--resume checkpoint has a different {key}")
+    baseline = None
+    best_path = out / "best.pt"
+    if ckpt:
         start, history = ckpt["step"], list(ckpt["history"])
-        if start >= args.steps:
-            raise ValueError(f"checkpoint is at step {start}, --steps must be larger")
-        prior_best = out / "best.pt"
-        if prior_best.is_file():
-            prior = torch.load(prior_best, map_location="cpu", weights_only=True)
-            if all(
-                prior["config"][k] == config[k]
-                for k in ("roles", "elem_states", "screen_states", "fpn_channels", "max_side")
-            ):
-                net.load_state_dict(prior["model"])
-                net.to(device)
-                prior_score = selection_score(
-                    validate(net, val_set, manifest, device, args.eval_limit, val_batches)
-                )
-                if math.isfinite(prior_score):
-                    best = prior_score
-                    best_written = True
-        net.load_state_dict(ckpt["model"])
+
+        def score_checkpoint(model: dict[str, torch.Tensor]) -> float:
+            net.load_state_dict(model)
+            net.to(device)
+            metrics = validate(net, val_set, manifest, device, args.eval_limit, val_batches)
+            score = selection_score(metrics)
+            return score if math.isfinite(score) else -1.0
+
+        # Stored scores may come from other data, so every candidate is scored again on this split.
+        if best_path.is_file() and not best_path.samefile(args.resume):
+            prior = torch.load(best_path, map_location="cpu", weights_only=True)
+            if all(prior["config"][k] == config[k] for k in ARCHITECTURE_KEYS):
+                best = score_checkpoint(prior["model"])
+                best_written = best >= 0
+        baseline = {"step": start, "score": score_checkpoint(ckpt["model"])}
+        if baseline["score"] > best:
+            best = baseline["score"]
+            write_checkpoint(best_path, {**ckpt, "best_score": best, "config": config})
+            best_written = True
     net.to(device).train()
     criterion = UiLensLoss().to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -206,20 +247,17 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     def save(name: str, step: int) -> None:
-        with tempfile.TemporaryDirectory(prefix=".uilens-checkpoint-", dir=out) as tmp:
-            checkpoint = Path(tmp) / name
-            torch.save(
-                {
-                    "model": net.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "step": step,
-                    "best_score": best,
-                    "history": history,
-                    "config": config,
-                },
-                checkpoint,
-            )
-            checkpoint.replace(out / name)
+        write_checkpoint(
+            out / name,
+            {
+                "model": net.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "step": step,
+                "best_score": best,
+                "history": history,
+                "config": config,
+            },
+        )
 
     eval_every = args.eval_every or max(1, args.steps // 6)
     began = time.perf_counter()
@@ -260,9 +298,16 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             save("last.pt", step)
 
     seconds = time.perf_counter() - began
-    best_ckpt = out / ("best.pt" if best_written else "last.pt")
+    best_ckpt = best_path if best_written else out / "last.pt"
+    selected = torch.load(best_ckpt, map_location="cpu", weights_only=True)
+    if any(selected["config"].get(k) != config[k] for k in ("name", "sub_lenses")):
+        # An older best.pt won. Later exports read their metadata from it, so bring it up to date.
+        metadata = {k: config[k] for k in ("name", "sub_lenses")}
+        write_checkpoint(best_ckpt, {**selected, "config": {**selected["config"], **metadata}})
     parity_image = val_set.root / val_set.records[0]["image"]
-    export = export_lens(best_ckpt, out, parity_image=parity_image)
+    export = export_lens(
+        best_ckpt, out, config["name"], config["sub_lenses"], parity_image=parity_image
+    )
     report = {
         "config": config,
         "device": str(device),
@@ -274,7 +319,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "rare_aug": rare_aug,
         "selection_split": val_split,
         "best_score": best,
+        "resume_baseline": baseline,
         "exported_checkpoint": best_ckpt.name,
+        "exported_step": selected["step"],
         "train_seconds": seconds,
         "export": export,
         "history": history,
@@ -298,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True, help="output lens directory")
     p.add_argument("--preset", choices=[*PRESETS], default="webapp")
     p.add_argument("--roles", type=parse_roles, help="comma-separated roles overriding the preset")
-    p.add_argument("--name", help="lens name (default: uilens-<preset>)")
+    p.add_argument("--name", help="lens name (default: the resumed one, or uilens-<preset>)")
     p.add_argument("--steps", type=int, default=1200, help="total steps, including resumed ones")
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--lr", type=float, default=3e-4)
@@ -329,7 +376,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> None:
-    report = train(build_parser().parse_args(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        check_args(args)
+    except ValueError as error:
+        parser.error(str(error))
+    report = train(args)
     print(json.dumps({"best_score": report["best_score"], **report["export"]}, indent=2))
 
 

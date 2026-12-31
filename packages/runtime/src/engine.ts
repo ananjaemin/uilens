@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as ort from 'onnxruntime-node';
 import { CoreMlSessions, timedRun, type TimedRun } from './coreml.js';
-import { decodeDetections, type RawDetections } from './decode.js';
+import { decodeDetections, isFiniteOutput, type RawDetections } from './decode.js';
 import { readManifest } from './manifest.js';
 import {
   isRawImage,
@@ -126,9 +126,11 @@ export class UiLensEngine {
 
   private async observeFrame(
     imageInput: ImageInput,
-    opts: ObserveOptions,
+    callerOpts: ObserveOptions,
   ): Promise<ScreenObservation> {
     const start = performance.now();
+    // Before the first await: the caller may change its options while the model runs.
+    const opts = snapshotOptions(callerOpts);
     const image = typeof imageInput === 'string' ? await readFile(imageInput) : imageInput;
     const observation = this.opts.skipIdentical
       ? await this.observeUnlessKnown(image, opts)
@@ -313,6 +315,13 @@ function isSameFrame(a: FrameProbe, b: FrameProbe): boolean {
   return a.header === b.header && a.bytes.equals(b.bytes);
 }
 
+/** A copy that shares no array with `opts`. */
+function snapshotOptions(opts: ObserveOptions): ObserveOptions {
+  return Object.fromEntries(
+    Object.entries(opts).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value]),
+  );
+}
+
 /** Exact byte view + options signature for `skipIdentical` matching via fast SIMD `Buffer.equals`. */
 function frameProbe(image: Buffer | RawImageInput, opts: ObserveOptions): FrameProbe {
   const raw = isRawImage(image) ? image : null;
@@ -332,15 +341,6 @@ function skippedFrame(earlier: ScreenObservation): ScreenObservation {
   const skipped = { ortLatencyMs: 0, totalLatencyMs: 0, frameSkipped: true };
   if (observation.subLensResult) Object.assign(observation.subLensResult, skipped);
   return Object.assign(observation, skipped);
-}
-
-/** The decoder would silently drop NaN scores. NaN and infinity times zero are NaN. */
-function isFiniteOutput({ hm, wh, reg, elemState, screenState }: RawDetections): boolean {
-  let sum = 0;
-  for (const data of [hm, wh, reg, elemState, screenState]) {
-    for (let i = 0; i < data.length; i++) sum += data[i] * 0;
-  }
-  return sum === 0;
 }
 
 async function createOrtSession(modelPath: string, threads: number): Promise<LensSession> {

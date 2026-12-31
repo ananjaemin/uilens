@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import tempfile
 import warnings
@@ -42,6 +43,14 @@ def run_session(session: ort.InferenceSession, tensor: np.ndarray) -> dict[str, 
     return dict(zip(OUTPUT_NAMES, session.run(OUTPUT_NAMES, {"image": tensor}), strict=True))
 
 
+def max_abs_diff(name: str, expected: np.ndarray, actual: np.ndarray) -> float:
+    """Largest difference for one output. NaN and Inf raise, because ``max(0.0, nan)`` is 0.0."""
+    for kind, value in (("reference", expected), ("exported", actual)):
+        if not np.isfinite(value).all():
+            raise RuntimeError(f"non-finite values in the {kind} output {name!r}")
+    return float(np.abs(expected - actual).max())
+
+
 def export_onnx(net: UiLensNet, path: str | Path) -> None:
     wrapper = UiLensOnnxWrapper(net).cpu().eval()
     dynamic = {name: {2: "out_h", 3: "out_w"} for name in OUTPUT_NAMES[:-1]}
@@ -77,14 +86,17 @@ def check_parity(
         expected = wrapper(torch.from_numpy(tensor))
         actual = run_session(session, tensor)
         for name, exp in zip(OUTPUT_NAMES, expected, strict=True):
-            worst[name] = max(worst[name], float(np.abs(exp.numpy() - actual[name]).max()))
+            worst[name] = max(worst[name], max_abs_diff(name, exp.numpy(), actual[name]))
     return worst
 
 
 def write_parity_fixture(
-    path: Path, onnx_path: Path, manifest: dict[str, Any], image_path: Path
+    path: Path, onnx_path: Path, manifest: dict[str, Any], image_path: Path, lens_dir: Path
 ) -> None:
-    """Expected preprocessing and decode results for the TypeScript parity test."""
+    """Expected preprocessing and decode results for the TypeScript parity test.
+
+    The image is stored relative to ``lens_dir``, where the fixture ends up, not to ``path``.
+    """
     with Image.open(image_path) as img:
         tensor, spec = preprocess_pil(img, manifest["maxSide"], manifest["inputStride"])
     result = decode(run_session(make_session(onnx_path), tensor), spec, manifest)
@@ -97,7 +109,7 @@ def write_parity_fixture(
         return {camel(k): v for k, v in d.items()}
 
     fixture = {
-        "image": os.path.relpath(image_path.resolve(), path.resolve().parent),
+        "image": os.path.relpath(image_path.resolve(), lens_dir.resolve()),
         "canvasSpec": {camel(k): v for k, v in asdict(spec).items()},
         "tensorShape": list(tensor.shape),
         "tensorChannelMeans": [float(v) for v in tensor[0].mean(axis=(1, 2), dtype=np.float64)],
@@ -108,6 +120,53 @@ def write_parity_fixture(
         "screenScores": result["screen_scores"],
     }
     path.write_text(json.dumps(fixture, indent=2) + "\n")
+
+
+def record_quantization(source: Path, target: Path, quantization: dict[str, Any]) -> None:
+    """Write ``source`` (``metrics.json``) to ``target`` with the exported model's quantization.
+
+    Nothing is written when there is no ``quantization`` section to add or remove.
+    """
+    metrics = json.loads(source.read_text()) if source.is_file() else {}
+    if not quantization and "quantization" not in metrics:
+        return
+    metrics.pop("quantization", None)
+    if quantization:
+        details = {k: v for k, v in quantization.items() if k != "quantization"}
+        metrics["quantization"] = {"mode": quantization["quantization"], **details}
+    target.write_text(json.dumps(metrics, indent=2) + "\n")
+
+
+def commit_files(staged: list[Path], out: Path) -> None:
+    """Move ``staged`` files into ``out`` together. On an error, ``out`` is put back as it was.
+
+    The staged files must be on the same filesystem as ``out``. Backups are kept next to them.
+    """
+    backups: dict[Path, Path | None] = {}
+    for path in staged:
+        with path.open("r+b") as file:
+            os.fsync(file.fileno())
+        target = out / path.name
+        backups[target] = None
+        if target.exists():
+            backups[target] = path.with_name(f"{path.name}.bak")
+            shutil.copy2(target, backups[target])
+    touched: list[Path] = []
+    try:
+        for path in staged:
+            touched.append(out / path.name)
+            os.replace(path, touched[-1])
+    except BaseException as error:
+        for target in reversed(touched):
+            backup = backups[target]
+            try:
+                if backup is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backup, target)
+            except OSError as failure:  # Still restore the others.
+                error.add_note(f"could not restore {target}: {failure}")
+        raise
 
 
 def load_checkpoint(path: str | Path) -> tuple[UiLensNet, dict[str, Any]]:
@@ -145,7 +204,6 @@ def export_lens(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     net, cfg = load_checkpoint(checkpoint)
-    onnx_path = out / "model.onnx"
 
     manifest = build_manifest(
         name or cfg["name"],
@@ -157,7 +215,10 @@ def export_lens(
     )
     quantization = {}
     with tempfile.TemporaryDirectory(prefix=".uilens-export-", dir=out) as tmp:
-        fp32_path = Path(tmp) / "model.onnx"
+        # Everything is built and checked here first, so a failure leaves the lens in `out` as it was.
+        stage = Path(tmp)
+        model_path = stage / "model.onnx"
+        fp32_path = stage / "fp32.onnx" if quantize == "int8" else model_path
         export_onnx(net, fp32_path)
         diffs = check_parity(net, fp32_path)
         if parity_image:
@@ -175,31 +236,38 @@ def export_lens(
             from .quantize import quantize_onnx_model
 
             quantization = quantize_onnx_model(
-                fp32_path, onnx_path, calib_dataset,
+                fp32_path, model_path, calib_dataset,
                 calib_split=calib_split,
                 calib_samples=calib_samples,
                 level=quantize_level,
                 max_side=manifest["maxSide"],
                 input_stride=manifest["inputStride"],
+                manifest=manifest,
             )
-        else:
-            fp32_path.replace(onnx_path)
+            manifest["quantization"] = {
+                "mode": "int8",
+                "level": quantize_level,
+                "calibrationFrames": quantization["calib_samples"],
+            }
 
-        manifest_tmp = Path(tmp) / "lens.json"
-        manifest_tmp.write_text(json.dumps(manifest, indent=2) + "\n")
-        manifest_tmp.replace(out / "lens.json")
-
-    if parity_image:
-        write_parity_fixture(out / "parity_fixture.json", onnx_path, manifest, Path(parity_image))
-    parity_key = "fp32_parity_max_abs_diff" if quantize == "int8" else "parity_max_abs_diff"
-    return {
-        "onnx": str(onnx_path),
-        "onnx_size_mb": onnx_path.stat().st_size / 1e6,
-        "parameters": count_parameters(net),
-        "opset": OPSET,
-        parity_key: diffs,
-        **quantization,
-    }
+        (stage / "lens.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        if parity_image:
+            write_parity_fixture(
+                stage / "parity_fixture.json", model_path, manifest, Path(parity_image), out
+            )
+        record_quantization(out / "metrics.json", stage / "metrics.json", quantization)
+        parity_key = "fp32_parity_max_abs_diff" if quantize == "int8" else "parity_max_abs_diff"
+        report = {
+            "onnx": str(out / "model.onnx"),
+            "onnx_size_mb": model_path.stat().st_size / 1e6,
+            "parameters": count_parameters(net),
+            "opset": OPSET,
+            parity_key: diffs,
+            **quantization,
+        }
+        names = ("model.onnx", "lens.json", "parity_fixture.json", "metrics.json")
+        commit_files([stage / name for name in names if (stage / name).is_file()], out)
+    return report
 
 
 def parse_sub_lens(value: str) -> dict[str, Any]:
