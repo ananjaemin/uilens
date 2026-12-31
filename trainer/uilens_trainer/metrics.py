@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from .decode import box_iou
+import numpy as np
 
 IOU_MATCH = 0.5
 
@@ -21,25 +21,37 @@ def prf(tp: int, fp: int, fn: int) -> dict[str, float | int]:
     }
 
 
-def _center_in(box: list[float], target: list[float]) -> bool:
-    cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-    return target[0] <= cx <= target[2] and target[1] <= cy <= target[3]
+def _overlaps(dets: list[dict], gts: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+    """``[len(dets), len(gts)]`` IoU and center-inside matrices, bit-identical to ``box_iou``."""
+    a = np.array([d["bbox"] for d in dets], np.float64).reshape(-1, 4).T[:, :, None]
+    b = np.array([g["bbox"] for g in gts], np.float64).reshape(-1, 4).T[:, None, :]
+    iw = np.minimum(a[2], b[2]) - np.maximum(a[0], b[0])
+    ih = np.minimum(a[3], b[3]) - np.maximum(a[1], b[1])
+    inter = np.where((iw > 0) & (ih > 0), iw * ih, 0.0)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    iou = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+    cx, cy = (a[0] + a[2]) / 2, (a[1] + a[3]) / 2
+    return iou, (b[0] <= cx) & (cx <= b[2]) & (b[1] <= cy) & (cy <= b[3])
+
+
+def _assign(dets: list[dict], iou: np.ndarray, ok: np.ndarray) -> list[tuple[int, int]]:
+    """Greedy one-to-one matching over the ``ok`` pairs. IoU ties go to the first ground truth."""
+    pairs = []
+    if not iou.size:
+        return pairs
+    left = np.where(ok, iou, -1.0)
+    for i in sorted(range(len(dets)), key=lambda i: -dets[i]["score"]):
+        j = int(left[i].argmax())
+        if left[i, j] >= 0:
+            left[:, j] = -1.0
+            pairs.append((i, j))
+    return pairs
 
 
 def match(dets: list[dict], gts: list[dict], center_hit: bool = False) -> list[tuple[int, int]]:
     """Role-agnostic one-to-one matching: best score first, each taking its best free IoU."""
-    pairs, free = [], set(range(len(gts)))
-    for i in sorted(range(len(dets)), key=lambda i: -dets[i]["score"]):
-        best, best_iou = None, -1.0
-        for j in sorted(free):
-            iou = box_iou(dets[i]["bbox"], gts[j]["bbox"])
-            ok = _center_in(dets[i]["bbox"], gts[j]["bbox"]) if center_hit else iou >= IOU_MATCH
-            if ok and iou > best_iou:
-                best, best_iou = j, iou
-        if best is not None:
-            free.remove(best)
-            pairs.append((i, best))
-    return pairs
+    iou, centered = _overlaps(dets, gts)
+    return _assign(dets, iou, centered if center_hit else iou >= IOU_MATCH)
 
 
 class MetricAccumulator:
@@ -69,11 +81,17 @@ class MetricAccumulator:
     def add(self, result: dict[str, Any], rec: dict[str, Any]) -> None:
         self.images += 1
         dets = result["elements"]
-        behind = [e for e in rec["elements"] if "occluded_behind_modal" in e["states"]]
+        everything = dets + result["suppressed"]
         front = [e for e in rec["elements"] if "occluded_behind_modal" not in e["states"]]
+        behind = np.array(["occluded_behind_modal" in e["states"] for e in rec["elements"]], bool)
 
-        pairs = match(dets, front)
-        for slot, n in ((self.iou, len(pairs)), (self.center, len(match(dets, front, True)))):
+        # One overlap matrix serves every matching below.
+        iou, centered = _overlaps(everything, rec["elements"])
+        hit = iou >= IOU_MATCH
+        shown = iou[: len(dets), ~behind]
+        pairs = _assign(dets, shown, hit[: len(dets), ~behind])
+        centers = _assign(dets, shown, centered[: len(dets), ~behind])
+        for slot, n in ((self.iou, len(pairs)), (self.center, len(centers))):
             slot[0] += n
             slot[1] += len(dets) - n
             slot[2] += len(front) - n
@@ -89,20 +107,13 @@ class MetricAccumulator:
             self.roles[e["role"]][2] += 1
 
         # Conservative: a stray detection counts if it overlaps or is centered on a hidden element.
-        matched = {i for i, _ in pairs}
-        self.behind_modal_gt += len(behind)
-        self.behind_modal_fp += sum(
-            any(
-                box_iou(d["bbox"], g["bbox"]) >= IOU_MATCH or _center_in(d["bbox"], g["bbox"])
-                for g in behind
-            )
-            for i, d in enumerate(dets)
-            if i not in matched
-        )
+        stray = (hit | centered)[: len(dets), behind].any(axis=1)
+        stray[[i for i, _ in pairs]] = False
+        self.behind_modal_gt += int(behind.sum())
+        self.behind_modal_fp += int(stray.sum())
 
         # Element states are scored before suppression, otherwise occlusion is never measured.
-        everything = dets + result["suppressed"]
-        for i, j in match(everything, rec["elements"]):
+        for i, j in _assign(everything, iou, hit):
             for s, slot in self.elem.items():
                 self._count(slot, s in everything[i]["states"], s in rec["elements"][j]["states"])
         for s, slot in self.screen.items():

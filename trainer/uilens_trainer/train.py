@@ -8,9 +8,12 @@ import math
 import os
 import tempfile
 import time
+from collections import defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -21,8 +24,11 @@ from .export_onnx import export_lens, parse_sub_lens
 from .losses import UiLensLoss
 from .metrics import MetricAccumulator
 from .model import UiLensNet, activate, count_parameters
-from .preprocess import preprocess_pil
+from .preprocess import CanvasSpec, preprocess_pil
 from .presets import ELEM_STATES, PRESETS, SCREEN_STATES, build_manifest
+
+VAL_BATCH_SIZE = 8
+VAL_CACHE_BYTES = 128 * 2**20
 
 
 def pick_device(name: str) -> torch.device:
@@ -42,6 +48,45 @@ def lr_at(step: int, total: int, base: float) -> float:
     return base * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
 
 
+class ValidationBatches:
+    """The validation subset as preprocessed batches that each share one canvas size.
+
+    Batches are kept for later rounds until ``cache_bytes`` is used up. The rest are read again
+    from disk every round, so memory stays bounded for any split.
+    """
+
+    def __init__(
+        self, dataset: UiLensDataset, limit: int, cache_bytes: int = VAL_CACHE_BYTES
+    ) -> None:
+        self.dataset = dataset
+        self.cache_bytes = cache_bytes
+        self.cached_bytes = 0
+        self._cache: dict[int, tuple[np.ndarray, list[CanvasSpec]]] = {}
+        stride = max(1, math.ceil(len(dataset) / limit))  # spread the subset over the whole split
+        buckets: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+        for i in range(0, len(dataset), stride):
+            buckets[dataset.canvas_size(i)].append(dataset.records[i])
+        self.records = [
+            bucket[i : i + VAL_BATCH_SIZE]
+            for bucket in buckets.values()
+            for i in range(0, len(bucket), VAL_BATCH_SIZE)
+        ]
+
+    def __iter__(self) -> Iterator[tuple[np.ndarray, list[CanvasSpec], list[dict[str, Any]]]]:
+        for i, records in enumerate(self.records):
+            if i in self._cache:
+                images, specs = self._cache[i]
+            else:
+                root, max_side = self.dataset.root, self.dataset.max_side
+                frames = [preprocess_pil(load_image(root, rec), max_side) for rec in records]
+                images = np.concatenate([tensor for tensor, _ in frames])
+                specs = [spec for _, spec in frames]
+                if self.cached_bytes + images.nbytes <= self.cache_bytes:
+                    self._cache[i] = images, specs
+                    self.cached_bytes += images.nbytes
+            yield images, specs, records
+
+
 @torch.no_grad()
 def validate(
     net: UiLensNet,
@@ -49,14 +94,18 @@ def validate(
     manifest: dict[str, Any],
     device: torch.device,
     limit: int,
+    batches: ValidationBatches | None = None,
 ) -> dict[str, Any]:
+    """Score ``net``. Pass the same ``batches`` to every round to reuse decoded frames."""
+    if batches is None:
+        batches = ValidationBatches(dataset, limit, cache_bytes=0)
     net.eval()
     acc = MetricAccumulator(manifest)
-    stride = max(1, math.ceil(len(dataset) / limit))  # spread the subset over the whole split
-    for rec in dataset.records[::stride]:
-        tensor, spec = preprocess_pil(load_image(dataset.root, rec), dataset.max_side)
-        out = activate(net(torch.from_numpy(tensor).to(device)))
-        acc.add(decode({k: v.cpu().numpy() for k, v in out.items()}, spec, manifest), rec)
+    for images, specs, records in batches:
+        out = activate(net(torch.from_numpy(images).to(device)))
+        arrays = {k: v.cpu().numpy() for k, v in out.items()}
+        for i, (spec, rec) in enumerate(zip(specs, records, strict=True)):
+            acc.add(decode({k: v[i : i + 1] for k, v in arrays.items()}, spec, manifest), rec)
     net.train()
     return acc.summary()
 
@@ -103,6 +152,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         print("warning: no val split, selecting the checkpoint on training frames")
         val_set, val_split = UiLensDataset(args.dataset, "train", roles, args.max_side), "train"
 
+    val_batches = ValidationBatches(val_set, args.eval_limit)
+
     net = UiLensNet(
         len(roles), fpn_channels=args.fpn_channels, pretrained=args.pretrained and not args.resume
     )
@@ -128,7 +179,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
                 net.load_state_dict(prior["model"])
                 net.to(device)
                 prior_score = selection_score(
-                    validate(net, val_set, manifest, device, args.eval_limit)
+                    validate(net, val_set, manifest, device, args.eval_limit, val_batches)
                 )
                 if math.isfinite(prior_score):
                     best = prior_score
@@ -193,7 +244,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             if not math.isfinite(means["total"]):
                 raise RuntimeError(f"non-finite loss by step {step}: {means}")
             running, since = {}, 0
-            metrics = validate(net, val_set, manifest, device, args.eval_limit)
+            metrics = validate(
+                net, val_set, manifest, device, args.eval_limit, val_batches
+            )
             score = selection_score(metrics)
             history.append({"step": step, "loss": means, val_split: metrics, "score": score})
             tqdm.write(
