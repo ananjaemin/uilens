@@ -28,18 +28,22 @@ export function httpUrl(value: string, base?: URL): URL {
   return url;
 }
 
-/** Open a page that has no ready signal and wait until it looks loaded. */
-export async function openPublicPage(page: Page, url: URL): Promise<void> {
+/** Open a page that has no ready signal and wait until it looks loaded. Returns false when its network never went quiet. */
+export async function openPublicPage(page: Page, url: URL): Promise<boolean> {
   const response = await page.goto(url.href, { waitUntil: "load", timeout: 45_000 });
   if (response && !response.ok()) throw new Error(`${url.href} returned HTTP ${response.status()}`);
   // Pages with polling or sockets never go idle, so this wait is best effort.
-  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+  return page.waitForLoadState("networkidle", { timeout: 5_000 }).then(() => true, () => false);
 }
 
-/** Scroll the document to `top` and wait for it to repaint. */
+/** Scroll the document to `top` and wait for it to repaint. Nothing repaints when it is already there. */
 export async function scrollPage(page: Page, top: number): Promise<void> {
-  await page.evaluate((y) => window.scrollTo({ top: y, behavior: "instant" }), top);
-  await page.waitForTimeout(150);
+  const moved = await page.evaluate((y) => {
+    const before = window.scrollY;
+    window.scrollTo({ top: y, behavior: "instant" });
+    return window.scrollY !== before;
+  }, top);
+  if (moved) await page.waitForTimeout(150);
 }
 
 export const maxPageScroll = (page: Page): Promise<number> =>

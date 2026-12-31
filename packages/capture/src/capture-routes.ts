@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { Page } from "playwright";
+import type { Browser, BrowserContext, Page, Request } from "playwright";
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
@@ -9,6 +9,11 @@ interface Target {
   /** Route or story ID. Its frames stay in one split. */
   group: string;
   story: boolean;
+}
+
+interface Visit {
+  target: Target;
+  variant: (typeof PAGE_VARIANTS)[number];
 }
 
 /** The part of a Storybook index this capture needs. */
@@ -71,19 +76,79 @@ async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCa
 /** A page that cannot be captured. Anything else, such as a full disk, stops the run. */
 class PageError extends Error {}
 
+const NAVIGATED_AWAY = "it navigated away during the capture";
+
 async function openTarget(page: Page, { url, story }: Target): Promise<void> {
+  const navigations: number[] = [];
+  const onRequest = (request: Request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations.push(performance.now());
+  };
+  page.on("request", onRequest);
   try {
-    await openPublicPage(page, url);
+    const quiet = await openPublicPage(page, url);
+    // Redirects end in a quiet page, or lie seconds back on one that polls. A page that still jumps
+    // around would block its screenshot for 30 seconds.
+    const recent = performance.now() - 500;
+    if (!quiet && navigations.filter((time) => time > recent).length > 1) throw new Error(NAVIGATED_AWAY);
     if (story) await waitForStory(page);
   } catch (error) {
     // Playwright adds a call log below the first line.
     throw new PageError((error instanceof Error ? error.message : String(error)).split("\n")[0]);
+  } finally {
+    page.off("request", onRequest);
   }
 }
 
 async function waitForStory(page: Page): Promise<void> {
   await page.waitForFunction(() => !/\bsb-show-preparing/.test(document.body.className), undefined, { timeout: 10_000 });
   if (await page.evaluate(() => /\bsb-show-(errordisplay|nopreview)\b/.test(document.body.className))) throw new Error("the story failed to render");
+}
+
+/** Pages that may be open at once: the one being captured and those loading behind it. */
+const PREFETCH_CONCURRENCY = 4;
+
+/** Loads the pages of upcoming visits. How a load ended is only known to whoever asks for that page. */
+class Prefetcher {
+  private readonly open = new Map<Visit, { context: Promise<BrowserContext>; page: Promise<Page> }>();
+  /** Targets that gave a frame. Any other target is opened once at a time, as it may be broken. */
+  private readonly trusted = new Set<Target>();
+
+  constructor(private readonly browser: Browser) {}
+
+  /** Start loading `visits`, given in capture order. */
+  fill(visits: readonly Visit[]): void {
+    for (const visit of visits) {
+      if (this.open.has(visit)) continue;
+      if (!this.trusted.has(visit.target) && [...this.open.keys()].some(({ target }) => target === visit.target)) continue;
+      const context = this.browser.newContext({ ...visit.variant, deviceScaleFactor: 1, reducedMotion: "reduce" });
+      const page = context.then(async (opened) => {
+        const page = await opened.newPage();
+        await openTarget(page, visit.target);
+        return page;
+      });
+      // The error is for the turn of this visit, which may be later or never.
+      page.catch(() => {});
+      this.open.set(visit, { context, page });
+    }
+  }
+
+  page(visit: Visit): Promise<Page> {
+    return this.open.get(visit)!.page;
+  }
+
+  trust(target: Target): void {
+    this.trusted.add(target);
+  }
+
+  /** Close the pages of these visits, also when they are still loading. */
+  async close(visits: Iterable<Visit> = [...this.open.keys()]): Promise<void> {
+    await Promise.all([...visits].map(async (visit) => {
+      const context = this.open.get(visit)?.context;
+      this.open.delete(visit);
+      // Without a context there is nothing to close, and `page` has the error.
+      await context?.then((opened) => opened.close(), () => {});
+    }));
+  }
 }
 
 /**
@@ -101,33 +166,42 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
   await collector.ready();
 
   // Each round visits every target once, and neighbours get different variants.
-  let jobs = PAGE_VARIANTS.flatMap((_, round) =>
+  let jobs: Visit[] = PAGE_VARIANTS.flatMap((_, round) =>
     targets.map((target, index) => ({ target, variant: PAGE_VARIANTS[(round + index) % PAGE_VARIANTS.length]! })));
   await withBrowser(async (browser) => {
-    for (let job = jobs.shift(); job && collector.size < count; job = jobs.shift()) {
-      const { target, variant } = job;
-      // Share what is left among the remaining visits, so short pages are made up for later.
-      const quota = Math.ceil((count - collector.size) / (jobs.length + 1));
-      const context = await browser.newContext({ ...variant, deviceScaleFactor: 1, reducedMotion: "reduce" });
-      try {
-        const page = await context.newPage();
-        await openTarget(page, target);
+    const prefetcher = new Prefetcher(browser);
+    try {
+      for (let job = jobs[0]; job && collector.size < count; job = jobs[0]) {
+        const { target, variant } = job;
+        const left = count - collector.size;
+        // Share what is left among the remaining visits, so short pages are made up for later.
+        const quota = Math.ceil(left / jobs.length);
+        // Every visit but the last ones is owed a frame, so no page is loaded in vain.
+        prefetcher.fill(jobs.slice(0, Math.min(PREFETCH_CONCURRENCY, left)));
+        const before = collector.size;
+        let dropped = [job];
+        try {
+          const page = await prefetcher.page(job);
 
-        const maxScroll = await maxPageScroll(page);
-        // Stops closer than a quarter of the screen would be near copies of each other.
-        const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
-        for (let stop = 0; stop < stops; stop++) {
-          await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-          await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+          const maxScroll = await maxPageScroll(page);
+          // Stops closer than a quarter of the screen would be near copies of each other.
+          const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
+          for (let stop = 0; stop < stops; stop++) {
+            await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
+            await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+          }
+          if (collector.size > before) prefetcher.trust(target);
+        } catch (error) {
+          const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? NAVIGATED_AWAY : undefined;
+          if (reason === undefined) throw error;
+          log(`Left out ${target.group}: ${reason}`);
+          dropped = jobs.filter((other) => other.target === target);
         }
-      } catch (error) {
-        const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? "it navigated away during the capture" : undefined;
-        if (reason === undefined) throw error;
-        log(`Left out ${target.group}: ${reason}`);
-        jobs = jobs.filter((other) => other.target !== target);
-      } finally {
-        await context.close();
+        jobs = jobs.filter((other) => !dropped.includes(other));
+        await prefetcher.close(dropped);
       }
+    } finally {
+      await prefetcher.close();
     }
   }).catch(async (error: unknown) => {
     await collector.abort();
