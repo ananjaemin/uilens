@@ -99,8 +99,11 @@ export function screenGroupOfUrl(href: string): string {
   const url = new URL(href);
   // A local path would say more about the machine than about the screen.
   if (url.protocol === "file:") return url.pathname.split("/").at(-1)!;
-  const normalize = (path: string) =>
-    path.split("/").map((part) => (/^(\d+|[\da-f]{8}-[\da-f-]{27}|(?=.*\d)[\da-f]{12,})$/i.test(part) ? ":id" : part)).join("/").replace(/(.)\/+$/, "$1");
+  const normalize = (path: string) => {
+    let end = path.length;
+    while (end > 1 && path[end - 1] === "/") end--;
+    return path.slice(0, end).split("/").map((part) => (/^(\d+|[\da-f]{8}-[\da-f-]{27}|(?=.*\d)[\da-f]{12,})$/i.test(part) ? ":id" : part)).join("/");
+  };
   const keys = [...new Set(url.searchParams.keys())].sort();
   const hashRoute = /^#!?(\/[^?]*)/.exec(url.hash)?.[1];
   return normalize(url.pathname) + (keys.length ? `?${keys.join("&")}` : "") + (hashRoute ? `#${normalize(hashRoute)}` : "");
@@ -245,10 +248,13 @@ class Collector implements PlaywrightCollector {
     const { settleMs = 150, captureOnLoad = true, captureOnClick = true, hotkey = false, screenGroupOf } = options;
     if (this.finished) throw new Error("This collector has finished. Create a new one to capture more");
 
+    let active = true;
     let timer: NodeJS.Timeout | undefined;
-    let work: Promise<unknown> = Promise.resolve();
+    const pending = new Set<Promise<void>>();
     const take = (loaded: boolean) => {
-      work = Promise.all([work, this.captureQuietly(page, loaded, screenGroupOf)]);
+      const capture = this.captureQuietly(page, loaded, screenGroupOf);
+      pending.add(capture);
+      void capture.finally(() => pending.delete(capture));
     };
     const cancel = () => {
       clearTimeout(timer);
@@ -273,11 +279,15 @@ class Collector implements PlaywrightCollector {
     const onNavigated = (frame: Frame) => {
       if (captureOnLoad && frame === page.mainFrame()) schedule();
     };
-    page.on("load", onLoad).on("framenavigated", onNavigated).on("close", cancel);
+    const onClose = () => {
+      active = false;
+      cancel();
+      void attachment.detach();
+    };
+    page.on("load", onLoad).on("framenavigated", onNavigated);
     if (captureOnLoad && page.url() !== "about:blank") schedule();
 
     // Listeners in the page need a round trip. `onLoad` repeats them in case the first page wins that race.
-    let active = true;
     const installed = !captureOnClick && !hotkey ? [] : [
       page.exposeBinding(binding, (_source, signal: Signal) => {
         if (!active) return;
@@ -294,25 +304,28 @@ class Collector implements PlaywrightCollector {
       detach: () => (detached ??= (async () => {
         const handles = await ready;
         // One more round trip, so signals from the last click have arrived.
-        await page.evaluate(() => {}).catch(() => {});
+        if (active) await page.evaluate(() => {}).catch(() => {});
         active = false;
         page.off("load", onLoad).off("framenavigated", onNavigated);
         if (timer) {
           cancel();
           await delay(settleMs);
-          take(true);
+          if (!page.isClosed()) take(true);
         }
-        await work;
-        cancel();
-        page.off("close", cancel);
-        // Older Playwright versions return nothing here; the leftovers then do nothing.
-        for (const handle of handles) if (handle.status === "fulfilled") await handle.value?.dispose().catch(() => {});
-        // Disposing the init script does not remove listeners in already loaded documents.
-        if (installed.length) await Promise.all(page.frames().map((frame) => frame.evaluate(listen, { ...setup, remove: true }).catch(() => {})));
+        await Promise.all(pending);
+        page.off("close", onClose);
+        if (!page.isClosed()) {
+          // Older Playwright versions return nothing here; the leftovers then do nothing.
+          for (const handle of handles) if (handle.status === "fulfilled") await handle.value?.dispose().catch(() => {});
+          // Disposing the init script does not remove listeners in already loaded documents.
+          if (installed.length) await Promise.all(page.frames().map((frame) => frame.evaluate(listen, { ...setup, remove: true }).catch(() => {})));
+        }
         this.attachments.delete(attachment);
       })()),
     };
     this.attachments.add(attachment);
+    page.on("close", onClose);
+    if (page.isClosed()) onClose();
     return attachment;
   }
 

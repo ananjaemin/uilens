@@ -13,6 +13,15 @@ import {
   type Viewport,
 } from "./types.js";
 
+/** Wait for every operation in a batch before returning an error or starting the next batch. */
+async function inBatches<T>(items: readonly T[], run: (item: T) => Promise<void>): Promise<void> {
+  const size = 16;
+  for (let i = 0; i < items.length; i += size) {
+    const results = await Promise.allSettled(items.slice(i, i + size).map(run));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+  }
+}
+
 export interface FrameInput extends PageGroundTruth {
   split: Split;
   viewport: Viewport;
@@ -136,7 +145,7 @@ export class DatasetWriter {
     this.staging = undefined;
     // Old labels must never point at new images, not even after a crash halfway.
     await rm(manifest, { force: true });
-    for (const { id } of this.frames) await rename(join(staging, `${id}.png`), join(this.out, "images", `${id}.png`));
+    await inBatches(this.frames, ({ id }) => rename(join(staging, `${id}.png`), join(this.out, "images", `${id}.png`)));
     await rm(staging, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -145,7 +154,8 @@ export class DatasetWriter {
     const images = join(this.out, "images");
     const generated = new RegExp(`^${this.prefix}_\\d{5}\\.png$`);
     const current = new Set(this.frames.map(({ id }) => `${id}.png`));
-    for (const name of await readdir(images)) if (generated.test(name) && !current.has(name)) await unlink(join(images, name));
+    const stale = (await readdir(images)).filter((name) => generated.test(name) && !current.has(name));
+    await inBatches(stale, (name) => unlink(join(images, name)));
   }
 
   /** The contract is checked here so a labelling bug stops the run instead of reaching the trainer. */

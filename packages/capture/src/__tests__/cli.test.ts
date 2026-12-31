@@ -1,9 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseCli } from "../cli.js";
+
+// Parsing must work even when none of the capture backends can load.
+vi.mock("playwright", () => { throw new Error("loaded Playwright during parsing"); });
+vi.mock("../capture-android.js", () => { throw new Error("loaded Android during parsing"); });
+vi.mock("../capture-ios.js", () => { throw new Error("loaded iOS during parsing"); });
 
 const parse = (line: string) => parseCli(line.split(" "));
 
 describe("parseCli", () => {
+  it.each(["webapp", "canvas", "studio", "generic", "routes", "record", "android", "ios", "invalid"])(
+    "shows help for %s before validating or loading the command",
+    (name) => expect(parse(name + " --help")).toBeNull(),
+  );
+
   it("reads the routes options", () => {
     expect(parse("routes --url http://localhost:3000 --routes /,/settings,,/billing --out data/app --count 30 --overwrite")).toMatchObject({
       name: "routes",

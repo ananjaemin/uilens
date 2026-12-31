@@ -1,6 +1,8 @@
+import { EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { chromium, type Browser, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createPlaywrightCollector, planSplits, screenGroupOfUrl } from "../playwright-collector.js";
@@ -35,6 +37,13 @@ afterEach(async () => {
 });
 
 describe("screenGroupOfUrl", () => {
+  it("trims only trailing slashes, preserving root, internal runs and hash routes", () => {
+    const slashes = "/".repeat(10_000);
+    expect(screenGroupOfUrl("https://a.test" + slashes + "#!" + slashes)).toBe("/#/");
+    expect(screenGroupOfUrl("https://a.test/users" + slashes + "42///?b=2&a=1#/x//7///"))
+      .toBe("/users" + slashes + ":id?a&b#/x//:id");
+  });
+
   it.each([
     ["https://a.test/", "/"],
     ["https://a.test/settings/?tab=team&b=1#top", "/settings?b&tab"],
@@ -143,6 +152,61 @@ describe("createPlaywrightCollector", () => {
     expect(frames).toBeGreaterThanOrEqual(1);
     expect(await readFrames(out)).toHaveLength(frames);
     expect(messages).toEqual([]);
+  });
+
+  it("detaches on close, cancels scheduled captures and tolerates repeated detach", async () => {
+    const collector = createPlaywrightCollector({ out });
+    await page.goto(app.url);
+    const attachment = collector.attach(page, { settleMs: 60_000 });
+    await page.close();
+    await expect.poll(() => collector).toMatchObject({ attachments: new Set() });
+    const detached = attachment.detach();
+    expect(attachment.detach()).toBe(detached);
+    await detached;
+    await expect(collector.finish()).rejects.toThrow(/No frames were captured/);
+  });
+
+  it("releases short-lived tabs even with a burst of hotkeys queued at close", async () => {
+    const collector = createPlaywrightCollector({ out });
+    for (let i = 0; i < 1_000; i++) {
+      let closed = false;
+      let send!: (source: unknown, signal: "force") => void;
+      const tab = Object.assign(new EventEmitter(), {
+        isClosed: () => closed,
+        exposeBinding: async (_name: string, callback: typeof send) => { send = callback; },
+        addInitScript: async () => {},
+        evaluate: async () => {},
+      });
+      collector.attach(tab as unknown as Page, { captureOnLoad: false, hotkey: true });
+      for (let j = 0; j < 50; j++) send({}, "force");
+      closed = true;
+      tab.emit("close");
+      if (i % 20 === 0) await setImmediate();
+    }
+    await setImmediate();
+    expect(collector).toMatchObject({ attachments: new Set() });
+    expect(collector.size).toBe(0);
+    await collector.abort();
+  });
+
+  it("finishes a capture waiting for its screen group when the page closes", async () => {
+    const collector = createPlaywrightCollector({ out });
+    let release!: (group: string) => void;
+    const group = new Promise<string>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const reading = new Promise<void>((resolve) => { started = resolve; });
+    await page.goto(app.url);
+    const attachment = collector.attach(page, { settleMs: 0, screenGroupOf: () => {
+      started();
+      return group;
+    } });
+    await reading;
+    await page.close();
+    const finished = collector.finish();
+    release("saved");
+    await attachment.detach();
+    expect((await finished).frames).toBe(1);
+    expect(groupsOf(await readFrames(out))).toEqual(["saved"]);
   });
 
   it("stops listening after detach and can attach again", async () => {

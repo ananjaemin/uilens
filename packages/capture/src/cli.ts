@@ -2,27 +2,19 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { captureAndroid } from "./capture-android.js";
-import { captureCanvas } from "./capture-canvas.js";
-import { captureGeneric } from "./capture-generic.js";
-import { captureIos } from "./capture-ios.js";
-import { captureRecord } from "./capture-record.js";
-import { captureRoutes } from "./capture-routes.js";
-import { captureStudio } from "./capture-studio.js";
-import { captureWebapp } from "./capture-webapp.js";
 import type { AndroidCaptureOptions, CaptureSummary, IosCaptureOptions, RecordCaptureOptions, RoutesCaptureOptions, Viewport } from "./types.js";
 
 type CliOptions = AndroidCaptureOptions & IosCaptureOptions & RoutesCaptureOptions & RecordCaptureOptions;
 
 const COMMANDS: Record<string, { run: (options: CliOptions) => Promise<CaptureSummary>; count: number }> = {
-  webapp: { run: captureWebapp, count: 600 },
-  canvas: { run: captureCanvas, count: 600 },
-  studio: { run: captureStudio, count: 900 },
-  generic: { run: captureGeneric, count: 24 },
-  routes: { run: captureRoutes, count: 120 },
-  record: { run: captureRecord, count: 60 },
-  android: { run: captureAndroid, count: 160 },
-  ios: { run: captureIos, count: 160 },
+  webapp: { run: async (options) => (await import("./capture-webapp.js")).captureWebapp(options), count: 600 },
+  canvas: { run: async (options) => (await import("./capture-canvas.js")).captureCanvas(options), count: 600 },
+  studio: { run: async (options) => (await import("./capture-studio.js")).captureStudio(options), count: 900 },
+  generic: { run: async (options) => (await import("./capture-generic.js")).captureGeneric(options), count: 24 },
+  routes: { run: async (options) => (await import("./capture-routes.js")).captureRoutes(options), count: 120 },
+  record: { run: async (options) => (await import("./capture-record.js")).captureRecord(options), count: 60 },
+  android: { run: async (options) => (await import("./capture-android.js")).captureAndroid(options), count: 160 },
+  ios: { run: async (options) => (await import("./capture-ios.js")).captureIos(options), count: 160 },
 };
 
 const USAGE = `Usage: uilens-capture <webapp|canvas|studio|generic|routes|record|android|ios> [options]

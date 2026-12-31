@@ -40,12 +40,17 @@ export const hash = (value: string | Buffer) => createHash("sha256").update(valu
  * over when val or test would be empty.
  */
 export function splitGroups(groups: Iterable<string>, guarantee: boolean): Map<string, Split> {
-  const seed = (group: string) => parseInt(hash(group).slice(0, 8), 16);
-  const order = [...new Set(groups)].filter((group) => group !== HOME).sort((a, b) => seed(a) - seed(b) || (a < b ? -1 : 1));
-  const splits = new Map<string, Split>([[HOME, "train"], ...order.map((group) => [group, splitForSeed(seed(group))] as const)]);
+  const seeds = new Map<string, number>();
+  for (const group of groups) {
+    if (group !== HOME && !seeds.has(group)) seeds.set(group, parseInt(hash(group).slice(0, 8), 16));
+  }
+  const order = [...seeds].sort(([a, seedA], [b, seedB]) => seedA - seedB || (a < b ? -1 : 1));
+  const splits = new Map<string, Split>([[HOME, "train"]]);
+  for (const [group, seed] of order) splits.set(group, splitForSeed(seed));
   if (guarantee) {
+    const names = order.map(([group]) => group);
+    const members = (name: Split) => names.filter((group) => splits.get(group) === name);
     for (const [split, other] of [["val", "test"], ["test", "val"]] as const) {
-      const members = (name: Split) => order.filter((group) => splits.get(group) === name);
       if (members(split).length) continue;
       const donor = members("train")[0] ?? (members(other).length > 1 ? members(other)[0] : undefined);
       if (donor) splits.set(donor, split);
@@ -231,7 +236,7 @@ class Explorer {
           await this.openRow(shot, control, group, depth, budget);
         }
       }
-      if (budget.frames <= 0 || this.full) return;
+      if (budget.frames <= 0 || this.full || stop + 1 === MAX_PAGE_STOPS) return;
       shot = await this.scrollDown(shot);
     }
   }
@@ -273,7 +278,7 @@ class Explorer {
         else await this.explorePage(child, groupName(title), 1, budget);
         return;
       }
-      home = await this.scrollDown(home);
+      if (stop + 1 < MAX_HOME_STOPS) home = await this.scrollDown(home);
     }
   }
 
@@ -314,10 +319,11 @@ class Explorer {
     for (let stop = 0; home && stop < MAX_HOME_STOPS; stop++) {
       const group = this.own(home, HOME);
       if (this.writer.size - start < homeLimit) await this.save(home, group);
+      if (left() <= 0 || this.full) return;
       for (const control of home.screen.controls) {
         if (isSafeToOpen(control, { root: true, settings: this.settings })) branches.add(control.title);
       }
-      home = await this.scrollDown(home);
+      if (stop + 1 < MAX_HOME_STOPS) home = await this.scrollDown(home);
     }
 
     if (this.settings && left() > 0) await this.exploreSearch(Math.min(left(), Math.max(1, Math.ceil(limit * 0.05))));
