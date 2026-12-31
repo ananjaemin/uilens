@@ -127,12 +127,15 @@ describe("captureRoutes prefetching", () => {
     server.close(() => resolve());
     server.closeAllConnections();
   });
-  /** `/slow/300` answers after 300 ms, `/poll` never goes idle, and `/hangup` drops the connection. */
+  /** `/slow/300` answers after 300 ms, `/poll` never goes idle, `/redirect*` and `/hop` lead elsewhere, and `/hangup` drops the connection. */
   const server = createServer((request, response) => {
     const path = new URL(request.url!, "http://localhost").pathname;
     if (path === "/hangup") return void request.socket.destroy();
+    const next = ({ "/redirect": "/redirect/2", "/redirect/2": "/a", "/redirect-poll": "/poll" } as Record<string, string>)[path];
+    if (next) return void response.writeHead(302, { location: next }).end();
     const body = path === "/away" ? `<script>setInterval(() => location.replace("/away?" + Math.random()), 40)</script>`
       : path === "/poll" ? `<script>setInterval(() => fetch("/ping?" + Math.random()), 100)</script>`
+      : path === "/hop" ? `<script>onload = () => location.replace("/redirect")</script>`
       : path === "/bad-role" ? `<script>window.__UILENS_CANVAS_GT__ = () => ({ screen_states: [], elements: [{ bbox: [1, 2, 30, 40], role: "node_1", states: [], text: "" }] });</script>` : "";
     setTimeout(() => {
       response.writeHead(path === "/500" ? 500 : 200, { "content-type": "text/html" });
@@ -169,11 +172,12 @@ describe("captureRoutes prefetching", () => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);
     // The first page is the slowest to answer, and the second round waits behind the one that never goes idle.
-    await captureRoutes({ out, url, routes: ["/slow/900", "/slow/300", "/a", "/b", "/poll"], count: 9, log });
+    // That one is reached through a redirect, and must not be taken for a page that keeps navigating.
+    await captureRoutes({ out, url, routes: ["/slow/900", "/slow/300", "/a", "/b", "/redirect-poll"], count: 9, log });
     const frames = await readFrames(out);
     expect(messages).toEqual([]);
     expect(frames.map(({ id, width, meta }) => `${id} ${meta!.screenGroup} ${width}`)).toEqual([
-      "routes_00000 /slow/900 1280", "routes_00001 /slow/300 1024", "routes_00002 /a 390", "routes_00003 /b 1280", "routes_00004 /poll 1024",
+      "routes_00000 /slow/900 1280", "routes_00001 /slow/300 1024", "routes_00002 /a 390", "routes_00003 /b 1280", "routes_00004 /redirect-poll 1024",
       "routes_00005 /slow/900 1024", "routes_00006 /slow/300 390", "routes_00007 /a 1280", "routes_00008 /b 1024",
     ]);
     // One page per frame: nothing was loaded in vain near the end.
@@ -210,6 +214,17 @@ describe("captureRoutes prefetching", () => {
     expect((await readFrames(out)).map(({ meta }) => meta!.screenGroup)).toEqual(Array(6).fill("/a"));
     expect(contexts).toMatchObject({ opened: 4 + 6, live: 0 });
     expect(contexts.peak).toBeLessThanOrEqual(4);
+  });
+
+  it("captures pages behind redirects, even when the clock lags behind the browser", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    // With this clock every request looks recent once the network is quiet.
+    const now = performance.now.bind(performance);
+    vi.spyOn(performance, "now").mockImplementation(() => now() / 100);
+    await captureRoutes({ out, url, routes: ["/redirect", "/hop"], count: 4, log });
+    expect(messages).toEqual([]);
+    expect(groupsOf(await readFrames(out))).toEqual(["/hop", "/redirect"]);
   });
 
   it("closes pages that are still loading when the run fails", async ({ expect, onTestFinished }) => {

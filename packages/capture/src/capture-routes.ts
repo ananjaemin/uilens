@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import type { Browser, BrowserContext, Page } from "playwright";
+import type { Browser, BrowserContext, Page, Request } from "playwright";
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
@@ -80,18 +80,22 @@ const NAVIGATED_AWAY = "it navigated away during the capture";
 
 async function openTarget(page: Page, { url, story }: Target): Promise<void> {
   const navigations: number[] = [];
-  page.on("request", (request) => {
+  const onRequest = (request: Request) => {
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations.push(performance.now());
-  });
+  };
+  page.on("request", onRequest);
   try {
-    await openPublicPage(page, url);
-    // Redirects end in a quiet page. One that still jumps around would block its screenshot for 30 seconds.
+    const quiet = await openPublicPage(page, url);
+    // Redirects end in a quiet page, or lie seconds back on one that polls. A page that still jumps
+    // around would block its screenshot for 30 seconds.
     const recent = performance.now() - 500;
-    if (navigations.filter((time) => time > recent).length > 1) throw new Error(NAVIGATED_AWAY);
+    if (!quiet && navigations.filter((time) => time > recent).length > 1) throw new Error(NAVIGATED_AWAY);
     if (story) await waitForStory(page);
   } catch (error) {
     // Playwright adds a call log below the first line.
     throw new PageError((error instanceof Error ? error.message : String(error)).split("\n")[0]);
+  } finally {
+    page.off("request", onRequest);
   }
 }
 

@@ -28,12 +28,12 @@ export function httpUrl(value: string, base?: URL): URL {
   return url;
 }
 
-/** Open a page that has no ready signal and wait until it looks loaded. */
-export async function openPublicPage(page: Page, url: URL): Promise<void> {
+/** Open a page that has no ready signal and wait until it looks loaded. Returns false when its network never went quiet. */
+export async function openPublicPage(page: Page, url: URL): Promise<boolean> {
   const response = await page.goto(url.href, { waitUntil: "load", timeout: 45_000 });
   if (response && !response.ok()) throw new Error(`${url.href} returned HTTP ${response.status()}`);
   // Pages with polling or sockets never go idle, so this wait is best effort.
-  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+  return page.waitForLoadState("networkidle", { timeout: 5_000 }).then(() => true, () => false);
 }
 
 /** Scroll the document to `top` and wait for it to repaint. Nothing repaints when it is already there. */
