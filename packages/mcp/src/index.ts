@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createUiLensServer } from './server.js';
+import { createStdioTransport } from './stdio.js';
 
 // stdout carries the MCP protocol, so messages for people go to stderr.
 try {
@@ -22,7 +22,7 @@ try {
       process.once(signal, () => process.exit(code));
     }
   }
-  await server.connect(new StdioServerTransport());
+  await server.connect(createStdioTransport(process.stdin, process.stdout));
 } catch (error) {
   console.error(`uilens-mcp: ${(error as Error).message}`);
   console.error(
