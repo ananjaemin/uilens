@@ -39,6 +39,7 @@ class FakeSimulator {
       { index: 1, parentIndex: 0, type: "NavigationBar", identifier: page.replace(/\W$/u, (end) => (/\p{L}/u.test(end) ? end : "")), rect: rect(0, 62, 402, 106) },
     ];
     const add = (node: object) => nodes.push({ index: nodes.length, enabled: true, ...node });
+    add({ parentIndex: 0, type: "ScrollView", rect: rect(0, 168, 402, 706) });
     if (this.stack.length > 1) add({ parentIndex: 1, type: "Button", identifier: "BackButton", label: "Back", rect: rect(16, 66, 44, 44) });
     (this.pages[page] ?? [`About ${page}`]).forEach((title, i) => {
       add({ parentIndex: 0, type: "Cell", label: title.replace(/[?*]$/, ""), rect: rect(16, 200 + i * 60, 370, 52) });
@@ -150,6 +151,18 @@ describe("captureIos", () => {
     expect(new Set(agent.map((call) => call.slice(1, 7).join(" "))).size).toBe(1);
     expect(agent[0]!.slice(1, 7).join(" ")).toMatch(new RegExp(`^--platform ios --udid ${UDID} --session uilens-capture-\\w+$`));
     expect(simulator.calls.at(-2)).toEqual(["xcrun", "simctl", "ui", UDID, "appearance", "light"]);
+    expect(simulator.calls.at(-1)).toContain("close");
+  });
+
+  it.each([1, 2])("stops each theme before scrolling when count is %i", async (count) => {
+    const simulator = new FakeSimulator();
+    const summary = await captureIos({ ...options(), count }, simulator.run);
+    expect(summary.frames).toBe(count);
+    expect(simulator.calls.filter((call) => call.includes("scroll"))).toEqual([]);
+    expect(simulator.calls.filter((call) => call.includes("snapshot"))).toHaveLength(count);
+    expect(simulator.calls.filter((call) => call.includes("dark"))).toHaveLength(count - 1);
+    expect(simulator.taps).toEqual([]);
+    expect(simulator.calls.at(-2)?.slice(-2)).toEqual(["appearance", "light"]);
     expect(simulator.calls.at(-1)).toContain("close");
   });
 

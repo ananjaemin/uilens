@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { selectDevice } from "../android-device.js";
 import { parseAndroidHierarchy, type AndroidScreen } from "../android-xml.js";
-import { captureAndroid, isSafeToOpen, splitGroups } from "../capture-android.js";
+import { captureAndroid, hash, isSafeToOpen, splitGroups } from "../capture-android.js";
+import { splitForSeed } from "../random.js";
 import type { DatasetFrame } from "../types.js";
 
 const SIZE = { width: 1080, height: 2400 };
@@ -184,6 +185,17 @@ describe("safety", () => {
 });
 
 describe("splitGroups", () => {
+  it("orders unique groups by the first 32 hash bits, breaking ties by name", () => {
+    const groups = Array.from({ length: 5_000 }, (_, i) => `group-${i}`);
+    // These two names both start with 3b889255 in SHA-256.
+    groups.push("group-30796", "group-22235");
+    const expected = groups.map((name) => ({ name, key: hash(name).slice(0, 8) }))
+      .sort((a, b) => a.key.localeCompare(b.key) || a.name.localeCompare(b.name))
+      .map(({ name, key }) => [name, splitForSeed(parseInt(key, 16))]);
+    const input = ["home", ...groups, ...groups, "home"];
+    expect([...splitGroups(input.values(), false)]).toEqual([["home", "train"], ...expected]);
+  });
+
   it("is stable, keeps home in train and fills val and test when asked", () => {
     for (let size = 2; size < 30; size++) {
       const groups = ["home", ...Array.from({ length: size }, (_, i) => `group-${size}-${i}`)];
@@ -289,6 +301,16 @@ describe("captureAndroid", () => {
     expect(JSON.stringify(frames)).not.toContain("Private");
     for (const title of ["Erase all data", "Airplane mode", "Dark theme*"]) expect(phone.taps).not.toContain(title);
     expect(phone.commands.slice(-2)).toEqual(["cmd uimode night no", "rm -f /sdcard/uilens-dump.xml"]);
+  });
+
+  it.each([1, 2])("stops each theme before scrolling when count is %i", async (count) => {
+    const phone = new FakePhone();
+    await captureAndroid({ out, count, seedStart: 0 }, phone.adb, 0);
+    expect((await read()).map(({ meta }) => meta!.theme)).toEqual(["light", "dark"].slice(0, count));
+    expect(phone.commands.filter((cmd) => cmd.startsWith("input swipe"))).toEqual([]);
+    expect(phone.commands.filter((cmd) => cmd === "screencap -p")).toHaveLength(count * 2);
+    expect(phone.taps).toEqual([]);
+    expect(phone.commands.at(-2)).toBe("cmd uimode night no");
   });
 
   it("stops at the requested count", async () => {
