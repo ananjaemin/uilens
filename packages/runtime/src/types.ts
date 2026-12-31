@@ -101,7 +101,7 @@ export interface ScreenObservation {
   subLensResult?: ScreenObservation;
   /** Set when a sub-lens was triggered but failed; the main result is still valid. */
   subLensError?: string;
-  /** Set when `skipIdentical` returned an earlier result for the same frame. No model ran. */
+  /** Set when `skipIdentical` returned the result of an identical frame. No model ran for this one. */
   frameSkipped?: boolean;
 }
 

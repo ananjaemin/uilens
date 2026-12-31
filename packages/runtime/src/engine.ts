@@ -42,12 +42,14 @@ export interface EngineOptions {
   execution?: Execution;
   /**
    * Returns the earlier result, marked `frameSkipped`, when a frame has exactly the same bytes and
-   * options as one of the last few. Default false.
+   * options as one of the last few. Such a frame that arrives while the first is still running waits
+   * for its result, or its error. Default false.
    */
   skipIdentical?: boolean;
   /**
-   * Most input bytes `skipIdentical` keeps for comparison. The oldest frames are forgotten first, and
-   * a frame larger than this always runs. Default 32 MiB, which fits one raw 4K RGBA frame.
+   * Most input bytes `skipIdentical` keeps for comparison, counted separately for finished and for
+   * running frames. The oldest finished frames are forgotten first, and a frame larger than this
+   * always runs. Default 32 MiB, which fits one raw 4K RGBA frame.
    */
   maxRecentBytes?: number;
   /** Replaces ONNX session creation, e.g. with a mock in tests. `execution` is then ignored. */
@@ -62,6 +64,8 @@ export class UiLensEngine {
   /** Latest observations, oldest first. Only used with `skipIdentical`. */
   private readonly recent: RecentFrame[] = [];
   private recentBytes = 0;
+  /** Observations still running that identical frames can wait for. Only used with `skipIdentical`. */
+  private readonly inFlight: RunningFrame[] = [];
   private closing?: Promise<void>;
 
   private constructor(
@@ -126,19 +130,53 @@ export class UiLensEngine {
   ): Promise<ScreenObservation> {
     const start = performance.now();
     const image = typeof imageInput === 'string' ? await readFile(imageInput) : imageInput;
-    const probe = this.opts.skipIdentical ? frameProbe(image, opts) : null;
-    const hit = probe ? this.findRecent(probe) : null;
-    const observation = hit ? skippedFrame(hit.observation) : await this.observeWithSubLens(image, opts);
-    // A failed sub-lens may work on the next try.
-    if (probe && !hit && observation.subLensError === undefined) this.remember(probe, observation);
+    const observation = this.opts.skipIdentical
+      ? await this.observeUnlessKnown(image, opts)
+      : await this.observeWithSubLens(image, opts);
     observation.totalLatencyMs = performance.now() - start;
     return observation;
   }
 
-  private findRecent({ header, bytes }: FrameProbe): RecentFrame | null {
+  private async observeUnlessKnown(
+    image: Buffer | RawImageInput,
+    opts: ObserveOptions,
+  ): Promise<ScreenObservation> {
+    const { maxRecentBytes = DEFAULT_MAX_RECENT_BYTES } = this.opts;
+    const probe = frameProbe(image, opts);
+    const recent = this.findRecent(probe);
+    if (recent) return skippedFrame(recent.observation);
+    const twin = this.inFlight.find((frame) => isSameFrame(frame, probe));
+    if (twin) return skippedFrame(await twin.observation);
+
+    const { header } = probe;
+    const size = probe.bytes.byteLength;
+    if (size > maxRecentBytes) return this.observeWithSubLens(image, opts);
+    const running = this.inFlight.reduce((sum, { bytes }) => sum + bytes.byteLength, 0);
+    if (running + size > maxRecentBytes) {
+      const observation = await this.observeWithSubLens(image, opts);
+      this.remember({ header, bytes: Buffer.from(probe.bytes), observation });
+      return structuredClone(observation);
+    }
+
+    // The model gets the copy too, so a caller that reuses its buffer too early cannot attach the
+    // result of other pixels to these bytes.
+    const bytes = Buffer.from(probe.bytes);
+    const copy = isRawImage(image) ? { ...image, data: bytes } : bytes;
+    const frame = { header, bytes, observation: this.observeWithSubLens(copy, opts) };
+    this.inFlight.push(frame);
+    try {
+      const observation = await frame.observation;
+      this.remember({ header, bytes, observation });
+      return structuredClone(observation);
+    } finally {
+      this.inFlight.splice(this.inFlight.indexOf(frame), 1);
+    }
+  }
+
+  private findRecent(probe: FrameProbe): RecentFrame | null {
     for (let i = this.recent.length - 1; i >= 0; i--) {
       const entry = this.recent[i];
-      if (entry.header === header && entry.bytes.equals(bytes)) {
+      if (isSameFrame(entry, probe)) {
         if (i !== this.recent.length - 1) {
           this.recent.splice(i, 1);
           this.recent.push(entry);
@@ -149,15 +187,16 @@ export class UiLensEngine {
     return null;
   }
 
-  private remember({ header, bytes }: FrameProbe, observation: ScreenObservation): void {
+  /** Takes over `entry`, which must fit in `maxRecentBytes` and not be changed afterwards. */
+  private remember(entry: RecentFrame): void {
+    // A failed sub-lens may work on the next try.
+    if (entry.observation.subLensError !== undefined) return;
     const { maxRecentBytes = DEFAULT_MAX_RECENT_BYTES } = this.opts;
-    const size = bytes.byteLength;
-    if (size > maxRecentBytes) return;
+    const size = entry.bytes.byteLength;
     while (this.recent.length >= MAX_RECENT || this.recentBytes + size > maxRecentBytes) {
       this.recentBytes -= this.recent.shift()!.bytes.byteLength;
     }
-    // Copy input bytes so later caller reuse of a raw buffer cannot corrupt cache matching.
-    this.recent.push({ header, bytes: Buffer.from(bytes), observation: structuredClone(observation) });
+    this.recent.push(entry);
     this.recentBytes += size;
   }
 
@@ -264,6 +303,14 @@ interface FrameProbe {
 
 interface RecentFrame extends FrameProbe {
   observation: ScreenObservation;
+}
+
+interface RunningFrame extends FrameProbe {
+  observation: Promise<ScreenObservation>;
+}
+
+function isSameFrame(a: FrameProbe, b: FrameProbe): boolean {
+  return a.header === b.header && a.bytes.equals(b.bytes);
 }
 
 /** Exact byte view + options signature for `skipIdentical` matching via fast SIMD `Buffer.equals`. */

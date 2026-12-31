@@ -728,6 +728,22 @@ describe('UiLensEngine', () => {
       expect(observation.subLensError).toMatch(/has no area/);
     });
 
+    it('shares a failed sub-lens with frames that waited for it, but not with later ones', async () => {
+      const { engine, main, canvas } = await loadCascade(['embedded_canvas'], { skipIdentical: true });
+      await rm(path.join(root, 'canvas', 'lens.json'));
+      for (const o of await Promise.all([engine.observe(screenshot), engine.observe(screenshot)])) {
+        expect(o.subLensError).toMatch(/ENOENT/);
+        expect(o.elements).toHaveLength(1);
+      }
+      expect(main.run).toHaveBeenCalledTimes(1);
+      await writeLens('canvas', CANVAS);
+      const [first, second] = await Promise.all([engine.observe(screenshot), engine.observe(screenshot)]);
+      expect(first.frameSkipped).toBeUndefined();
+      expect(second).toMatchObject({ frameSkipped: true, subLensResult: { frameSkipped: true, ortLatencyMs: 0 } });
+      expect(second.subLensResult!.elements).toEqual(first.subLensResult!.elements);
+      expect([main.run, canvas.run].map((run) => run.mock.calls.length)).toEqual([2, 1]);
+    });
+
     it('skips an identical frame with its sub-lens, but retries a failed sub-lens', async () => {
       const { engine, main, canvas } = await loadCascade(['embedded_canvas'], { skipIdentical: true });
       const manifestFile = path.join(root, 'canvas', 'lens.json');
@@ -859,6 +875,118 @@ describe('UiLensEngine', () => {
         (await engine.observe({ data: data(fill), width: 2560, height: 1408, channels: 4 })).frameSkipped ?? false;
       for (const fill of [1, 2, 3]) expect(await see(fill)).toBe(false);
       expect([await see(2), await see(3), await see(1)]).toEqual([true, true, false]);
+    });
+
+    describe('concurrent frames', () => {
+      const SKIPPED = { frameSkipped: true, ortLatencyMs: 0 };
+      const rawFrame = (fill: number): RawImageInput & { data: Buffer } => ({
+        data: Buffer.alloc(1280 * 704 * 4, fill), width: 1280, height: 704, channels: 4,
+      });
+      const inFlight = (engine: UiLensEngine) => (engine as unknown as { inFlight: { bytes: Buffer }[] }).inFlight;
+      const burst = <T>(count: number, call: () => Promise<T>) => Promise.all(Array.from({ length: count }, call));
+
+      it('runs the model once for 16 identical frames, with independent results', async () => {
+        const { engine, run } = await loadMain();
+        const file = path.join(root, 'screen.png');
+        await writeFile(file, screenshot);
+        const observations = await burst(16, () => engine.observe(Buffer.from(screenshot)));
+        expect(run).toHaveBeenCalledTimes(1);
+        const [first, ...others] = observations;
+        expect(first).not.toHaveProperty('frameSkipped');
+        expect(first.elements).toHaveLength(1);
+        for (const other of others) {
+          expect(other).toEqual({ ...first, ...SKIPPED, totalLatencyMs: other.totalLatencyMs });
+          expect(other.totalLatencyMs).toBeGreaterThan(0);
+        }
+        expect(new Set(observations.map((o) => o.elements[0].bbox)).size).toBe(16);
+        first.elements[0].bbox[0] = others[0].elements[0].bbox[0] = -1;
+        expect((await engine.observe(file)).elements).toEqual(others[1].elements);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(inFlight(engine)).toEqual([]);
+      });
+
+      it('runs every frame when skipIdentical is off', async () => {
+        const { engine, run } = await loadMain({});
+        for (const o of await burst(4, () => engine.observe(screenshot))) expect(o).not.toHaveProperty('frameSkipped');
+        expect(run).toHaveBeenCalledTimes(4);
+      });
+
+      it('runs frames with other bytes, options or raw shape on their own', async () => {
+        const { engine, run } = await loadMain();
+        const changed = rawFrame(9);
+        changed.data[changed.data.length - 2] ^= 1;
+        const observations = await Promise.all([
+          engine.observe(rawFrame(9)),
+          engine.observe(changed),
+          engine.observe(rawFrame(9), { threshold: 0.95 }),
+          engine.observe(rawFrame(9), { roi: [0, 0, 1280, 700], roiMinSize: [1280, 704] }),
+          // The same bytes as a 640x352 canvas of another shape.
+          engine.observe({ ...rawFrame(9), width: 2560, height: 352 }).catch((error: Error) => error.message),
+          engine.observe(rawFrame(9)),
+        ]);
+        expect(observations.map((o) => (typeof o === 'string' ? 'error' : (o.frameSkipped ?? false)))).toEqual(
+          [false, false, false, false, 'error', true],
+        );
+        expect(run).toHaveBeenCalledTimes(5);
+        expect((observations[2] as ScreenObservation).elements).toEqual([]);
+      });
+
+      it('is not affected by a caller that overwrites its buffer right away', async () => {
+        const { engine, run } = await loadMain();
+        const reused = rawFrame(50);
+        const first = engine.observe(reused);
+        reused.data.fill(200);
+        const second = engine.observe(reused);
+        const twin = engine.observe(rawFrame(50));
+        reused.data.fill(0);
+        expect((await Promise.all([first, second, twin])).map((o) => o.frameSkipped ?? false)).toEqual([false, false, true]);
+        expect(run).toHaveBeenCalledTimes(2);
+        const tensors = run.mock.calls.map(([feeds]) => feeds.image.data as Float32Array);
+        for (const [i, fill] of [50, 200].entries()) {
+          expect(tensors.some((t) => sameBytes(t.subarray(0, 1), Float32Array.of(normalize(fill, 0))))).toBe(true);
+          expect((await engine.observe(rawFrame(fill))).frameSkipped, `frame ${i}`).toBe(true);
+        }
+        expect((await engine.observe(rawFrame(0))).frameSkipped).toBeUndefined();
+      });
+
+      it('shares an error with the frames that waited, then runs again', async () => {
+        const { engine, run } = await loadMain();
+        run.mockRejectedValueOnce(new Error('out of memory'));
+        const results = await Promise.allSettled(Array.from({ length: 4 }, () => engine.observe(screenshot)));
+        expect(results.map((r) => r.status === 'rejected' && r.reason.message)).toEqual(Array(4).fill('out of memory'));
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(inFlight(engine)).toEqual([]);
+        expect((await engine.observe(screenshot)).frameSkipped).toBeUndefined();
+        expect((await engine.observe(screenshot)).frameSkipped).toBe(true);
+        expect(run).toHaveBeenCalledTimes(2);
+      });
+
+      it('holds at most maxRecentBytes of running frames, and none of a larger one', async () => {
+        const { length } = rawFrame(0).data;
+        const large = await loadMain({ skipIdentical: true, maxRecentBytes: length - 1 });
+        const pair = burst(2, () => large.engine.observe(rawFrame(1)));
+        expect(inFlight(large.engine)).toEqual([]);
+        for (const o of await pair) expect(o).not.toHaveProperty('frameSkipped');
+        expect(large.run).toHaveBeenCalledTimes(2);
+
+        const { engine, run } = await loadMain({ skipIdentical: true, maxRecentBytes: 2 * length });
+        const frames = Promise.all([1, 2, 3, 3, 1].map((fill) => engine.observe(rawFrame(fill))));
+        expect(inFlight(engine).map(({ bytes }) => bytes[0])).toEqual([1, 2]);
+        expect((await frames).map((o) => o.frameSkipped ?? false)).toEqual([false, false, false, false, true]);
+        expect(run).toHaveBeenCalledTimes(4);
+        // A frame there was no room for is still remembered once it is done.
+        expect((await engine.observe(rawFrame(3))).frameSkipped).toBe(true);
+      });
+
+      it('lets waiting frames finish before close releases the session', async () => {
+        const { engine, run } = await loadMain();
+        const frames = burst(3, () => engine.observe(screenshot));
+        await engine.close();
+        expect((await frames).map((o) => o.elements.length)).toEqual([1, 1, 1]);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(engine).toMatchObject({ inFlight: [], recent: [], recentBytes: 0 });
+        await expect(engine.observe(screenshot)).rejects.toThrow(/closed/);
+      });
     });
 
     it.each([-1, NaN])('rejects maxRecentBytes %d', async (maxRecentBytes) => {
