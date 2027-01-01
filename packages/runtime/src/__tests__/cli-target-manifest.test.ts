@@ -283,19 +283,24 @@ describe('target checks match their plain definition', () => {
   }
 
   function plainSelect(elements: DetectedElement[], query: TargetQuery, cutOff: TruncatedCandidate[]) {
-    const { role, state, minScore = 0.5, allowMultiple = false } = query;
+    const { role, state, minScore = 0.5, allowMultiple = false, rejectAmbiguousRivals = false } = query;
     if (role === undefined && state === undefined) return 'no_criteria';
-    const hasRole = (el: TruncatedCandidate) =>
-      el.score >= minScore && (role === undefined || el.role === role);
+    const matchesRole = (el: TruncatedCandidate) => role === undefined || el.role === role;
+    const hasRole = (el: TruncatedCandidate) => el.score >= minScore && matchesRole(el);
+    const hasState = (el: TruncatedCandidate) => state === undefined || el.states.includes(state);
     const withRole = elements.filter(hasRole);
     if (role !== undefined && withRole.length === 0) return `missing_role:${role}`;
-    const matches = withRole.filter((el) => state === undefined || el.states.includes(state));
+    const matches = withRole.filter(hasState);
     if (matches.length === 0) return `missing_state:${state}`;
-    if (matches.length > 1 && !allowMultiple) {
-      return role === undefined ? `ambiguous_state:${state}` : `ambiguous_role:${role}`;
-    }
-    if (!allowMultiple && cutOff.some((el) => hasRole(el) && (state === undefined || el.states.includes(state)))) {
-      return role === undefined ? `truncated_state:${state}` : `truncated_role:${role}`;
+    const subject = role === undefined ? `state:${state}` : `role:${role}`;
+    if (!allowMultiple) {
+      const rivals = rejectAmbiguousRivals
+        ? elements.filter((el) => matchesRole(el) && hasState(el))
+        : matches;
+      if (rivals.length > 1) return `ambiguous_${subject}`;
+      if (cutOff.some((el) => (rejectAmbiguousRivals ? matchesRole(el) : hasRole(el)) && hasState(el))) {
+        return `truncated_${subject}`;
+      }
     }
     return matches.reduce((best, el) => (el.score > best.score ? el : best));
   }
@@ -339,6 +344,7 @@ describe('target checks match their plain definition', () => {
         state: maybe(`s${below(6)}`),
         minScore: maybe(score()),
         allowMultiple: maybe(random() < 0.5),
+        rejectAmbiguousRivals: maybe(random() < 0.5),
       };
       const selection = selectTarget({ elements, truncated }, query);
       const expected = plainSelect(elements, query, truncated);

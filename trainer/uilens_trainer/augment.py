@@ -1,17 +1,22 @@
-"""Augmentations in original image pixels. Nothing here moves or resizes an existing box."""
+"""Augmentations in original image pixels.
+
+Only ``geometry_fixed_size`` moves or resizes existing boxes. Nothing changes the image size.
+"""
 
 from __future__ import annotations
 
 import io
 import random
+from itertools import combinations
 from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
-from .preprocess import OUTPUT_STRIDE, compute_dynamic_canvas
+from .preprocess import OUTPUT_STRIDE, CanvasSpec, compute_dynamic_canvas
 
 Element = dict[str, Any]
+REGION_STATES = {"modal_dimmed", "toast_visible", "error_banner", "embedded_canvas"}
 ACCENTS = [(37, 99, 235), (79, 70, 229), (22, 163, 74), (220, 38, 38), (17, 24, 39), (234, 88, 12)]
 MODAL_TITLES = ["Delete item?", "Edit details", "Confirm changes", "Invite people", "Settings"]
 MODAL_ACTIONS = ["Save", "Confirm", "Delete", "Continue", "Done"]
@@ -32,6 +37,107 @@ def photometric(img: Image.Image, rng: random.Random) -> Image.Image:
         arr = np.asarray(img, dtype=np.float32) + noise
         img = Image.fromarray(arr.clip(0, 255).astype(np.uint8))
     return img
+
+
+def _center_cell(bbox: list[float], spec: CanvasSpec) -> tuple[int, int]:
+    """The output cell that owns ``bbox``, with the same arithmetic as ``build_targets``."""
+    x1, y1, x2, y2 = bbox
+    return (
+        min(int((x1 + x2) / 2 * spec.scale_x / OUTPUT_STRIDE), spec.canvas_w // OUTPUT_STRIDE - 1),
+        min(int((y1 + y2) / 2 * spec.scale_y / OUTPUT_STRIDE), spec.canvas_h // OUTPUT_STRIDE - 1),
+    )
+
+
+def _shared_cells(boxes: dict[int, list[float]], spec: CanvasSpec) -> set[tuple[int, int]]:
+    """Pairs of keys whose boxes have their centers in one output cell."""
+    cells: dict[tuple[int, int], list[int]] = {}
+    for i, box in boxes.items():
+        cells.setdefault(_center_cell(box, spec), []).append(i)
+    return {pair for members in cells.values() for pair in combinations(members, 2)}
+
+
+def _warp_boxes(
+    elements: list[Element], size: tuple[int, int], s: float, dx: float, dy: float, fragile: set[int]
+) -> dict[int, list[float]] | None:
+    """Scaled, shifted and clipped boxes by element index, without those that left the frame.
+
+    None when the labels would no longer describe what is visible. ``fragile`` elements must stay.
+    """
+    w, h = size
+    if fragile and s < 0.95:
+        return None
+    boxes = {}
+    for i, el in enumerate(elements):
+        x1, x2 = (s * (x - w / 2) + w / 2 + dx for x in el["bbox"][::2])
+        y1, y2 = (s * (y - h / 2) + h / 2 + dy for y in el["bbox"][1::2])
+        box = [max(x1, 0.0), max(y1, 0.0), min(x2, float(w)), min(y2, float(h))]
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        if bw <= 0 or bh <= 0:
+            if i in fragile:
+                return None
+            continue
+        visible = bw * bh / ((x2 - x1) * (y2 - y1))
+        centered = 0 <= (x1 + x2) / 2 <= w and 0 <= (y1 + y2) / 2 <= h
+        if visible < (0.9 if i in fragile else 0.7) or not centered or bw < 2 or bh < 2:
+            return None
+        boxes[i] = box
+    return boxes if boxes or not elements else None
+
+
+def _border_color(img: Image.Image) -> tuple[int, ...]:
+    """Median color of the outermost pixels."""
+    px = np.asarray(img)
+    edge = np.concatenate([px[0], px[-1], px[:, 0], px[:, -1]])
+    return tuple(int(v) for v in np.median(edge, axis=0))
+
+
+def geometry_fixed_size(
+    img: Image.Image,
+    elements: list[Element],
+    screen_states: list[str],
+    rng: random.Random,
+    max_side: int = 640,
+    p: float = 0.35,
+) -> tuple[Image.Image, list[Element]]:
+    """Zoom and shift the screen inside a frame of unchanged size. Inputs are not mutated.
+
+    The size must stay, because batches are grouped by canvas size before images are loaded.
+    Returns both inputs unchanged when skipped or when no sampled transform keeps the labels true:
+    nothing mostly cut off, no tiny or rare control lost or shrunk, and no two centers moved into
+    one output cell. ``max_side`` is the training resolution, which sets the cell size.
+    """
+    # The extent of these regions is not labeled, so it is unknown what a shift would cut off.
+    if rng.random() >= p or not REGION_STATES.isdisjoint(screen_states):
+        return img, elements
+    w, h = img.size
+    spec = compute_dynamic_canvas(w, h, max_side)
+
+    def projected_side(el: Element) -> float:
+        x1, y1, x2, y2 = el["bbox"]
+        return min((x2 - x1) * spec.scale_x, (y2 - y1) * spec.scale_y)
+
+    fragile = {
+        i for i, el in enumerate(elements)
+        if el["role"] in ("modal_close", "spinner") or projected_side(el) < 8
+    }
+    shared = _shared_cells({i: el["bbox"] for i, el in enumerate(elements)}, spec)
+    for _ in range(6):
+        s = rng.uniform(0.90, 1.12)
+        dx, dy = rng.uniform(-0.04, 0.04) * w, rng.uniform(-0.04, 0.04) * h
+        boxes = _warp_boxes(elements, (w, h), s, dx, dy, fragile)
+        if boxes is None or not _shared_cells(boxes, spec) <= shared:
+            continue
+        # Pillow wants the inverse, from output to input coordinates.
+        inverse = (1 / s, 0, w / 2 - (w / 2 + dx) / s, 0, 1 / s, h / 2 - (h / 2 + dy) / s)
+        warped = img.transform(
+            (w, h),
+            Image.Transform.AFFINE,
+            inverse,
+            resample=Image.Resampling.BILINEAR,
+            fillcolor=_border_color(img),
+        )
+        return warped, [{**elements[i], "bbox": box} for i, box in boxes.items()]
+    return img, elements
 
 
 def _covered(el: Element, box: list[int]) -> bool:
@@ -189,13 +295,6 @@ def add_button_spinner(
     # One output cell in image pixels. Centers further apart than this differ.
     cell = max(OUTPUT_STRIDE / spec.scale_x, 1)
 
-    def cell_of(bbox: list[float]) -> tuple[int, int]:  # the same arithmetic as build_targets
-        x1, y1, x2, y2 = bbox
-        return (
-            int((x1 + x2) / 2 * spec.scale_x / OUTPUT_STRIDE),
-            int((y1 + y2) / 2 * spec.scale_y / OUTPUT_STRIDE),
-        )
-
     blocked = {"loading_inline", "occluded_behind_modal", "disabled"}
     candidates = []
     for i, el in enumerate(elements):
@@ -216,7 +315,7 @@ def add_button_spinner(
     pad = (y2 - y1 - size) // 2
     sx = x1 + pad if rng.random() < 0.6 else x2 - pad - size
     box = [sx, y1 + pad, sx + size, y1 + pad + size]
-    if cell_of(box) == cell_of(elements[index]["bbox"]):  # rounding of fractional boxes
+    if _center_cell(box, spec) == _center_cell(elements[index]["bbox"], spec):  # rounding of fractional boxes
         return img, elements
 
     img = img.copy()

@@ -14,7 +14,7 @@ import numpy as np
 from .dataset import iter_split_records, load_image, load_records
 from .decode import decode
 from .export_onnx import make_session, run_session
-from .metrics import MetricAccumulator
+from .metrics import MetricAccumulator, screen_group_of
 from .preprocess import preprocess_pil
 
 MIN_LATENCY_RUNS = 50
@@ -56,7 +56,7 @@ def split_overlap(
         return None
 
     def groups(recs: list[dict[str, Any]]) -> set[str]:
-        return {rec["screen_group"] for rec in recs if rec.get("screen_group")}
+        return {group for rec in recs if (group := screen_group_of(rec))}
 
     def sha256(path: Path) -> bytes:
         with path.open("rb") as file:

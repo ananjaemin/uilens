@@ -280,6 +280,18 @@ describe('uilens MCP server', () => {
       target: { ...target, role: 'button' },
     });
     expect(absent.text).toMatch(/\ntarget: none \(missing_role:button\)$/);
+    engine.observe.mockResolvedValueOnce({
+      ...observation,
+      elements: [
+        { ...observation.elements[0], id: 'e1', role: 'button', score: 0.9 },
+        { ...observation.elements[0], id: 'e2', role: 'button', score: 0.42 },
+      ],
+    });
+    const rivalRefused = await call('observe_screen', {
+      imagePath: 'a.png',
+      target: { role: 'button', rejectAmbiguousRivals: true },
+    });
+    expect(rivalRefused.text).toMatch(/\ntarget: none \(ambiguous_role:button\)$/);
   });
 
   describe('with role checks and a sub-lens target', () => {

@@ -56,7 +56,7 @@ Each line in `dataset.jsonl` is a JSON object:
 - `role`: Must be a member of the lens's `roles` list.
 - `states`: Subset of `["disabled", "active_selected", "loading_inline", "occluded_behind_modal"]`.
 - `screen_states`: Subset of `["modal_dimmed", "toast_visible", "loading_global", "error_banner", "embedded_canvas", "empty_state"]`.
-- `meta`: Optional and ignored by the trainer. Where `finish` picks the splits, frames with the same `screenGroup` share one, unless the whole dataset is a single group.
+- `meta`: Optional. Ignored during training; `uilens-eval` reads `meta.screenGroup` (or top-level `screen_group`) for group-level bootstrap intervals and train/eval overlap checks. Where `finish` picks the splits, frames with the same `screenGroup` share one, unless the whole dataset is a single group.
 
 The trainer accepts a UTF-8 byte order mark at the start of the file.
 
@@ -240,6 +240,7 @@ Every compiled lens directory contains `model.onnx` + `lens.json`:
 ```
 
 - `version` is the version of the lens, not of uilens.
+- `defaultThreshold` is calibrated during training: the value from 0.20 to 0.50 with the best strict F1 on `val`. It stays 0.35 with fewer than 10 scored `val` frames or 30 elements, or with `--no-calibrate-threshold`.
 - `subLenses[].lensDir` is relative to this lens. `roiMinSize` is optional; the trainer writes it for `--sub-lens STATE=DIR@WxH`.
 - `quantization` is optional and absent for FP32. It is a string or `{ mode, level?, calibrationFrames? }`. It is informational: the runtime checks its form and does not use it.
 
@@ -330,14 +331,14 @@ The role and state checks count elements with a score of at least `minTargetScor
 
 `truncated` is present only when `maxDetections` cut something off. It holds `{ role, states, score }` for the best remaining candidate of each combination of role and states that overlaps none of the kept elements.
 
-`selectTarget(observation, { role?, state?, minScore = 0.5, allowMultiple = false })` returns the one matching element, or `null` with a reason. It never substitutes another element:
+`selectTarget(observation, { role?, state?, minScore = 0.5, allowMultiple = false, rejectAmbiguousRivals = false })` returns the one matching element, or `null` with a reason. It never substitutes another element:
 
 - `no_criteria`: neither `role` nor `state` was given.
 - `missing_role:x`, `missing_state:x`: nothing matches.
 - `ambiguous_role:x`, `ambiguous_state:x`: several elements match.
 - `truncated_role:x`, `truncated_state:x`: one element matches, but another was cut off.
 
-With `allowMultiple`, the best match is returned instead of the last two refusals.
+With `allowMultiple`, the best match is returned instead of the last two refusals. With `rejectAmbiguousRivals`, matches below `minScore` also count as `ambiguous_*` or `truncated_*` once one element qualifies. `allowMultiple` overrides it.
 
 ### Identical Frames (`skipIdentical`)
 
@@ -365,7 +366,7 @@ uilens bench <image> --lens <dir> [--runs 50] [--warmup 5] [--roi x1,y1,x2,y2]
 
 ### MCP Server (`uilens-mcp`)
 
-**`observe_screen`** takes exactly one of `imagePath` and `imageBase64`, and optionally `lensDir`, `format`, `boxes` (off by default), `threshold`, `fallbackThreshold`, `requiredRoles`, `requiredStates`, `uniqueRoles`, `minTargetScore`, `roi`, `subLensRoi` and `target: { role, state, minScore, allowMultiple, source }`. Unknown arguments are errors.
+**`observe_screen`** takes exactly one of `imagePath` and `imageBase64`, and optionally `lensDir`, `format`, `boxes` (off by default), `threshold`, `fallbackThreshold`, `requiredRoles`, `requiredStates`, `uniqueRoles`, `minTargetScore`, `roi`, `subLensRoi` and `target: { role, state, minScore, allowMultiple, rejectAmbiguousRivals, source }`. Unknown arguments are errors.
 
 - **Scope**: By default the target is picked from the main lens, and the role and state checks apply to every lens that ran. With `target.source: "sub_lens"`, both apply to the sub-lens only. If it did not run, the reason is `sub_lens_not_triggered` or `sub_lens_error`.
 - **Identical frames** are reused up to 8 MiB of encoded image. Larger ones always run.

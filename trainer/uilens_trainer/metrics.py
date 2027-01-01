@@ -64,6 +64,15 @@ def match(dets: list[dict], gts: list[dict], center_hit: bool = False) -> list[t
     return _assign(dets, iou, centered if center_hit else iou >= IOU_MATCH)
 
 
+def screen_group_of(rec: dict[str, Any]) -> str | None:
+    """Screen group from ``meta.screenGroup`` (written by ``@uilens/capture``) or ``screen_group``."""
+    meta = rec.get("meta")
+    group = meta.get("screenGroup") if isinstance(meta, dict) else None
+    if not group:
+        group = rec.get("screen_group")
+    return group if isinstance(group, str) and group else None
+
+
 def needs_fallback(result: dict[str, Any]) -> bool:
     """The decoder's own verdict when it has one, else the runtime's rule on detections alone."""
     if "needs_fallback" in result:
@@ -182,7 +191,7 @@ class MetricAccumulator:
         """Per-frame statistics. ``strict`` holds the indices of the strictly matched detections."""
         dets = result["elements"]
         self.scored += [(float(e["score"]), i in strict) for i, e in enumerate(dets)]
-        frame = {"group": rec.get("screen_group")}
+        frame = {"group": screen_group_of(rec)}
         for name, tp in (("strict", len(strict)), ("iou", iou_tp)):
             frame[f"{name}_tp"] = tp
             frame[f"{name}_fp"] = len(dets) - tp

@@ -241,6 +241,7 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
   }
 
   const empty: string[] = [];
+  let unreadable = 0;
   let hasDarkTheme = false;
   /** A page looked the same in dark as in light, also after it was loaded again. */
   let looksSame = false;
@@ -252,7 +253,10 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
   const collector = createPlaywrightCollector({
     out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count,
     onFrame: ({ screenGroup, elements }) => void (elements || empty.push(screenGroup)),
-    log,
+    log: (message) => {
+      unreadable++;
+      log(message);
+    },
   });
   await collector.ready();
 
@@ -277,13 +281,16 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
           const maxScroll = await maxPageScroll(page);
           // Stops closer than a quarter of the screen would be near copies of each other.
           const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
+          let readable = false;
           for (let stop = 0; stop < stops; stop++) {
             await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-            await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+            const failures = unreadable;
+            const added = await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+            if (added || unreadable === failures) readable = true;
           }
           if (collector.size > before) prefetcher.trust(target);
           // Duplicates do not tell: with several targets, the dark frame of one is often its first at that size.
-          if (variant.colorScheme === "dark" && !hasDarkTheme) {
+          if (variant.colorScheme === "dark" && !hasDarkTheme && readable) {
             const size = `${variant.viewport.width}x${variant.viewport.height}`;
             const mayReload = () => !reloadedAt.has(size) && !!reloadedAt.add(size);
             // The frames are already taken, so a page that fails here only leaves the question open.

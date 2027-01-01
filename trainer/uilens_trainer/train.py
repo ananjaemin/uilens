@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,7 @@ from tqdm import tqdm
 from .dataset import CanvasBucketSampler, UiLensDataset, check_images, load_image
 from .decode import decode
 from .export_onnx import export_lens, parse_sub_lens
-from .losses import UiLensLoss
+from .losses import FOCAL_DENOMS, UiLensLoss
 from .metrics import MetricAccumulator
 from .model import UiLensNet, activate, count_parameters
 from .preprocess import CanvasSpec, preprocess_pil
@@ -31,6 +32,10 @@ from .presets import ELEM_STATES, PRESETS, SCREEN_STATES, build_manifest
 ARCHITECTURE_KEYS = ("roles", "elem_states", "screen_states", "fpn_channels", "max_side")
 VAL_BATCH_SIZE = 8
 VAL_CACHE_BYTES = 128 * 2**20
+THRESHOLD_GRID = (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50)
+# With fewer labels, the best threshold on the grid is mostly noise.
+CALIBRATION_MIN_FRAMES = 10
+CALIBRATION_MIN_ELEMENTS = 30
 
 
 def pick_device(name: str) -> torch.device:
@@ -54,6 +59,8 @@ def check_args(args: argparse.Namespace) -> None:
         value = getattr(args, key)
         if not isinstance(value, int) or value < 0:
             raise ValueError(f"--{key.replace('_', '-')} must be a whole number, got {value}")
+    if not (math.isfinite(args.giou_weight) and args.giou_weight >= 0):
+        raise ValueError(f"--giou-weight must not be negative, got {args.giou_weight}")
     # At 32, the stride-32 features are 1x1, and BatchNorm cannot train on one value per channel.
     if args.max_side < 64:
         raise ValueError(f"--max-side must be at least 64, got {args.max_side}")
@@ -113,7 +120,29 @@ class ValidationBatches:
             yield images, specs, records
 
 
+@contextmanager
+def eval_mode(net: torch.nn.Module) -> Iterator[None]:
+    """Evaluation mode inside the block, then whichever mode ``net`` was in before."""
+    training = net.training
+    net.eval()
+    try:
+        yield
+    finally:
+        net.train(training)
+
+
 @torch.no_grad()
+def predictions(
+    net: UiLensNet, batches: ValidationBatches, device: torch.device
+) -> Iterator[tuple[dict[str, np.ndarray], CanvasSpec, dict[str, Any]]]:
+    """Activated batch-of-one outputs of every frame."""
+    for images, specs, records in batches:
+        out = activate(net(torch.from_numpy(images).to(device)))
+        arrays = {k: v.cpu().numpy() for k, v in out.items()}
+        for i, (spec, rec) in enumerate(zip(specs, records, strict=True)):
+            yield {k: v[i : i + 1] for k, v in arrays.items()}, spec, rec
+
+
 def validate(
     net: UiLensNet,
     dataset: UiLensDataset,
@@ -125,15 +154,37 @@ def validate(
     """Score ``net``. Pass the same ``batches`` to every round to reuse decoded frames."""
     if batches is None:
         batches = ValidationBatches(dataset, limit, cache_bytes=0)
-    net.eval()
     acc = MetricAccumulator(manifest)
-    for images, specs, records in batches:
-        out = activate(net(torch.from_numpy(images).to(device)))
-        arrays = {k: v.cpu().numpy() for k, v in out.items()}
-        for i, (spec, rec) in enumerate(zip(specs, records, strict=True)):
-            acc.add(decode({k: v[i : i + 1] for k, v in arrays.items()}, spec, manifest), rec)
-    net.train()
+    with eval_mode(net):
+        for outputs, spec, rec in predictions(net, batches, device):
+            acc.add(decode(outputs, spec, manifest), rec)
     return acc.summary()
+
+
+def calibrate_threshold(
+    net: UiLensNet, batches: ValidationBatches, manifest: dict[str, Any], device: torch.device
+) -> dict[str, Any]:
+    """Pick the score threshold with the best strict F1. ``threshold`` is None on too few labels.
+
+    Ties go to the threshold closest to the manifest's default, then to the higher one.
+    """
+    records = [rec for batch in batches.records for rec in batch]
+    elements = sum(
+        "occluded_behind_modal" not in el["states"] for rec in records for el in rec["elements"]
+    )
+    result = {"threshold": None, "frames": len(records), "elements": elements, "scores": []}
+    if len(records) < CALIBRATION_MIN_FRAMES or elements < CALIBRATION_MIN_ELEMENTS:
+        return result
+    accs = {threshold: MetricAccumulator(manifest) for threshold in THRESHOLD_GRID}
+    with eval_mode(net):
+        for outputs, spec, rec in predictions(net, batches, device):
+            for threshold, acc in accs.items():
+                acc.add(decode(outputs, spec, manifest, threshold), rec)
+    scores = {threshold: acc.summary()["strict_control_f1"] for threshold, acc in accs.items()}
+    default = manifest["defaultThreshold"]
+    result["threshold"] = max(scores, key=lambda t: (scores[t], -round(abs(t - default), 6), t))
+    result["scores"] = [{"threshold": t, "strict_control_f1": f1} for t, f1 in scores.items()]
+    return result
 
 
 def write_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
@@ -146,6 +197,11 @@ def write_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
 def selection_score(metrics: dict[str, Any]) -> float:
     """Controls dominate. Screen states break near ties."""
     return metrics["control_f1"] + 0.25 * (metrics["screen_state_f1"] or 0.0)
+
+
+def strict_selection_score(metrics: dict[str, Any]) -> float:
+    """Strict F1 (box and role), plus ``0.005 * screen_state_accuracy`` to break near ties."""
+    return metrics["strict_control_f1"] + 0.005 * (metrics["screen_state_accuracy"] or 0.0)
 
 
 def optimizer_step(
@@ -173,6 +229,9 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     custom_roles = args.roles
     adapt_schedule = args.adapt_schedule
     reset_optimizer = args.reset_optimizer
+    score_metrics = (
+        selection_score if args.selection_metric == "legacy" else strict_selection_score
+    )
     roles = preset["roles"] if custom_roles is None else custom_roles
     rare_aug = args.rare_aug
     if rare_aug is None:
@@ -206,7 +265,8 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     manifest = build_manifest(config["name"], roles, max_side=args.max_side)
 
     train_set = UiLensDataset(
-        args.dataset, "train", roles, args.max_side, augment=True, rare_aug=rare_aug
+        args.dataset, "train", roles, args.max_side,
+        augment=True, rare_aug=rare_aug, geom_aug=args.geom_aug,
     )
     val_set = UiLensDataset(args.dataset, "val", roles, args.max_side)
     val_split = "val"
@@ -237,7 +297,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             net.load_state_dict(model)
             net.to(device)
             metrics = validate(net, val_set, manifest, device, args.eval_limit, val_batches)
-            score = selection_score(metrics)
+            score = score_metrics(metrics)
             return score if math.isfinite(score) else -1.0
 
         # Stored scores may come from other data, so every candidate is scored again on this split.
@@ -249,10 +309,14 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         baseline = {"step": start, "score": score_checkpoint(ckpt["model"])}
         if baseline["score"] > best:
             best = baseline["score"]
-            write_checkpoint(best_path, {**ckpt, "best_score": best, "config": config})
+            if not (best_path.is_file() and best_path.samefile(args.resume)):
+                write_checkpoint(
+                    best_path,
+                    {**ckpt, "best_score": best, "config": {**ckpt["config"], **config}},
+                )
             best_written = True
     net.to(device).train()
-    criterion = UiLensLoss().to(device)
+    criterion = UiLensLoss(giou_weight=args.giou_weight, focal_denom=args.focal_denom).to(device)
     optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     if ckpt and not reset_optimizer:
         optimizer.load_state_dict(ckpt["optimizer"])
@@ -305,7 +369,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             metrics = validate(
                 net, val_set, manifest, device, args.eval_limit, val_batches
             )
-            score = selection_score(metrics)
+            score = score_metrics(metrics)
             history.append({"step": step, "loss": means, val_split: metrics, "score": score})
             tqdm.write(
                 f"step {step}: loss={means['total']:.3f} f1={metrics['control_f1']:.3f} "
@@ -320,13 +384,28 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     seconds = time.perf_counter() - began
     best_ckpt = best_path if best_written else out / "last.pt"
     selected = torch.load(best_ckpt, map_location="cpu", weights_only=True)
-    if any(selected["config"].get(k) != config[k] for k in ("name", "sub_lenses")):
-        # An older best.pt won. Later exports read their metadata from it, so bring it up to date.
-        metadata = {k: config[k] for k in ("name", "sub_lenses")}
+    calibration = None
+    if args.calibrate_threshold and val_split == "val":
+        net.load_state_dict(selected["model"])
+        calibration = calibrate_threshold(net, val_batches, manifest, device)
+    threshold = calibration["threshold"] if calibration else None
+    if args.calibrate_threshold and threshold is None:
+        print(
+            f"warning: threshold not calibrated, it needs a val split with at least "
+            f"{CALIBRATION_MIN_FRAMES} scored frames and {CALIBRATION_MIN_ELEMENTS} elements. "
+            f"Keeping {manifest['defaultThreshold']}"
+        )
+    metadata = {
+        "name": config["name"], "sub_lenses": config["sub_lenses"], "default_threshold": threshold
+    }
+    if any(selected["config"].get(k) != v for k, v in metadata.items()):
+        # Later exports read their metadata from the checkpoint, so bring it up to date. It may be
+        # an older best.pt that won, and a calibrated threshold is only known now.
         write_checkpoint(best_ckpt, {**selected, "config": {**selected["config"], **metadata}})
     parity_image = val_set.root / val_set.records[0]["image"]
     export = export_lens(
-        best_ckpt, out, config["name"], config["sub_lenses"], parity_image=parity_image
+        best_ckpt, out, config["name"], config["sub_lenses"], parity_image=parity_image,
+        default_threshold=threshold,
     )
     report = {
         "config": config,
@@ -337,6 +416,12 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "adapt_schedule": adapt_schedule,
         "reset_optimizer": reset_optimizer,
         "rare_aug": rare_aug,
+        "geom_aug": args.geom_aug,
+        "giou_weight": args.giou_weight,
+        "focal_denom": args.focal_denom,
+        "selection_metric": args.selection_metric,
+        "calibrated_threshold": threshold,
+        "threshold_calibration": calibration,
         "selection_split": val_split,
         "best_score": best,
         "resume_baseline": baseline,
@@ -384,6 +469,30 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="synthetic modal, toast and spinner states (custom roles default on if all are supported)",
+    )
+    p.add_argument(
+        "--geom-aug",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="zoom and shift training frames inside their original size",
+    )
+    p.add_argument(
+        "--giou-weight", type=float, default=1.0,
+        help="weight of the GIoU box loss (default: 1.0, 0: off)",
+    )
+    p.add_argument(
+        "--focal-denom", choices=FOCAL_DENOMS, default="batch",
+        help="heatmap loss divisor: object centers, or at least the batch size (default: batch)",
+    )
+    p.add_argument(
+        "--selection-metric", choices=["legacy", "strict"], default="strict",
+        help="what picks the best checkpoint; strict also needs the right role (default: strict)",
+    )
+    p.add_argument(
+        "--calibrate-threshold",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="export the defaultThreshold with the best strict F1 on the val split (default: on)",
     )
     p.add_argument("--pretrained", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--sub-lens", type=parse_sub_lens, action="append", metavar="STATE=DIR")

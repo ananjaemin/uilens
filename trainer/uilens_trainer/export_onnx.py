@@ -195,7 +195,9 @@ def export_lens(
     calib_split: str = "train",
     calib_samples: int = 64,
     quantize_level: str = "balanced",
+    default_threshold: float | None = None,
 ) -> dict[str, Any]:
+    """``default_threshold`` falls back to the one calibrated for the checkpoint, if any."""
     if quantize not in ("fp32", "int8"):
         raise ValueError(f"unknown quantization format: {quantize}")
     if quantize == "int8" and calib_dataset is None:
@@ -213,6 +215,10 @@ def export_lens(
         cfg["max_side"],
         sub_lenses=cfg.get("sub_lenses") if sub_lenses is None else sub_lenses,
     )
+    if default_threshold is None:
+        default_threshold = cfg.get("default_threshold")
+    if default_threshold is not None:
+        manifest["defaultThreshold"] = default_threshold
     quantization = {}
     with tempfile.TemporaryDirectory(prefix=".uilens-export-", dir=out) as tmp:
         # Everything is built and checked here first, so a failure leaves the lens in `out` as it was.

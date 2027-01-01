@@ -247,6 +247,27 @@ describe.concurrent("captureRoutes", () => {
     expect(messages).toEqual([expect.stringMatching(/^Warning: no dark frames, /)]);
   });
 
+  it("skips theme reloads when a dark visit never produced a readable frame", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    let loads = 0;
+    const server = createServer((_request, response) => {
+      loads++;
+      response.writeHead(200, { "content-type": "text/html" }).end(
+        `<!doctype html><script>let n = 0; window.__UILENS_CANVAS_GT__ = () => ({ screen_states: [], elements: [{ bbox: [10, 10, 60, 60], role: "button", states: [], text: "Tick " + n++ }] });</script>`,
+      );
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(async () => {
+      server.closeAllConnections();
+      server.close();
+      await dir.remove();
+    });
+    await expect(captureRoutes({ out, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, routes: ["/unstable"], log })).rejects.toThrow(/No frames were captured/);
+    // Six variant visits only — no extra reloads to probe the colour scheme on an unreadable page.
+    expect(loads).toBe(6);
+    expect(messages).toHaveLength(6);
+  });
+
   it("falls back to stories.json and combines stories with routes", async ({ expect, onTestFinished }) => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);

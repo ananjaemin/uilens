@@ -15,6 +15,12 @@ export interface TargetQuery {
   minScore?: number;
   /** Return the best match when several qualify, instead of refusing. Default false. */
   allowMultiple?: boolean;
+  /**
+   * Refuse when another detected element below `minScore` also matches `role` (and `state`),
+   * instead of treating the lone above-threshold match as unique. Ignored with `allowMultiple`.
+   * Default false.
+   */
+  rejectAmbiguousRivals?: boolean;
 }
 
 export type TargetSelection =
@@ -37,29 +43,46 @@ export type TargetSelection =
  */
 export function selectTarget(
   obs: Pick<ScreenObservation, 'elements' | 'truncated'>,
-  { role, state, minScore = DEFAULT_FALLBACK_THRESHOLD, allowMultiple = false }: TargetQuery,
+  {
+    role,
+    state,
+    minScore = DEFAULT_FALLBACK_THRESHOLD,
+    allowMultiple = false,
+    rejectAmbiguousRivals = false,
+  }: TargetQuery,
 ): TargetSelection {
   const refuse = (reason: string): TargetSelection => ({ element: null, confident: false, reason });
   // Without criteria every element matches, and the best one would be an arbitrary click.
   if (role === undefined && state === undefined) return refuse('no_criteria');
 
-  const hasRole = (el: TruncatedCandidate) =>
-    el.score >= minScore && (role === undefined || el.role === role);
+  const matchesRole = (el: TruncatedCandidate) => role === undefined || el.role === role;
+  const hasRole = (el: TruncatedCandidate) => el.score >= minScore && matchesRole(el);
   const hasState = (el: TruncatedCandidate) => state === undefined || el.states.includes(state);
+  const isRival = (el: TruncatedCandidate) => matchesRole(el) && hasState(el);
   const subject = role === undefined ? `state:${state}` : `role:${role}`;
 
   let element: DetectedElement | null = null;
   let roleFound = false;
+  let rivalFound = false;
   for (const el of obs.elements) {
-    if (!hasRole(el)) continue;
-    roleFound = true;
+    const strongRole = hasRole(el);
+    if (strongRole) roleFound = true;
     if (!hasState(el)) continue;
-    if (element && !allowMultiple) return refuse(`ambiguous_${subject}`);
-    // On equal scores the first element wins.
-    if (!element || el.score > element.score) element = el;
+    if (strongRole) {
+      if (element && !allowMultiple) return refuse(`ambiguous_${subject}`);
+      // On equal scores the first element wins.
+      if (!element || el.score > element.score) element = el;
+    } else if (rejectAmbiguousRivals && !allowMultiple && matchesRole(el)) {
+      rivalFound = true;
+    }
   }
   if (element) {
-    const isCutOff = !allowMultiple && obs.truncated?.some((el) => hasRole(el) && hasState(el));
+    if (rivalFound) return refuse(`ambiguous_${subject}`);
+    const isCutOff =
+      !allowMultiple &&
+      obs.truncated?.some((el) =>
+        rejectAmbiguousRivals ? isRival(el) : hasRole(el) && hasState(el),
+      );
     return isCutOff ? refuse(`truncated_${subject}`) : { element, confident: true, reason: null };
   }
   return refuse(role !== undefined && !roleFound ? `missing_role:${role}` : `missing_state:${state}`);

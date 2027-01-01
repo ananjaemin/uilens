@@ -260,6 +260,17 @@ describe("createPlaywrightCollector", () => {
     expect(existsSync(join(out, "dataset.jsonl"))).toBe(false);
   });
 
+  it("captures a steady page that keeps updating history.replaceState", async () => {
+    const collector = createPlaywrightCollector({ out });
+    await page.goto(app.url);
+    await page.evaluate(() => {
+      let tick = 0;
+      setInterval(() => history.replaceState({ tick: ++tick }, "", location.href), 10);
+    });
+    expect(await collector.capture(page, { settleMs: 0 })).toBe(true);
+    expect((await collector.finish()).frames).toBe(1);
+  });
+
   it.each(["collector", "generic"])("leaves out a page whose text keeps changing in place (%s)", async (kind) => {
     const url = `${app.url}/counting`;
     if (kind === "generic") {

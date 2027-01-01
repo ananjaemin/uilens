@@ -17,19 +17,21 @@ from onnxruntime.quantization.calibrate import create_calibrator
 from onnxruntime.quantization.shape_inference import quant_pre_process
 from PIL import Image
 from synth import draw_frame, write_dataset
+from torchvision.ops import generalized_box_iou_loss
 
 from uilens_trainer import dataset as dataset_module
 from uilens_trainer import export_onnx as export_module
 from uilens_trainer import quantize as quantize_module
 from uilens_trainer import train as train_module
 from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rare_state_augment
+from uilens_trainer.augment import geometry_fixed_size
 from uilens_trainer.dataset import CanvasBucketSampler, UiLensDataset, build_targets, load_records
 from uilens_trainer.dataset import load_image
 from uilens_trainer.decode import box_iou, decode
 from uilens_trainer.eval import bootstrap_ci_95, evaluate_lens, split_overlap
 from uilens_trainer.export_onnx import PARITY_SHAPES, check_parity, export_lens, export_onnx
 from uilens_trainer.export_onnx import make_session, run_session
-from uilens_trainer.losses import UiLensLoss
+from uilens_trainer.losses import UiLensLoss, focal_loss, masked_giou_loss
 from uilens_trainer.metrics import IOU_MATCH, MetricAccumulator, match
 from uilens_trainer.model import OUTPUT_NAMES, UiLensNet, activate, count_parameters
 from uilens_trainer.preprocess import (
@@ -46,9 +48,12 @@ from uilens_trainer.quantize import _stratified_sample, quantize_onnx_model
 from uilens_trainer.train import (
     ValidationBatches,
     build_parser,
+    calibrate_threshold,
     check_args,
     lr_at,
     optimizer_step,
+    selection_score,
+    strict_selection_score,
     train,
     validate,
 )
@@ -954,6 +959,27 @@ def test_split_overlap(tmp_path):
     assert overlap() is None
 
 
+def test_eval_reads_capture_meta_screen_group(tmp_path):
+    root = write_dataset(tmp_path, {"train": 2, "test": 2})
+    path = root / "dataset.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for rec, group in zip(records, ["/home", "/billing", "/home", "/settings"], strict=True):
+        rec["meta"] = {"screenGroup": group}
+    path.write_text("\n".join(map(json.dumps, records)))
+
+    test_records = [rec for rec in records if rec["split"] == "test"]
+    assert split_overlap(root, "test", test_records) == {
+        "shared_screen_groups": ["/home"],
+        "exact_image_duplicates": 0,
+    }
+    acc = MetricAccumulator(MANIFEST)
+    for rec in test_records:
+        acc.add({"elements": [], "suppressed": [], "screen_states": []}, rec)
+    assert [f["group"] for f in acc.frame_records] == ["/home", "/settings"]
+    ci = bootstrap_ci_95(acc.frame_records)
+    assert (ci["groups"], ci["unit"]) == (2, "screen_group")
+
+
 # --- augmentation ------------------------------------------------------------------------------
 
 
@@ -1397,7 +1423,7 @@ def test_train_resume_export_eval_end_to_end(tmp_path, monkeypatch):
         argv += ["--device", "cpu", "--workers", 0, "--no-pretrained", *extra]
         return train(build_parser().parse_args([str(a) for a in argv]))
 
-    first = run("--steps", 2)
+    first = run("--steps", 2, "--eval-every", 2)  # one validation, so best.pt is from step 2
     assert first["adapt_schedule"] == "global" and first["reset_optimizer"] is False
     # An unreachable score simulates resuming onto a harder dataset in the same directory.
     resume = out / "best.pt"
@@ -1457,7 +1483,7 @@ def test_train_resume_export_eval_end_to_end(tmp_path, monkeypatch):
     # Same-dir resume preserves a better existing best.pt when resumed steps score lower.
     previous_best = resume.read_bytes()
     scores = iter([0.95, 0.60, 0.50])  # existing best.pt, resumed last.pt, new step
-    monkeypatch.setattr(train_module, "selection_score", lambda _: next(scores))
+    monkeypatch.setattr(train_module, "strict_selection_score", lambda _: next(scores))
     preserved = run("--steps", start + 5, "--resume", out / "last.pt", *sub_lens)
     assert preserved["best_score"] == pytest.approx(0.95)
     assert preserved["exported_checkpoint"] == "best.pt"
@@ -1495,7 +1521,7 @@ def test_resume_keeps_the_better_baseline_and_the_cli_metadata(tmp_path, monkeyp
 
     # A fresh --out has no best.pt, so the starting checkpoint itself is the one to beat.
     scores = iter([0.9, 0.2])
-    monkeypatch.setattr(train_module, "selection_score", lambda _: next(scores))
+    monkeypatch.setattr(train_module, "strict_selection_score", lambda _: next(scores))
     report = small_run(root, fresh, "--steps", 2, "--resume", first / "last.pt",
                        "--name", "new", "--sub-lens", "embedded_canvas=../new")
     assert report["resume_baseline"] == {"step": 1, "score": 0.9}
@@ -1621,3 +1647,392 @@ def test_preflight_rejects_unusable_images(tmp_path, monkeypatch, split, damage)
     with pytest.raises(ValueError, match=rf"1 unusable image.*\n  images/{split}_0000.png"):
         small_run(root, tmp_path / "lens", "--steps", 1)
     assert not (tmp_path / "lens").exists()
+
+
+# --- training levers ---------------------------------------------------------------------------
+
+
+def loss_inputs(boxes_per_image, size=(6, 8)):
+    """Random logits and targets with the given number of centers in each image."""
+    torch.manual_seed(0)
+    b, (h, w) = len(boxes_per_image), size
+    logits = {"hm": torch.randn(b, 3, h, w), "wh": torch.randn(b, 2, h, w) + 3,
+              "reg": torch.randn(b, 2, h, w), "elem_state": torch.randn(b, 4, h, w),
+              "screen_state": torch.randn(b, 6)}
+    target = {k: torch.zeros_like(v) for k, v in logits.items()}
+    target["mask"] = torch.zeros(b, 1, h, w)
+    for i, count in enumerate(boxes_per_image):
+        for n in range(count):
+            target["mask"][i, 0, n, n] = target["hm"][i, n % 3, n, n] = 1
+            target["wh"][i, :, n, n] = torch.rand(2) * 5 + 1
+            target["reg"][i, :, n, n] = torch.rand(2)
+    return logits, target
+
+
+def test_giou_loss_gradients_and_values():
+    logits, target = loss_inputs([2, 1], (3, 4))
+    wh, reg = (logits[k].double().requires_grad_() for k in ("wh", "reg"))
+    fixed = [target[k].double() for k in ("wh", "reg", "mask")]
+
+    def loss(wh, reg, mask=fixed[2]):
+        sizes, offsets = torch.nn.functional.softplus(wh), torch.sigmoid(reg)
+        return masked_giou_loss(sizes, offsets, *fixed[:2], mask)
+
+    assert torch.autograd.gradcheck(loss, (wh, reg))
+
+    def boxes(sizes, offsets):  # at the centers, as [x1, y1, x2, y2]
+        b, _, y, x = fixed[2].nonzero().T
+        sizes, offsets = sizes[b, :, y, x], offsets[b, :, y, x]
+        return torch.cat([offsets - sizes / 2, offsets + sizes / 2], dim=1)
+
+    expected = generalized_box_iou_loss(
+        boxes(torch.nn.functional.softplus(wh), torch.sigmoid(reg)), boxes(*fixed[:2]),
+        reduction="mean",
+    )
+    torch.testing.assert_close(loss(wh, reg), expected, atol=1e-5, rtol=0)
+    assert masked_giou_loss(*fixed[:2], *fixed).item() == pytest.approx(0, abs=1e-9)
+
+    empty = loss(wh, reg, torch.zeros_like(fixed[2]))
+    gradients = torch.autograd.grad(empty, (wh, reg))
+    assert empty.item() == 0 and all((g == 0).all() for g in gradients)
+
+    # Low-precision inputs must not overflow when multiplying large box dimensions (200x200, 256x256).
+    for side in (200.0, 256.0):
+        big_wh = torch.full((1, 2, 1, 1), side, dtype=torch.float16)
+        big_reg = torch.full((1, 2, 1, 1), 0.5, dtype=torch.float16)
+        big_mask = torch.ones((1, 1, 1, 1), dtype=torch.float16)
+        same = masked_giou_loss(big_wh, big_reg, big_wh, big_reg, big_mask)
+        assert torch.isfinite(same) and same.item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_giou_is_a_default_extra_term():
+    logits, target = loss_inputs([2, 0])
+    default = UiLensLoss()(logits, target)
+    off = UiLensLoss(giou_weight=0.0)(logits, target)
+    half = UiLensLoss(giou_weight=0.5)(logits, target)
+    assert default.keys() == off.keys() | {"giou"} and "giou" not in off
+    assert all(torch.equal(default[k], v) for k, v in off.items() if k != "total")
+    assert default["giou"] > 0
+    torch.testing.assert_close(default["total"], off["total"] + default["giou"])
+    torch.testing.assert_close(half["total"], off["total"] + 0.5 * default["giou"])
+
+
+def test_focal_batch_denominator():
+    def ratio(boxes_per_image):
+        logits, target = loss_inputs(boxes_per_image)
+        pos = focal_loss(logits["hm"], target["hm"], denom="pos")
+        return (pos / focal_loss(logits["hm"], target["hm"])).item()  # "batch" is the default
+
+    assert ratio([0, 0, 0, 0]) == pytest.approx(4)  # no centers: /1 against /4
+    assert ratio([1, 0, 0, 0]) == pytest.approx(4)
+    assert ratio([2, 0, 0, 0]) == pytest.approx(2)
+    assert ratio([2, 2, 0, 0]) == 1
+    assert ratio([3, 2, 1, 1]) == 1
+    logits, target = loss_inputs([0, 0])
+    for criterion, denom in ((UiLensLoss(), "batch"), (UiLensLoss(focal_denom="pos"), "pos")):
+        expected = focal_loss(logits["hm"], target["hm"], denom=denom)
+        assert torch.equal(criterion(logits, target)["hm"], expected)
+    with pytest.raises(ValueError, match="unknown focal denominator"):
+        UiLensLoss(focal_denom="mean")
+    # Empty batch (B=0) must stay finite and zero for both denominators.
+    empty_hm = torch.zeros(0, 2, 4, 4)
+    for denom in ("batch", "pos"):
+        val = focal_loss(empty_hm, empty_hm, denom=denom)
+        assert torch.isfinite(val) and val.item() == 0.0
+
+
+class FixedTransform:
+    """Stands in for ``random.Random`` and always proposes one scale and shift."""
+
+    def __init__(self, scale, dx=0.0, dy=0.0):
+        self.values, self.calls = (scale, dx, dy), 0
+
+    def random(self):
+        return 0.0
+
+    def uniform(self, low, high):
+        value = self.values[self.calls % 3]
+        assert low <= value <= high
+        self.calls += 1
+        return value
+
+
+MARKERS = [(230, 25, 75), (0, 130, 200), (60, 180, 75), (145, 30, 180), (0, 0, 0), (245, 130, 48)]
+
+
+@pytest.mark.parametrize("size", [(1280, 720), (390, 844), (800, 800), (1001, 333)])
+def test_geometry_moves_boxes_with_their_pixels(size):
+    w, h = size
+    img, elements = Image.new("RGB", size, "white"), []
+    for i, color in enumerate(MARKERS):  # one marker per cell of a 3x2 or 2x3 grid
+        cols, rows = (3, 2) if w >= h else (2, 3)
+        cw, ch = w // cols, h // rows
+        x, y = i % cols * cw + cw // 12 + 3 * i, i // cols * ch + ch // 12 + 2 * i
+        box = [x, y, x + cw // 2, y + ch // 2]
+        img.paste(color, tuple(box))
+        elements.append({**element(box), "text": str(i)})
+    before, pixels = copy.deepcopy(elements), img.tobytes()
+    spec = compute_dynamic_canvas(*size, 640)
+    changed = 0
+    for seed in range(12):
+        out_img, out = geometry_fixed_size(img, elements, [], random.Random(seed), 640, p=1.0)
+        assert out_img.size == size and compute_dynamic_canvas(*out_img.size, 640) == spec
+        assert (elements, img.tobytes()) == (before, pixels), "inputs must not be mutated"
+        if out is elements:
+            assert out_img is img
+            continue
+        changed += 1
+        array = np.asarray(out_img, np.int32)
+        for el in out:
+            x1, y1, x2, y2 = el["bbox"]
+            assert 0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h
+            color = MARKERS[int(el["text"])]
+            ys, xs = np.nonzero(np.abs(array - color).sum(axis=2) < 60)
+            assert (xs.min() + xs.max() + 1) / 2 == pytest.approx((x1 + x2) / 2, abs=1)
+            assert (ys.min() + ys.max() + 1) / 2 == pytest.approx((y1 + y2) / 2, abs=1)
+    assert changed >= 6
+
+
+def test_geometry_fills_with_the_border_color():
+    img = Image.new("RGB", (640, 384), (20, 30, 40))
+    img.paste("white", (200, 100, 400, 200))
+    out, _ = geometry_fixed_size(img, [], [], FixedTransform(0.9), p=1.0)
+    assert out.getpixel((0, 0)) == out.getpixel((639, 383)) == (20, 30, 40)
+    assert out.tobytes() != img.tobytes()
+
+
+@pytest.mark.parametrize(("elements", "transform", "applied"), [
+    ([element([100, 100, 140, 120])], (0.92,), True),
+    # Too small to shrink (6 px), and controls that are too rare to lose detail.
+    ([element([100, 100, 106, 106])], (0.92,), False),
+    ([element([100, 100, 106, 106])], (0.96,), True),
+    ([element([100, 100, 140, 140], "modal_close")], (0.92,), False),
+    ([element([100, 100, 140, 140], "spinner")], (0.92,), False),
+    # At the left edge, moved 12.8 px out of the frame: 68%, 79% and 87% stay visible.
+    ([element([0, 300, 40, 340])], (1.0, -0.02), False),
+    ([element([0, 300, 60, 340])], (1.0, -0.02), True),
+    ([element([0, 300, 100, 340], "modal_close")], (1.0, -0.02), False),
+    ([element([0, 300, 200, 340], "modal_close")], (1.0, -0.02), True),
+    # Centers in neighboring cells that would meet in one, and ones that always shared a cell.
+    ([element([100, 100, 140, 120]), element([104, 100, 144, 120])], (0.92,), False),
+    ([element([100, 100, 140, 120]), element([90, 90, 150, 130])], (0.92,), True),
+])
+def test_geometry_guards(elements, transform, applied):
+    img = Image.new("RGB", (640, 640), "white")
+    rng = FixedTransform(*transform)
+    out_img, out = geometry_fixed_size(img, elements, [], rng, 640, p=1.0)
+    assert (out is not elements) == (out_img is not img) == applied
+    assert rng.calls == (3 if applied else 18), "six attempts"
+    assert len(out) == len(elements)
+
+
+def test_geometry_removes_only_what_left_the_frame():
+    img = Image.new("RGB", (640, 640), "white")
+    gone, kept = element([0, 300, 20, 340]), element([300, 300, 400, 340])
+    out = geometry_fixed_size(img, [gone, kept], [], FixedTransform(1.0, -0.035), p=1.0)[1]
+    assert [el["bbox"] for el in out] == [pytest.approx([277.6, 300, 377.6, 340])]
+    # Not when nothing would be left, and never a control that the lens rarely sees.
+    for elements in ([gone], [{**gone, "role": "spinner"}, kept]):
+        assert geometry_fixed_size(img, elements, [], FixedTransform(1.0, -0.035), p=1.0)[1] is elements
+
+
+@pytest.mark.parametrize(("states", "p", "applied"), [
+    ([], 1.0, True), ([], 0.0, False), (["empty_state"], 1.0, True),
+    (["modal_dimmed"], 1.0, False), (["toast_visible"], 1.0, False),
+    (["error_banner"], 1.0, False),
+    (["empty_state", "embedded_canvas"], 1.0, False),
+])
+def test_geometry_skips_screens_with_unlabeled_regions(states, p, applied):
+    img, elements = Image.new("RGB", (640, 640), "white"), [element([100, 100, 200, 200])]
+    out_img, out = geometry_fixed_size(img, elements, states, FixedTransform(1.05), p=p)
+    assert (out is not elements) == (out_img is not img) == applied
+
+
+def test_geometry_in_the_dataset(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path, {"train": 6})
+    calls = []
+    for name in ("geometry_fixed_size", "rare_state_augment", "photometric"):
+        def recorded(*args, _name=name, _real=getattr(dataset_module, name), **kwargs):
+            calls.append(_name)
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(dataset_module, name, recorded)
+    options = {"augment": True, "rare_aug": True}
+    UiLensDataset(root, "train", WEBAPP_ROLES, 320, **options)[0]
+    assert calls == ["rare_state_augment", "photometric"], "off by default"
+    calls.clear()
+    data = UiLensDataset(root, "train", WEBAPP_ROLES, 320, **options, geom_aug=True)
+    data[0]
+    assert calls == ["geometry_fixed_size", "rare_state_augment", "photometric"]
+
+    monkeypatch.setattr(dataset_module, "geometry_fixed_size", partial(geometry_fixed_size, p=1.0))
+    sampler = CanvasBucketSampler(data, batch_size=3, num_batches=9)
+    loader = torch.utils.data.DataLoader(data, batch_sampler=sampler)
+    shapes = {tuple(batch["image"].shape) for batch in loader}
+    assert shapes == {(3, 3, 192, 320), (3, 3, 320, 160), (3, 3, 320, 320)}
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_validate_restores_the_training_mode(tmp_path, monkeypatch, training):
+    data = UiLensDataset(write_dataset(tmp_path, {"val": 1}), "val", WEBAPP_ROLES, 128)
+    model = PooledPixels().train(training)
+    validate(model, data, MANIFEST, torch.device("cpu"), 1)
+    assert model.training == training
+
+    def broken(*args):
+        assert not model.training
+        raise RuntimeError("decode failed")
+
+    monkeypatch.setattr(train_module, "decode", broken)
+    with pytest.raises(RuntimeError, match="decode failed"):
+        validate(model, data, MANIFEST, torch.device("cpu"), 1)
+    assert model.training == training
+
+
+def test_strict_selection_score():
+    metrics = {"control_f1": 0.8, "strict_control_f1": 0.6, "screen_state_f1": 0.5,
+               "screen_state_accuracy": 0.9}
+    assert selection_score(metrics) == pytest.approx(0.8 + 0.25 * 0.5)
+    assert strict_selection_score(metrics) == pytest.approx(0.6 + 0.005 * 0.9)
+    assert strict_selection_score({**metrics, "screen_state_accuracy": None}) == 0.6
+
+
+class ConstantLogits(torch.nn.Module):
+    """Answers every image with the same activated outputs."""
+
+    def __init__(self, outputs):
+        super().__init__()
+        self.logits = {k: torch.from_numpy(v).clamp(1e-6, 1 - 1e-6).logit()
+                       for k, v in outputs.items() if k != "wh"}
+        self.logits["wh"] = torch.from_numpy(outputs["wh"]).clamp_min(1e-3).expm1().log()
+
+    def forward(self, image):
+        return {k: v.expand(len(image), *v.shape[1:]) for k, v in self.logits.items()}
+
+
+@pytest.mark.parametrize(("frames", "true", "false", "expected"), [
+    (10, 0.28, 0.22, 0.25),  # only 0.25 keeps the real controls and drops the false ones
+    (10, 0.90, 0.38, 0.40),  # 0.40, 0.45 and 0.50 tie
+    (10, 0.90, 0.10, 0.35),  # all tie
+    (9, 0.28, 0.22, None),  # too few frames
+])
+def test_threshold_calibration(tmp_path, frames, true, false, expected):
+    boxes = [[x, 40, x + 60, 80] for x in (20, 120, 220)]
+    (tmp_path / "images").mkdir()
+    Image.new("RGB", (320, 192), "white").save(tmp_path / "images/a.png")
+    record = {"split": "val", "image": "images/a.png", "width": 320, "height": 192,
+              "elements": [element(box) for box in boxes]}
+    (tmp_path / "dataset.jsonl").write_text((json.dumps(record) + "\n") * frames)
+    data = UiLensDataset(tmp_path, "val", WEBAPP_ROLES, 320)
+
+    wrong = [element([x, 120, x + 60, 160]) for x in (20, 120)]
+    targets = build_targets(
+        record["elements"] + wrong, [], compute_dynamic_canvas(320, 192, 320), WEBAPP_ROLES
+    )
+    targets["hm"][:, :25] *= true
+    targets["hm"][:, 25:] *= false
+    model = ConstantLogits(as_outputs(targets)).train()
+    result = calibrate_threshold(model, ValidationBatches(data, 200), MANIFEST, torch.device("cpu"))
+    assert result["threshold"] == expected
+    assert (result["frames"], result["elements"]) == (frames, 3 * frames)
+    assert model.training
+    if expected:
+        scores = {s["threshold"]: s["strict_control_f1"] for s in result["scores"]}
+        assert list(scores) == [0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5]
+        assert scores[expected] == max(scores.values()) == 1
+    # Frames without enough foreground elements do not count either.
+    data.records[0]["elements"][0]["states"] = ["occluded_behind_modal"]
+    few = calibrate_threshold(model, ValidationBatches(data, 200), MANIFEST, torch.device("cpu"))
+    assert few["threshold"] is None and few["scores"] == []
+
+
+LEGACY_LEVERS = ("--no-calibrate-threshold", "--giou-weight", "0", "--focal-denom", "pos",
+                 "--selection-metric", "legacy")
+
+
+def test_default_levers_reach_the_lens(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 10})
+    out = tmp_path / "lens"
+
+    def threshold(lens):
+        return json.loads((lens / "lens.json").read_text())["defaultThreshold"]
+
+    monkeypatch.setattr(train_module, "THRESHOLD_GRID", (0.25,))
+    small_run(root, out, "--steps", 1)
+    report = json.loads((out / "metrics.json").read_text())
+    assert (report["giou_weight"], report["focal_denom"], report["selection_metric"]) == (
+        1.0, "batch", "strict"
+    )
+    assert report["geom_aug"] is False
+    assert threshold(out) == report["calibrated_threshold"] == 0.25
+    assert json.loads((out / "parity_fixture.json").read_text())["threshold"] == 0.25
+    assert [s["threshold"] for s in report["threshold_calibration"]["scores"]] == [0.25]
+    assert report["threshold_calibration"]["elements"] >= 30
+    entry = report["history"][-1]
+    assert entry["score"] == strict_selection_score(entry["val"])
+    assert entry["loss"]["giou"] > 0
+
+    # Later exports of the checkpoint keep the threshold unless they are given another one.
+    export_lens(out / "best.pt", tmp_path / "again")
+    export_lens(out / "best.pt", tmp_path / "other", default_threshold=0.45)
+    assert (threshold(tmp_path / "again"), threshold(tmp_path / "other")) == (0.25, 0.45)
+
+
+def test_levers_can_be_switched_off(tmp_path, capsys):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 10})
+    out = tmp_path / "lens"
+    report = small_run(root, out, "--steps", 1, *LEGACY_LEVERS)
+    assert (report["giou_weight"], report["focal_denom"], report["selection_metric"]) == (
+        0.0, "pos", "legacy"
+    )
+    assert report["calibrated_threshold"] is report["threshold_calibration"] is None
+    assert json.loads((out / "lens.json").read_text())["defaultThreshold"] == 0.35
+    assert "threshold not calibrated" not in capsys.readouterr().out
+    entry = report["history"][-1]
+    assert entry["score"] == selection_score(entry["val"])
+    assert "giou" not in entry["loss"]
+
+
+@pytest.mark.parametrize("val", [0, 2])
+def test_calibration_needs_a_real_val_split(tmp_path, capsys, val):
+    root = write_dataset(tmp_path / "data", {"train": 12, "val": val})
+    report = small_run(root, tmp_path / "lens", "--steps", 1)
+    assert report["calibrated_threshold"] is None
+    assert json.loads((tmp_path / "lens/lens.json").read_text())["defaultThreshold"] == 0.35
+    assert "threshold not calibrated" in capsys.readouterr().out
+
+
+def test_lever_defaults_and_opt_outs():
+    base = ["--dataset", "missing", "--out", "lens", "--device", "cpu"]
+
+    def levers(*options):
+        args = build_parser().parse_args([*base, *options])
+        check_args(args)
+        return (args.giou_weight, args.focal_denom, args.selection_metric,
+                args.calibrate_threshold, args.geom_aug)
+
+    assert levers() == (1.0, "batch", "strict", True, False)
+    assert levers(*LEGACY_LEVERS, "--geom-aug") == (0.0, "pos", "legacy", False, True)
+    for weight in ("-1", "nan", "inf"):
+        with pytest.raises(ValueError, match="--giou-weight"):
+            levers("--giou-weight", weight)
+
+
+def test_interrupted_resume_preserves_calibrated_threshold(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 10})
+    out = tmp_path / "lens"
+    monkeypatch.setattr(train_module, "THRESHOLD_GRID", (0.25,))
+    small_run(root, out, "--steps", 1)
+    assert torch.load(out / "best.pt", weights_only=True)["config"]["default_threshold"] == 0.25
+
+    def abort_step(*args, **kwargs):
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(train_module, "optimizer_step", abort_step)
+    with pytest.raises(KeyboardInterrupt):
+        small_run(root, out, "--steps", 2, "--resume", out / "best.pt")
+    assert torch.load(out / "best.pt", weights_only=True)["config"]["default_threshold"] == 0.25
+
+    fresh = tmp_path / "fresh"
+    with pytest.raises(KeyboardInterrupt):
+        small_run(root, fresh, "--steps", 2, "--resume", out / "best.pt")
+    assert torch.load(fresh / "best.pt", weights_only=True)["config"]["default_threshold"] == 0.25

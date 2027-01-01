@@ -20,13 +20,17 @@ All notable changes to uilens are listed here. The format follows
   `truncated_role:*` or `truncated_state:*` instead of trusting the one match they can see.
 - `non_finite_output` asks for a fallback when a model returns NaN or infinite values.
 - Compact output prints `fallback_reasons` below `needs_fallback: true`.
+- `selectTarget` has `rejectAmbiguousRivals` (default `false`). It also refuses when a detection
+  below `minScore` matches the target. On PulseBoard after a redesign the lens had never seen,
+  unsafe clicks on a seemingly unique target fell from 63 to 13, and correct ones from 10 to 8.
 - `uilens observe` accepts several images, or paths on stdin with `--batch`, and has `--roi`,
   `--target-role` and `--skip-identical`. `uilens bench` has `--roi`.
 
 **MCP server**
 
 - `observe_screen` has `target`, `requiredRoles`, `requiredStates`, `uniqueRoles`,
-  `minTargetScore`, `fallbackThreshold`, `roi` and `subLensRoi`.
+  `minTargetScore`, `fallbackThreshold`, `roi` and `subLensRoi`. `target` accepts
+  `rejectAmbiguousRivals`.
 - A lens is reloaded after its files, or those of a sub-lens, change on disk. The new one must load
   before it replaces the old one, and changed sub-lenses are test-run first.
 - `list_lenses` also returns each lens's path, element states and whether it is the default.
@@ -46,6 +50,12 @@ All notable changes to uilens are listed here. The format follows
   this in `quantization`.
 - `--adapt-schedule {global,local}` and `--reset-optimizer` for resumed runs.
 - `--sub-lens STATE=DIR@WxH` writes `roiMinSize`.
+- `uilens-eval` reports how far an agent can rely on a lens: `strict_control_f1` (box and role),
+  `iou75_f1`, `strict_center_hit`, `false_occluded`, `high_conf_fp`, `calibration` and
+  `target_safety`. It adds 95% bootstrap intervals over screen groups, and `split_overlap` lists
+  screens and images that are also in `train`.
+- `--geom-aug` zooms and shifts training frames, to prepare a lens for layout changes. It is off by
+  default, because it lowered the score on an app that had not changed.
 
 **Project**
 
@@ -55,6 +65,17 @@ All notable changes to uilens are listed here. The format follows
 
 ### Changed
 
+- New training defaults: `--giou-weight 1.0` adds a GIoU box loss, `--focal-denom batch` keeps
+  nearly empty batches from dominating the heatmap loss, `--selection-metric strict` picks the
+  checkpoint by strict F1, and `--calibrate-threshold` sets `defaultThreshold` from the `val` split.
+  Switch them off with `--giou-weight 0 --focal-denom pos --selection-metric legacy
+  --no-calibrate-threshold`.
+  - PulseBoard, 1200 steps, one seed: strict F1 0.930 → 0.957, F1 at IoU 0.75 0.648 → 0.765,
+    `false_occluded` 48 → 15. After the unseen redesign, strict F1 0.591 → 0.663.
+  - Mean strict F1 over 3 seeds: +2.7 points on Excalidraw, +22.8 points on Carbon's Storybook.
+- Web, Android and iOS captures share one split planner, `planStratifiedGroups`. It keeps the frames
+  of a screen together, spreads roles across `train`, `val` and `test` where enough screens show
+  them, and gives the same split for the same screens.
 - `--overwrite` writes images to a new `images/<prefix>-gen-<id>/` folder and then replaces
   `dataset.jsonl` in one step. A run that fails or is interrupted leaves the old dataset as it was.
 - `--resume` scores the starting checkpoint and an existing `best.pt` again on the current `val`
@@ -81,6 +102,10 @@ All notable changes to uilens are listed here. The format follows
   original mode.
 - `routes` leaves out a page that never stops navigating. Its screenshot could block for 30 seconds
   and then end the whole run.
+- Web captures skip a screenshot taken while the page navigates, because its labels may belong to
+  another page.
+- `routes` no longer reloads a page to look for a dark theme when none of its dark frames could be
+  read.
 - iOS text that only looks like a field (row values, role-less XCTest paragraph or link `TextView`s,
   and disabled row-title fields) is no longer labelled `text_input`; duplicate switch-row boxes and
   `HeaderFooter` section rows are deduplicated, choice-list selection propagates from descendant

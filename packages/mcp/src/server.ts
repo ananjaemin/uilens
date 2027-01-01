@@ -97,6 +97,10 @@ const observeScreenInput = z.strictObject({
       state: z.string().min(1).optional(),
       minScore: score.optional().describe('Default 0.5.'),
       allowMultiple: z.boolean().optional().describe('Take the best match instead of refusing.'),
+      rejectAmbiguousRivals: z
+        .boolean()
+        .optional()
+        .describe('Refuse when another lower-score detection also matches the target criteria.'),
       source: z.enum(['main', 'sub_lens']).optional().describe(
           'Lens to pick from and to apply the role and state checks to. Default: pick from main, ' +
             'check every lens that ran.',

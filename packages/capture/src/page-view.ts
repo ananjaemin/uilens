@@ -1,4 +1,4 @@
-import type { Page } from "playwright";
+import type { Page, Request } from "playwright";
 import { pngSize } from "./android-device.js";
 import { overlap } from "./android-xml.js";
 import { screenshot } from "./browser.js";
@@ -65,14 +65,26 @@ async function look(page: Page, { hook: mode, merge = false }: HookOptions): Pro
 
 /** A picture and labels that belong together, or null when the page keeps moving or is zoomed. */
 export async function readStable(page: Page, options: HookOptions): Promise<(View & { png: Buffer }) | null> {
-  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    if (attempt) await page.waitForTimeout(100);
-    const before = await look(page, options);
-    const png = await screenshot(page);
-    const { width, height } = pngSize(png);
-    if (width === before.viewport.width && height === before.viewport.height && sameView(before, await look(page, options))) return { ...before, png };
+  let navigated = false;
+  const onRequest = (request: Request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigated = true;
+  };
+  page.on("request", onRequest);
+  try {
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      if (attempt) await page.waitForTimeout(100);
+      navigated = false;
+      const before = await look(page, options);
+      if (navigated) continue;
+      const png = await screenshot(page);
+      if (navigated) continue;
+      const { width, height } = pngSize(png);
+      if (width === before.viewport.width && height === before.viewport.height && sameView(before, await look(page, options)) && !navigated) return { ...before, png };
+    }
+    return null;
+  } finally {
+    page.off("request", onRequest);
   }
-  return null;
 }
 
 /** Why `readStable` gave up on a page. */

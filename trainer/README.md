@@ -35,7 +35,11 @@ To route canvas frames to a second lens, add `--sub-lens embedded_canvas=../canv
   overlay is dropped from the labels. One that is still visible behind the modal is tagged
   `occluded_behind_modal`. The modal surface itself gets no box.
 - **Checkpoint selection** uses the `val` split. Without one, training frames are used, a warning is
-  printed, and `metrics.json` records `selection_split: "train"`.
+  printed, and `metrics.json` records `selection_split: "train"`. The score is
+  `strict_control_f1 + 0.005 * screen_state_accuracy`, where a box only counts with the right role
+  (`--selection-metric legacy` for the old score).
+- **Threshold calibration** then sets `defaultThreshold` in `lens.json` to the value with the best
+  strict F1 on `val`. It needs 10 frames and 30 elements. `--no-calibrate-threshold` keeps 0.35.
 - **Resuming** scores the starting checkpoint, and any `best.pt` already in `--out`, on the current
   `val` split first. If no later step matches the better one, that one is exported. `--name` and
   `--sub-lens` always apply to the exported lens. Leave them out to keep the resumed values.

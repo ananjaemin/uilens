@@ -602,6 +602,44 @@ describe('selectTarget', () => {
     expect(selectTarget(obs, { role: 'button', allowMultiple: true }).element?.score).toBeCloseTo(0.95);
     expect(selectTarget(obs, { role: 'button', minScore: 0.8 }).confident).toBe(true);
   });
+
+  it('refuses when a lower-score rival exists if rejectAmbiguousRivals is enabled', () => {
+    // At minScore 0.8 only the 0.95 button qualifies, while the 0.7 button is a lower-score rival.
+    expect(selectTarget(obs, { role: 'button', minScore: 0.8, rejectAmbiguousRivals: true })).toEqual(
+      refused('ambiguous_role:button'),
+    );
+    // State criteria still narrow rivals: only one button has active_selected.
+    expect(
+      selectTarget(obs, {
+        role: 'button',
+        state: 'active_selected',
+        minScore: 0.8,
+        rejectAmbiguousRivals: true,
+      }).confident,
+    ).toBe(true);
+    // allowMultiple overrides rejectAmbiguousRivals.
+    expect(
+      selectTarget(obs, {
+        role: 'button',
+        minScore: 0.8,
+        allowMultiple: true,
+        rejectAmbiguousRivals: true,
+      }).element?.score,
+    ).toBeCloseTo(0.95);
+    // When nothing clears minScore, missing_* still wins over rival ambiguity.
+    expect(selectTarget(obs, { role: 'modal_close', rejectAmbiguousRivals: true })).toEqual(
+      refused('missing_role:modal_close'),
+    );
+    // Truncated lower-score rivals are also caught.
+    const withTruncated = {
+      elements: obs.elements.filter((el) => el.role === 'link'),
+      truncated: [{ role: 'link', states: [], score: 0.4 }],
+    };
+    expect(selectTarget(withTruncated, { role: 'link' }).confident).toBe(true);
+    expect(selectTarget(withTruncated, { role: 'link', rejectAmbiguousRivals: true })).toEqual(
+      refused('truncated_role:link'),
+    );
+  });
 });
 
 describe('formatting', () => {

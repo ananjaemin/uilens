@@ -16,7 +16,7 @@ import torch
 from PIL import Image
 from torch.utils.data import Dataset, Sampler
 
-from .augment import photometric, rare_state_augment
+from .augment import geometry_fixed_size, photometric, rare_state_augment
 from .preprocess import OUTPUT_STRIDE, CanvasSpec, compute_dynamic_canvas, preprocess_pil
 from .presets import ELEM_STATES, SCREEN_STATES
 
@@ -163,12 +163,14 @@ class UiLensDataset(Dataset):
         max_side: int = 640,
         augment: bool = False,
         rare_aug: bool = False,
+        geom_aug: bool = False,
     ) -> None:
         self.root = Path(root)
         self.roles = list(roles)
         self.max_side = max_side
         self.augment = augment
         self.rare_aug = rare_aug
+        self.geom_aug = geom_aug
         self.records = load_records(root, split, self.roles)
 
     def __len__(self) -> int:
@@ -185,6 +187,8 @@ class UiLensDataset(Dataset):
         if self.augment:
             # Seeded from torch, which gives every DataLoader worker its own stream.
             rng = random.Random(int(torch.randint(2**31, (1,))))
+            if self.geom_aug:
+                img, elements = geometry_fixed_size(img, elements, screen, rng, self.max_side)
             if self.rare_aug:
                 img, elements, screen = rare_state_augment(
                     img, elements, screen, rng, roles=self.roles, max_side=self.max_side
