@@ -18,5 +18,6 @@ export {
   type PlaywrightCollector,
   type PlaywrightCollectorOptions,
 } from "./playwright-collector.js";
+export { planStratifiedGroups, type GroupStats, type SplitPlan, type SplitPlanOptions } from "./split-planner.js";
 export { DatasetWriter, type FrameInput } from "./dataset.js";
 export { labelPage } from "./label-page.js";

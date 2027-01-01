@@ -26,7 +26,7 @@ from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rar
 from uilens_trainer.dataset import CanvasBucketSampler, UiLensDataset, build_targets, load_records
 from uilens_trainer.dataset import load_image
 from uilens_trainer.decode import box_iou, decode
-from uilens_trainer.eval import evaluate_lens
+from uilens_trainer.eval import bootstrap_ci_95, evaluate_lens, split_overlap
 from uilens_trainer.export_onnx import PARITY_SHAPES, check_parity, export_lens, export_onnx
 from uilens_trainer.export_onnx import make_session, run_session
 from uilens_trainer.losses import UiLensLoss
@@ -770,6 +770,190 @@ def test_accumulator_equals_scalar_matching():
     json.dumps(summary)  # reports must not contain NumPy scalars
 
 
+def detection(bbox, role="button", score=0.9, states=()):
+    return {**element(bbox, role, states), "score": score}
+
+
+def score_frames(*frames, manifest=MANIFEST):
+    """Accumulator over ``(dets, gts)`` or ``(dets, gts, extra result keys)`` frames."""
+    acc = MetricAccumulator(manifest)
+    for dets, gts, *extra in frames:
+        result = {"elements": dets, "suppressed": [], "screen_states": []}
+        acc.add({**result, **(extra[0] if extra else {})}, {"elements": gts, "screen_states": []})
+    return acc
+
+
+A, B, C = [0, 0, 40, 40], [100, 0, 140, 40], [200, 0, 240, 40]
+
+
+def test_strict_metrics_require_the_role():
+    gts = [element(A), element(B, "link")]
+    summary = score_frames(([detection(A), detection(B, "tab")], gts)).summary()
+    assert summary["control_f1"] == summary["center_hit"]["f1"] == 1.0
+    assert summary["strict_control_f1"] == summary["strict_control"]["f1"] == 0.5
+    for key in ("strict_control", "strict_center_hit"):
+        assert [summary[key][k] for k in ("tp", "fp", "fn")] == [1, 1, 1]
+
+    # A better scored box of the wrong role must not use up the ground truth.
+    summary = score_frames(([detection(A, "link", 0.9), detection(A, "button", 0.6)], gts[:1])).summary()
+    assert (summary["role_accuracy"], summary["strict_control"]["tp"]) == (0.0, 1)
+
+
+def test_strict_center_and_iou75_measure_different_things():
+    def scores(box):
+        summary = score_frames(([detection(box)], [element(A)])).summary()
+        center = summary["strict_center_hit"]["f1"]
+        return summary["strict_control_f1"], summary["iou75_f1"], center
+
+    assert scores([0, 0, 40, 30]) == (1.0, 1.0, 1.0)  # IoU is exactly 0.75
+    assert scores([0, 0, 40, 29]) == (1.0, 0.0, 1.0)
+    assert scores([10, 10, 20, 20]) == (0.0, 0.0, 1.0)  # a small box inside the control
+    summary = score_frames(([detection(A, "link")], [element(A)])).summary()
+    assert summary["iou75_f1"] == summary["strict_center_hit"]["f1"] == 0.0
+
+
+def test_false_occluded_counts_only_lost_foreground():
+    def lost(dets, suppressed, gts):
+        return score_frames((dets, gts, {"suppressed": suppressed})).summary()["false_occluded"]
+
+    hidden = element(A, states=["occluded_behind_modal"])
+    assert lost([], [detection(A)], [element(A), element(B)]) == 1
+    assert lost([detection(A)], [detection(A)], [element(A)]) == 0  # still found in `elements`
+    assert lost([], [detection(C)], [element(A)]) == 0
+    assert lost([], [detection(A)], [hidden]) == 0
+    # The suppressed box belongs to the hidden element, although it overlaps the missed one too.
+    assert lost([], [detection(A)], [element([0, 0, 40, 30]), hidden]) == 0
+
+
+def test_high_confidence_false_positives():
+    dets = [detection(A, score=0.95), detection(B, "tab", 0.7), detection(C, score=0.5),
+            detection([300, 0, 340, 40], score=0.49)]
+    summary = score_frames((dets, [element(A), element(B, "link")]), ([], [])).summary()
+    assert summary["high_conf_fp"] == {"ge_0_5": 2, "ge_0_7": 1, "per_frame_0_5": 1.0}
+
+
+def test_calibration():
+    def calibration(*dets):
+        return score_frames((list(dets), [element(A)])).summary()["calibration"]
+
+    assert set(calibration().values()) == {None}
+    # One bin: |0.9 - 1/2|. A positive bias means overconfident.
+    over = calibration(detection(A, score=0.9), detection(B, score=0.9))
+    assert over == pytest.approx(
+        {"mean_score": 0.9, "strict_precision": 0.5, "signed_bias": 0.4, "ece": 0.4})
+    under = calibration(detection(A, score=0.6))
+    assert (under["signed_bias"], under["ece"]) == pytest.approx((-0.4, 0.4))
+    # Opposite errors in two bins cancel in the bias but not in the ECE.
+    mixed = calibration(detection(A, score=0.6), detection(B, score=0.4))
+    assert (mixed["signed_bias"], mixed["ece"]) == pytest.approx((0.0, 0.4))
+    assert calibration(detection(A, score=1.0))["ece"] == 0.0
+
+
+def test_screen_state_accuracy():
+    acc = score_frames(([], [], {"screen_states": [SCREEN_STATES[0]]}), ([], []))
+    summary = acc.summary()
+    assert summary["screen_state_f1"] == 0.0
+    assert summary["screen_state_accuracy"] == pytest.approx(1 - 1 / (2 * len(SCREEN_STATES)))
+    assert score_frames().summary()["screen_state_accuracy"] is None
+    stateless = score_frames(([], []), manifest={**MANIFEST, "screenStates": []})
+    assert stateless.summary()["screen_state_accuracy"] is None
+
+
+def test_frame_reliability_and_fallback():
+    good = ([detection(A)], [element(A)])
+    weak_but_right = ([detection(A, score=0.44)], [element(A)])
+    confidently_wrong = ([detection(B)], [element(A)])
+    blind = ([], [element(A)])
+    summary = score_frames(good, weak_but_right, confidently_wrong, blind, ([], [])).summary()
+    assert summary["worst_frame_strict_f1"] == 0.0
+    assert summary["macro_frame_strict_f1"] == 0.5  # the empty frame has no F1
+    assert summary["frames_below_0_8"] == 2
+    assert summary["fallback_eval"] == {
+        "bad_frames": 2, "flagged_frames": 2, "caught_bad_frames": 1, "recall": 0.5, "precision": 0.5}
+
+    def flagged(dets, **extra):
+        frame = (dets, [element(A)], extra)
+        return score_frames(frame).summary()["fallback_eval"]["flagged_frames"]
+
+    assert flagged([], screen_states=["empty_state"]) == 0
+    assert flagged([detection(A)], needs_fallback=True) == 1
+    assert flagged([], needs_fallback=False) == 0
+    # Only the best five count, in any order.
+    dets = [detection(A, score=s) for s in (0.1, 0.1, 0.5, 0.5, 0.5, 0.5, 0.51)]
+    assert flagged(dets) == 0
+
+    empty = score_frames(([], [])).summary()
+    assert empty["worst_frame_strict_f1"] is empty["macro_frame_strict_f1"] is None
+    assert empty["fallback_eval"] == {
+        "bad_frames": 0, "flagged_frames": 0, "caught_bad_frames": 0, "recall": None, "precision": None}
+
+
+def test_target_safety():
+    def acts(dets, gts):
+        safety = score_frames((dets, gts)).summary()["target_safety"]
+        assert safety["total_acts"] == safety["correct_acts"] + safety["unsafe_acts"]
+        return safety["correct_acts"], safety["unsafe_acts"], safety["unsafe_rate"]
+
+    assert acts([detection(A), detection(B, score=0.49)], [element(A)]) == (1, 0, 0.0)
+    assert acts([detection(B)], [element(A)]) == (0, 1, 1.0)  # wrong click
+    assert acts([detection(A)], [element(A, "link")]) == (0, 1, 1.0)  # wrong role
+    assert acts([detection(A)], [element(A), element(B)]) == (0, 1, 1.0)  # missed ambiguity
+    hidden = element(B, states=["occluded_behind_modal"])
+    assert acts([detection(A)], [element(A), hidden]) == (1, 0, 0.0)
+    assert acts([detection(B)], [element(A), hidden]) == (0, 1, 1.0)  # click behind the modal
+    # Refusals are not acts: two candidates, a weak one, and none at all.
+    assert acts([detection(A), detection(B)], [element(A)]) == (0, 0, None)
+    assert acts([detection(A, score=0.49)], [element(A)]) == (0, 0, None)
+    assert acts([], [element(A)]) == (0, 0, None)
+
+
+def test_bootstrap_resamples_screen_groups():
+    def frame(group, good):
+        counts = {"tp": 10, "fp": 0, "fn": 0} if good else {"tp": 0, "fp": 10, "fn": 10}
+        return {"group": group, **{f"iou_{k}": v for k, v in counts.items()},
+                "strict_tp": 0, "strict_fp": 10, "strict_fn": 10}
+
+    # 40 frames but only 2 independent screens: a resample often misses one of them entirely.
+    frames = [frame(name, name == "a") for name in "ab" for _ in range(20)]
+    grouped = bootstrap_ci_95(frames)
+    assert grouped == bootstrap_ci_95(frames)
+    assert grouped == {
+        "control_f1": [0.0, 1.0], "strict_control_f1": [0.0, 0.0], "groups": 2, "unit": "screen_group"}
+
+    for group, count in ((None, 0), ("", 0), ("only", 1)):
+        single = bootstrap_ci_95([{**f, "group": group} for f in frames])
+        low, high = single["control_f1"]
+        assert 0.0 < low < 0.5 < high < 1.0
+        assert (single["groups"], single["unit"]) == (count, "frame")
+
+
+def test_split_overlap(tmp_path):
+    root = write_dataset(tmp_path, {"train": 3, "test": 3})
+    path = root / "dataset.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for rec, group in zip(records, ["home", "billing", "", "home", "", "settings"], strict=True):
+        rec["screen_group"] = group
+    path.write_text("\n".join(map(json.dumps, records)))
+    train_image, test_image = root / records[0]["image"], root / records[3]["image"]
+
+    def overlap(split="test"):
+        return split_overlap(root, split, [rec for rec in records if rec["split"] == split])
+
+    assert overlap() == {"shared_screen_groups": ["home"], "exact_image_duplicates": 0}
+    test_image.write_bytes(train_image.read_bytes())
+    assert overlap()["exact_image_duplicates"] == 1
+    # The same size is not enough.
+    changed = bytearray(train_image.read_bytes())
+    changed[-1] ^= 1
+    test_image.write_bytes(changed)
+    assert overlap()["exact_image_duplicates"] == 0
+    assert overlap("train") is None
+    train_image.unlink()
+    assert overlap() == {"shared_screen_groups": ["home"], "exact_image_duplicates": None}
+    path.write_text("\n".join(json.dumps(rec) for rec in records if rec["split"] == "test"))
+    assert overlap() is None
+
+
 # --- augmentation ------------------------------------------------------------------------------
 
 
@@ -1265,6 +1449,10 @@ def test_train_resume_export_eval_end_to_end(tmp_path, monkeypatch):
     assert metrics["images"] == 2
     assert metrics["ort_latency_ms"]["median"] > 0
     assert {"control_f1", "role_accuracy", "behind_modal_fp", "onnx_size_mb"} <= set(metrics)
+    low, high = metrics["bootstrap_ci_95"]["control_f1"]
+    assert 0.0 <= low <= high <= 1.0
+    assert metrics["split_overlap"] == {"shared_screen_groups": [], "exact_image_duplicates": 0}
+    json.dumps(metrics)
 
     # Same-dir resume preserves a better existing best.pt when resumed steps score lower.
     previous_best = resume.read_bytes()

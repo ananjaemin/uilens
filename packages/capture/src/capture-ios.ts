@@ -1,6 +1,6 @@
 import { pngSize } from "./android-device.js";
 import { occludeBehind } from "./android-xml.js";
-import { HOME, LostScreen, groupName, hash, samePage, splitGroups, type Budget } from "./capture-android.js";
+import { HOME, LostScreen, groupName, hash, logSplitGaps, samePage, splitCaptured, type Budget, type CapturedFrame } from "./capture-android.js";
 import { DatasetWriter } from "./dataset.js";
 import { IosDevice, execRun, resolveAgentDevice, selectSimulator, type Run } from "./ios-device.js";
 import { isSafeToOpenIos, parseIosSnapshot, type IosControl, type IosScreen } from "./ios-tree.js";
@@ -35,6 +35,8 @@ function shapeError({ width, height }: { width: number; height: number }, scale:
 }
 
 class Explorer {
+  /** Every saved frame, for the split planner. */
+  readonly captured: CapturedFrame[] = [];
   private readonly seen = new Set<string>();
   /** Which group first reached a page. A page linked from two branches stays in one split. */
   private readonly owners = new Map<string, string>();
@@ -86,7 +88,7 @@ class Explorer {
     if (!elements.length || this.seen.has(key)) return false;
     this.seen.add(key);
     const title = screen.title || behind?.screen.title || "";
-    return this.writer.add({
+    const added = await this.writer.add({
       split: "train",
       viewport: { width, height },
       png,
@@ -94,6 +96,8 @@ class Explorer {
       elements,
       meta: { screenGroup: group, package: this.bundle, activity: title, title, theme: this.theme },
     });
+    if (added) this.captured.push({ screenGroup: group, roles: elements.map(({ role }) => role) });
+    return added;
   }
 
   private own(shot: Snapshot, group: string): string {
@@ -299,13 +303,13 @@ export async function captureIos(options: IosCaptureOptions, run: Run = execRun)
   }
 
   const writer = await DatasetWriter.create(options.out, "ios", WEBAPP_ROLES, options.overwrite);
+  const explorer = new Explorer(device, writer, bundle, options.count, log);
   const appearance = await device.appearance();
   const onSignal = () => device.abort();
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
     log(`Capturing ${bundle} on ${simulator.name} (${simulator.udid})`);
-    const explorer = new Explorer(device, writer, bundle, options.count, log);
     await (explore ? explorer.exploreApp() : explorer.captureCurrent());
   } catch (error) {
     writer.abort();
@@ -316,9 +320,9 @@ export async function captureIos(options: IosCaptureOptions, run: Run = execRun)
     await device.cleanUp(appearance, log);
   }
 
-  const splits = splitGroups(writer.groups(), options.count >= 20);
-  writer.assignSplits((frame) => splits.get(frame.meta!.screenGroup)!);
+  const plan = splitCaptured(explorer.captured, options.count >= 20);
+  writer.assignSplits((frame) => plan.splits.get(frame.meta!.screenGroup)!);
   const summary = await writer.finish();
-  if (!summary.splits.val || !summary.splits.test) log("Too few separate screens for val and test sets; those splits may be empty");
+  logSplitGaps(summary, plan, log);
   return summary;
 }

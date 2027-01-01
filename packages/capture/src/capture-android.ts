@@ -3,7 +3,7 @@ import { AndroidDevice, execAdb, pngSize, selectDevice, type Adb } from "./andro
 import { occludeBehind, parseAndroidHierarchy, type AndroidControl, type AndroidScreen } from "./android-xml.js";
 import { BLOCKED_ENGLISH } from "./blocklist.js";
 import { DatasetWriter } from "./dataset.js";
-import { splitForSeed } from "./random.js";
+import { planStratifiedGroups, type SplitPlan } from "./split-planner.js";
 import { WEBAPP_ROLES, type AndroidCaptureOptions, type CaptureSummary, type Split } from "./types.js";
 
 const SETTINGS = "com.android.settings";
@@ -36,27 +36,31 @@ export const hash = (value: string | Buffer) => createHash("sha256").update(valu
 
 /**
  * 80/10/10 split by hash of the screen group, so no group is in two splits.
- * The start screen is always in train. With `guarantee`, a train group moves
- * over when val or test would be empty.
+ * The start screen is always in train. With `guarantee`, other groups move over
+ * when val or test would be empty. This only knows names; `splitCaptured` also balances roles.
  */
 export function splitGroups(groups: Iterable<string>, guarantee: boolean): Map<string, Split> {
-  const seeds = new Map<string, number>();
-  for (const group of groups) {
-    if (group !== HOME && !seeds.has(group)) seeds.set(group, parseInt(hash(group).slice(0, 8), 16));
+  const stats = [HOME, ...new Set(groups)].map((group) => ({ group, frames: 1 }));
+  return planStratifiedGroups(stats, { guarantee, homeGroup: HOME }).splits;
+}
+
+/** What the split planner needs to know about a saved frame. */
+export interface CapturedFrame {
+  screenGroup: string;
+  roles: readonly string[];
+}
+
+/** Like `splitGroups`, but also spreads the roles on the captured screens over the splits. */
+export function splitCaptured(frames: readonly CapturedFrame[], guarantee: boolean): SplitPlan {
+  return planStratifiedGroups(frames.map(({ screenGroup, roles }) => ({ group: screenGroup, frames: 1, roles })), { guarantee, homeGroup: HOME });
+}
+
+/** Warn about splits that cannot measure everything. */
+export function logSplitGaps(summary: CaptureSummary, { uncoveredRoles }: SplitPlan, log: (message: string) => void): void {
+  if (!summary.splits.val || !summary.splits.test) log("Too few separate screens for val and test sets; those splits may be empty");
+  for (const split of ["train", "val", "test"] as const) {
+    if (summary.splits[split] && uncoveredRoles[split].length) log(`No ${split} screen shows ${uncoveredRoles[split].join(", ")}`);
   }
-  const order = [...seeds].sort(([a, seedA], [b, seedB]) => seedA - seedB || (a < b ? -1 : 1));
-  const splits = new Map<string, Split>([[HOME, "train"]]);
-  for (const [group, seed] of order) splits.set(group, splitForSeed(seed));
-  if (guarantee) {
-    const names = order.map(([group]) => group);
-    const members = (name: Split) => names.filter((group) => splits.get(group) === name);
-    for (const [split, other] of [["val", "test"], ["test", "val"]] as const) {
-      if (members(split).length) continue;
-      const donor = members("train")[0] ?? (members(other).length > 1 ? members(other)[0] : undefined);
-      if (donor) splits.set(donor, split);
-    }
-  }
-  return splits;
 }
 
 export interface View {
@@ -97,6 +101,8 @@ export function samePage(a: View, b: View): boolean {
 export const groupName = (title: string) => title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "") || "untitled";
 
 class Explorer {
+  /** Every saved frame, for the split planner. */
+  readonly captured: CapturedFrame[] = [];
   private readonly seen = new Set<string>();
   /** Which group first reached a page. A page linked from two branches stays in one split. */
   private readonly owners = new Map<string, string>();
@@ -164,7 +170,7 @@ class Explorer {
     if (!elements.length || this.seen.has(key)) return false;
     this.seen.add(key);
     const title = screen.title || behind?.screen.title || "";
-    return this.writer.add({
+    const added = await this.writer.add({
       split: "train",
       viewport: { width, height },
       png,
@@ -172,6 +178,8 @@ class Explorer {
       elements,
       meta: { screenGroup: group, package: screen.package, activity, title, theme: this.theme },
     });
+    if (added) this.captured.push({ screenGroup: group, roles: elements.map(({ role }) => role) });
+    return added;
   }
 
   private own(shot: View, group: string): string {
@@ -394,13 +402,13 @@ export async function captureAndroid(options: AndroidCaptureOptions, adb: Adb = 
   }
 
   const writer = await DatasetWriter.create(options.out, "android", WEBAPP_ROLES, options.overwrite);
+  const explorer = new Explorer(device, writer, pkg, options.count, log);
   const nightMode = await device.nightMode();
   const onSignal = () => device.abort();
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
     log(`Capturing ${pkg} on ${serial}`);
-    const explorer = new Explorer(device, writer, pkg, options.count, log);
     await (explore ? explorer.exploreApp() : explorer.captureCurrent());
   } catch (error) {
     writer.abort();
@@ -411,9 +419,9 @@ export async function captureAndroid(options: AndroidCaptureOptions, adb: Adb = 
     await device.cleanUp(nightMode, log);
   }
 
-  const splits = splitGroups(writer.groups(), options.count >= 20);
-  writer.assignSplits((frame) => splits.get(frame.meta!.screenGroup)!);
+  const plan = splitCaptured(explorer.captured, options.count >= 20);
+  writer.assignSplits((frame) => plan.splits.get(frame.meta!.screenGroup)!);
   const summary = await writer.finish();
-  if (!summary.splits.val || !summary.splits.test) log("Too few separate screens for val and test sets; those splits may be empty");
+  logSplitGaps(summary, plan, log);
   return summary;
 }

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Frame, Page } from "playwright";
-import { HOME, splitGroups } from "./capture-android.js";
 import { DatasetWriter, validatePrefix, validateRoles } from "./dataset.js";
 import { readStable, unstable, type View } from "./page-view.js";
 import { splitForSeed } from "./random.js";
+import { planStratifiedGroups } from "./split-planner.js";
 import { WEBAPP_ROLES, type CaptureSummary, type Split } from "./types.js";
 import { redactUrl } from "./url.js";
 
@@ -107,43 +107,57 @@ export function screenGroupOfUrl(href: string): string {
   return normalize(url.pathname) + (keys.length ? `?${keys.join("&")}` : "") + (hashRoute ? `#${normalize(hashRoute)}` : "");
 }
 
+interface PlannedFrame {
+  screenGroup: string;
+  split?: Split;
+  /** Roles on the frame. Given, every split gets the common ones where that is possible. */
+  roles?: readonly string[];
+}
+
 /**
  * Splits for frames in capture order. An explicit split wins and carries over to
- * the rest of its group. Other groups are split whole, 80/10/10 by hash; the
- * largest one is always in train, and val is filled before test. A single group
- * cannot be split whole, so its frames are.
+ * the rest of its group. Other groups are split whole, 80/10/10 by hash, and then
+ * moved where a split is empty or lacks a role; val is filled before test. The
+ * largest one is in train, unless an explicit split fills train already and val or
+ * test needs the group. Which group gets which split does not depend on the order of the frames.
+ *
+ * A dataset that is one group without an explicit split is the exception. It cannot
+ * be split whole, so its frames are, by their position.
  */
-export function planSplits(frames: readonly { screenGroup: string; split?: Split }[]): Split[] {
-  const splits = new Map<string, Split>();
+export function planSplits(frames: readonly PlannedFrame[]): Split[] {
+  const pinned = new Map<string, Split>();
   for (const { screenGroup, split } of frames) {
     if (!split) continue;
-    const previous = splits.get(screenGroup);
+    const previous = pinned.get(screenGroup);
     if (previous && previous !== split) throw new Error(`Conflicting splits for ${screenGroup}: ${previous} and ${split}`);
-    splits.set(screenGroup, split);
+    pinned.set(screenGroup, split);
   }
 
   const sizes = new Map<string, number>();
-  for (const { screenGroup } of frames) if (!splits.has(screenGroup)) sizes.set(screenGroup, (sizes.get(screenGroup) ?? 0) + 1);
-  if (sizes.size === 1 && !splits.size) {
+  for (const { screenGroup } of frames) if (!pinned.has(screenGroup)) sizes.set(screenGroup, (sizes.get(screenGroup) ?? 0) + 1);
+  if (sizes.size === 1 && !pinned.size) {
     // Seeds 8 and 9 are val and test, so a short run is shifted to end on them.
     const shift = frames.length < 3 ? 0 : Math.max(0, 10 - frames.length);
     return frames.map((_, index) => splitForSeed(index + shift));
   }
 
-  const largest = [...sizes].reduce<[string, number]>((best, entry) => (entry[1] > best[1] ? entry : best), ["", 0])[0];
-  const nameOf = (group: string) => (group === largest ? HOME : `group:${group}`);
-  const planned = splitGroups([...sizes.keys()].map(nameOf), true);
-  const hasVal = [...planned.values(), ...splits.values()].includes("val");
-  for (const group of sizes.keys()) {
-    const split = planned.get(nameOf(group))!;
-    splits.set(group, split === "test" && !hasVal ? "val" : split);
-  }
-  return frames.map(({ screenGroup }) => splits.get(screenGroup)!);
+  const explicit = new Set(pinned.values());
+  const missing = (["val", "test"] as const).filter((split) => !explicit.has(split)).length;
+  const spare = !explicit.has("train") || sizes.size > missing;
+  // By name when sizes are equal, because the order of the captures must not matter.
+  const largest = spare ? [...sizes].sort(([a, sizeA], [b, sizeB]) => sizeB - sizeA || (a < b ? -1 : 1))[0]?.[0] : undefined;
+  // The prefix is part of the hash. Without it, groups would change splits between versions.
+  const nameOf = (group: string) => `group:${group}`;
+  const { splits } = planStratifiedGroups(
+    frames.map(({ screenGroup, roles }) => ({ group: nameOf(screenGroup), frames: 1, roles, pinnedSplit: pinned.get(screenGroup) })),
+    { guarantee: true, homeGroup: largest === undefined ? undefined : nameOf(largest) },
+  );
+  return frames.map(({ screenGroup }) => splits.get(nameOf(screenGroup))!);
 }
 
 /** Errors that only mean the page moved on or closed during a capture. */
 export const isNavigationAbort = (error: unknown) =>
-  /context was destroyed|cannot find context|has been closed|target closed|target crashed|frame (was|has been|got) detached|because of a navigation|interrupted by another navigation/i.test(String(error));
+  /context was destroyed|cannot find context|has been closed|target closed|target crashed|frame (was|has been|got) detached|because of a navigation|interrupted by another navigation|not attached to an active page/i.test(String(error));
 
 type Signal = "act" | "force";
 
@@ -179,7 +193,7 @@ function listen({ binding, clicks, hotkey, remove }: { binding: string; clicks: 
 
 class Collector implements PlaywrightCollector {
   private writer?: Promise<DatasetWriter>;
-  private readonly frames: { screenGroup: string; split?: Split }[] = [];
+  private readonly frames: PlannedFrame[] = [];
   private readonly attachments = new Set<CollectorAttachment>();
   /** One capture at a time, whoever asked for it. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -378,7 +392,7 @@ class Collector implements PlaywrightCollector {
   private async save({ href: _href, ...shot }: View & { png: Buffer }, screenGroup: string, split?: Split): Promise<boolean> {
     const writer = await this.open();
     if (!(await writer.add({ ...shot, split: split ?? "train", meta: { screenGroup } }))) return false;
-    this.frames.push({ screenGroup, split });
+    this.frames.push({ screenGroup, split, roles: [...new Set(shot.elements.map(({ role }) => role))] });
     this.options.onFrame?.({ frames: this.size, screenGroup, elements: shot.elements.length });
     return true;
   }
