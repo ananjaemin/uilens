@@ -60,6 +60,10 @@ All notable changes to uilens are listed here. The format follows
   split. The better one is exported when no later step matches it.
 - Training checks its options, its device and every `train` and `val` image before it starts.
 - MCP tools reject unknown arguments, so a typo can no longer switch off a check silently.
+- `routes --storybook` interleaves stories evenly across components and keeps all stories of a
+  component in one split, instead of taking stories in alphabetical order.
+- `capture` warns when a run leaves `val` or `test` empty, captures 0-element frames, or finds no
+  distinct dark frames.
 - `generic` skips frames whose labels changed while the picture was taken, and fails when it
   captured none.
 - INT8 lenses run on the CPU when `coreml` is requested, because CoreML leaves most of their
@@ -75,9 +79,18 @@ All notable changes to uilens are listed here. The format follows
   original mode.
 - `routes` leaves out a page that never stops navigating. Its screenshot could block for 30 seconds
   and then end the whole run.
-- iOS text that only looks like a field, such as a value at the end of a row, is no longer labelled
-  `text_input`.
-- The web labeller handles `inert`, faded and top-layer elements correctly.
+- iOS text that only looks like a field (row values, role-less XCTest paragraph or link `TextView`s,
+  and disabled row-title fields) is no longer labelled `text_input`; duplicate switch-row boxes and
+  `HeaderFooter` section rows are deduplicated, choice-list selection propagates from descendant
+  controls so auto-explore does not mutate radio settings, and system permission alerts no longer
+  report a false portrait error.
+- The web labeller handles `inert`, faded and top-layer elements correctly, ignores inline
+  non-blocking `aria-modal` widgets, supports `<button role="switch">` and hidden `<input>` label
+  fallbacks with `<label title>` text, and recognizes prefixed badge/loading classes such as
+  `cds--tag` and `cds--loading`.
+- Python preprocessing passes `reducing_gap=2.0` on PIL `BILINEAR` downscales to match
+  `sharp`/libvips on 3× mobile and 4K screenshots (reducing high-DPI Python↔TS parity score drift
+  by >5×).
 - A failed ONNX or INT8 export no longer replaces the previous `model.onnx`.
 - `dataset.jsonl` files that start with a UTF-8 byte order mark can be read.
 

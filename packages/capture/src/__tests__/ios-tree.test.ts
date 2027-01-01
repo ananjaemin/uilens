@@ -130,6 +130,97 @@ describe("parseIosSnapshot", () => {
     )])).filter(([role]) => role === "text_input")).toEqual([["text_input", "First name"], ["text_input", "iPhone"], ["text_input", "Not Set"], ["text_input", ""]]);
   });
 
+  it("does not take paragraphs without roles or text with links for a text field", () => {
+    // XCTest gives no roles. It reports a text view and its paragraphs with the same type.
+    const view = (y: number, height: number, attrs: Tree["node"] = {}, ...children: Tree[]) => node("TextView", [36, y, 330, height], { kind: "text-view", editable: true, password: false, ...attrs }, ...children);
+    const link = (y: number) => node("Link", [36, y, 290, 32], { label: "About privacy" });
+    expect(brief(parse([
+      view(215, 48, { value: "Allow searches." }, view(215, 48, {}, link(231))),
+      view(300, 128, { value: "First. Second." }, view(300, 64, { label: "First." }), view(380, 48, { label: "Second." })),
+      view(450, 32, { label: "About privacy" }, link(450)),
+    ]))).toEqual([["link", "About privacy"], ["link", "About privacy"]]);
+    // A note is still a field: with several lines, or with a link while someone types in it.
+    expect(brief(parse([
+      view(215, 200, { value: "one\ntwo" }),
+      view(450, 100, { value: "see About privacy", focused: true }, link(460)),
+    ]))).toEqual([["text_input", "one two"], ["text_input", "see About privacy"], ["link", "About privacy"]]);
+  });
+
+  it("takes disabled fields in rows for titles, so the rows can be opened", () => {
+    const field = (y: number, attrs: Tree["node"]) => node("TextField", [36, y + 15, 300, 22.33], { kind: "text-field", editable: true, enabled: false, ...attrs });
+    const screen = parse([list(
+      cell(200, "Friends", { value: "1 contact" }, field(200, { value: "Friends" })),
+      cell(260, "Name", {}, field(260, { value: "Name", enabled: true })),
+      cell(320, "", {}, field(320, { value: "Nickname", placeholder: "Nickname" })),
+      cell(380, "Code", {}, field(380, { type: "SecureTextField", kind: "secure-text-field", value: "s3cr3t" })),
+      field(600, { value: "Not in a row" }),
+    )]);
+    expect(brief(screen)).toEqual([
+      ["menu_item", "Friends 1 contact"], ["menu_item", "Name"], ["text_input", "Name"], ["menu_item", ""], ["text_input", "Nickname", "disabled"],
+      ["menu_item", "Code"], ["text_input", "", "disabled"], ["text_input", "Not in a row", "disabled"],
+    ]);
+    expect(JSON.stringify(screen)).not.toContain("s3cr3t");
+    expect(screen.controls.filter((control) => isSafeToOpenIos(control, { root: false })).map(({ title }) => title)).toEqual(["Friends"]);
+  });
+
+  it("does not open other values of a list when the picked one is marked inside its row", () => {
+    const choice = (y: number, label: string, attrs: Tree["node"] = {}) => cell(y, "", {}, node("Button", [16, y, 370, 52], { label, ...attrs }));
+    const safe = (...rows: Tree[]) => parse([list(...rows)]).controls.filter((control) => isSafeToOpenIos(control, { root: false })).map(({ title }) => title);
+    expect(safe(choice(200, "Add to Home"), choice(260, "Library Only"))).toEqual(["Add to Home", "Library Only"]);
+    expect(safe(choice(200, "Add to Home", { selected: true }), choice(260, "Library Only"))).toEqual([]);
+    expect(safe(choice(200, "Add to Home", { checked: true }), choice(260, "Library Only"))).toEqual([]);
+    // An info button next to the picked value does not change that.
+    expect(safe(cell(200, "", {}, node("Button", [16, 200, 320, 52], { label: "A", selected: true }), node("Button", [340, 210, 30, 30], { label: "Info" })), cell(260, "B"))).toEqual([]);
+
+    // A switch that is on, and choices next to each other in one row, say nothing about the rows below.
+    const pair = [node("Button", [16, 260, 185, 52], { label: "Light", selected: true }), node("Button", [201, 260, 185, 52], { label: "Dark" })];
+    expect(safe(cell(200, "Bold", {}, node("Switch", [320, 210, 51, 31], { value: "1", checked: true })), cell(260, "Mode", {}, ...pair), cell(320, "Text Size"))).toEqual(["Text Size"]);
+    expect(safe(cell(260, "Mode", {}, node("SegmentedControl", [16, 260, 370, 52], { kind: "segmented-control" }, pair[0]!)), cell(320, "Text Size"))).toEqual(["Text Size"]);
+  });
+
+  it("labels a switch row once", () => {
+    const bare = (y: number, value: string, attrs: Tree["node"] = {}) => node("Switch", [305, y + 12, 63, 28], { value, checked: value === "1", ...attrs });
+    const row = (y: number, label: string, value: string, ...extra: Tree[]) => node("Switch", [36, y + 12, 330, 28], { label, value, checked: value === "1" },
+      node("Button", [36, y + 16, 90, 20], { label }), bare(y, value), ...extra);
+    const screen = parse([list(
+      cell(200, "", {}, row(200, "StandBy", "1")),
+      cell(260, "Previews", {}, row(260, "Previews", "0")),
+      node("Switch", [16, 320, 370, 52], { label: "Badges", value: "1" }, bare(320, "1")),
+      // Another button in the row, or text next to the switch, is not a repetition.
+      cell(380, "", {}, row(380, "Focus", "0", node("Button", [200, 390, 60, 30], { label: "Edit" }))),
+      cell(440, "", {}, row(440, "Share", "0"), node("StaticText", [36, 470, 200, 16], { label: "With everyone" })),
+      cell(500, "Plain", {}, bare(500, "0")),
+      cell(560, "", {}, node("Switch", [36, 572, 330, 28], { label: "Hidden", interactionBlocked: "covered" }, bare(560, "1"))),
+    )]);
+    expect(brief(screen)).toEqual([
+      ["checkbox_toggle", "StandBy", "active_selected"], ["checkbox_toggle", "Previews"], ["checkbox_toggle", "Badges", "active_selected"],
+      ["checkbox_toggle", "Focus"], ["button", "Edit"], ["menu_item", "Share With everyone"], ["checkbox_toggle", "Share"],
+      ["menu_item", "Plain"], ["checkbox_toggle", ""], ["menu_item", "Hidden"], ["checkbox_toggle", "", "active_selected"],
+    ]);
+    expect(screen.controls.some((control) => isSafeToOpenIos(control, { root: true }))).toBe(false);
+  });
+
+  it("leaves out section headers and footers, but not the controls in them", () => {
+    const header = (y: number, role: string, ...children: Tree[]) => cell(y, "Section", { role, subrole: "UICollectionViewListCell" }, ...children);
+    expect(brief(parse([list(
+      header(200, "SwiftUI.ListCollectionViewHeaderFooter", node("Button", [300, 210, 80, 30], { label: "Show All" })),
+      cell(260, "General", { role: "SwiftUI.ListCollectionViewCell" }),
+      header(320, "UITableViewHeaderFooterView"),
+    )]))).toEqual([["button", "Show All"], ["menu_item", "General"]]);
+  });
+
+  it("knows a system alert that hides the app from the snapshot", () => {
+    const alert = { nodes: [
+      { index: 0, type: "Alert", label: "Allow access?", rect: { x: 41, y: 299, width: 320, height: 303.33 }, hittable: false },
+      { index: 1, parentIndex: 0, type: "Button", label: "Continue", rect: { x: 205, y: 539, width: 140, height: 48 } },
+    ], appBundleId: BUNDLE, viewport: { width: 320, height: 303.33 }, presentedSurface: "presented" };
+    expect(parseIosSnapshot(alert, SIZE)).toMatchObject({
+      systemAlert: true, package: "system", scale: { x: 3, y: 3 }, dialog: [123, 897, 1083, 1807], elements: [{ bbox: [615, 1617, 1035, 1761], text: "Continue" }],
+    });
+    expect(parse([node("Alert", [41, 299, 320, 303])])).toMatchObject({ systemAlert: false, package: BUNDLE });
+    expect(parse([], { systemSurface: { kind: "payment", bundleId: "com.example.pay" } })).toMatchObject({ systemAlert: true, package: "com.example.pay" });
+  });
+
   it("marks toggles and disabled controls", () => {
     const toggle = (y: number, attrs: Tree["node"]) => node("Switch", [320, y, 51, 31], attrs);
     expect(brief(parse([

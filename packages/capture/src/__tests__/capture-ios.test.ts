@@ -175,6 +175,41 @@ describe("captureIos", () => {
     expect(simulator.taps).toEqual([]);
   });
 
+  /** Runs the fake simulator with other snapshots and, optionally, another screenshot size. */
+  const withSnapshot = (data: object, size = { width: 1206, height: 2622 }): Run => {
+    const simulator = new FakeSimulator();
+    return async (file, args) => {
+      const reply = await simulator.run(file, args);
+      if (args.includes("screenshot")) {
+        const png = await readFile(args.at(-1)!);
+        png.writeUInt32BE(size.width, 16);
+        png.writeUInt32BE(size.height, 20);
+        await writeFile(args.at(-1)!, png);
+      }
+      return file === "agent-device" && args.includes("snapshot") ? Buffer.from(JSON.stringify({ success: true, data })) : reply;
+    };
+  };
+  const app = (width: number, height: number) => ({
+    nodes: [{ index: 0, type: "Application", rect: { x: 0, y: 0, width, height } }], appBundleId: "com.apple.Preferences", viewport: { width, height },
+  });
+
+  it.each([true, false])("says that a system alert is in the way, with explore %s", async (explore) => {
+    const run = withSnapshot({
+      nodes: [
+        { index: 0, type: "Alert", label: "Allow access?", rect: { x: 41, y: 299, width: 320, height: 303 } },
+        { index: 1, parentIndex: 0, type: "Button", label: "Continue", rect: { x: 205, y: 539, width: 140, height: 48 } },
+      ],
+      appBundleId: "com.apple.Preferences", viewport: { width: 320, height: 303 }, presentedSurface: "presented",
+    });
+    await expect(captureIos({ ...options(), explore }, run)).rejects.toThrow("A system alert is blocking the simulator (dismiss it and retry)");
+  });
+
+  it("asks for portrait only when the simulator is turned", async () => {
+    await expect(captureIos(options(), withSnapshot(app(874, 402)))).rejects.toThrow(/portrait/);
+    await expect(captureIos(options(), withSnapshot(app(402, 874), { width: 2622, height: 1206 }))).rejects.toThrow(/portrait/);
+    await expect(captureIos(options(), withSnapshot(app(320, 303)))).rejects.toThrow(/different shapes\. Close whatever covers the app/);
+  });
+
   it("restores the appearance and closes the session when the run fails", async () => {
     const simulator = new FakeSimulator();
     let shots = 0;

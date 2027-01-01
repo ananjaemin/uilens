@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Browser, BrowserContext, BrowserContextOptions, Page, Request } from "playwright";
+import { frameWarnings } from "./capture-generic.js";
 import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
@@ -7,8 +8,10 @@ import { redactInvalidUrl, redactUrl } from "./url.js";
 
 interface Target {
   url: URL;
-  /** Route without credentials, or story ID. Its frames stay in one split. */
+  /** Route without credentials, or the component of a story. Its frames stay in one split. */
   group: string;
+  /** Route without credentials, or story ID, for messages. */
+  name: string;
   story: boolean;
 }
 
@@ -20,6 +23,9 @@ interface Visit {
 /** The part of a Storybook index this capture needs. */
 interface StoryEntry {
   id?: string;
+  /** Component, such as `Components/Button`. Version 6 also calls it `kind`. */
+  title?: string;
+  kind?: string;
   type?: string;
   parameters?: { docsOnly?: boolean };
 }
@@ -30,10 +36,31 @@ function routeTargets(routes: readonly string[], base?: URL): Target[] {
     return httpUrl(route, base);
   });
   const origin = (base ?? urls[0])?.origin;
-  return urls.map((url) => ({ url, group: redactUrl(url.origin === origin ? url.pathname + url.search + url.hash : url.href), story: false }));
+  return urls.map((url) => {
+    const name = redactUrl(url.origin === origin ? url.pathname + url.search + url.hash : url.href);
+    return { url, group: name, name, story: false };
+  });
 }
 
-async function storyTargets(address: string): Promise<Target[]> {
+/**
+ * One story of every component, then a second one of each, and so on. An index is sorted by name, so
+ * where `count` ends within a round, that round starts with components from all over the list.
+ */
+export function interleaveStories<T extends { group: string }>(stories: readonly T[], count: number): T[] {
+  const components = new Map<string, T[]>();
+  for (const story of stories) components.set(story.group, [...(components.get(story.group) ?? []), story]);
+
+  const ordered: T[] = [];
+  for (let round = 0; ordered.length < stories.length; round++) {
+    const next = [...components.values()].flatMap((own) => own.slice(round, round + 1));
+    const left = count - ordered.length;
+    const first = new Set(left > 0 && left < next.length ? Array.from({ length: left }, (_, i) => next[Math.floor((i * next.length) / left)]!) : []);
+    ordered.push(...first, ...next.filter((story) => !first.has(story)));
+  }
+  return ordered;
+}
+
+async function storyTargets(address: string, count: number): Promise<Target[]> {
   const root = httpUrl(address);
   root.search = root.hash = "";
   root.pathname = root.pathname.replace(/(index|iframe)\.html$/, "").replace(/\/*$/, "/");
@@ -53,25 +80,26 @@ async function storyTargets(address: string): Promise<Target[]> {
     }
     const entries = index?.entries ?? index?.stories;
     if (!entries) continue;
-    const ids = Object.entries(entries).filter(([, { type, parameters }]) => type !== "docs" && !parameters?.docsOnly).map(([key, { id }]) => id ?? key);
-    if (!ids.length) throw new Error(`${redactUrl(url.href)} lists no stories`);
-    return ids.map((id) => {
+    const stories = Object.entries(entries).filter(([, { type, parameters }]) => type !== "docs" && !parameters?.docsOnly);
+    if (!stories.length) throw new Error(`${redactUrl(url.href)} lists no stories`);
+    return interleaveStories(stories.map(([key, { id = key, title, kind }]) => {
       const story = new URL("iframe.html", root);
       story.search = new URLSearchParams({ id, viewMode: "story" }).toString();
-      return { url: story, group: id, story: true };
-    });
+      return { url: story, group: title || kind || id.split("--")[0]!, name: id, story: true };
+    }), count);
   }
   throw new Error(`No Storybook index at ${redactUrl(root.href)}${reason && ` (${reason})`}`);
 }
 
-async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCaptureOptions): Promise<Target[]> {
+async function findTargets({ url, routes = [], routesFile, storybook }: RoutesCaptureOptions, count: number): Promise<Target[]> {
   const lines = routesFile ? (await readFile(routesFile, "utf8")).split("\n") : [];
   const wanted = [...routes, ...lines.filter((line) => !line.trim().startsWith("#"))].map((route) => route.trim()).filter(Boolean);
   if (!wanted.length && routesFile) throw new Error(`${routesFile} lists no routes`);
   if (!wanted.length && (url || !storybook)) throw new Error("The routes capture needs --routes, --routes-file or --storybook");
 
-  const targets = [...routeTargets(wanted, url ? httpUrl(url) : undefined), ...(storybook ? await storyTargets(storybook) : [])];
-  return [...new Map(targets.map((target) => [target.url.href, target])).values()];
+  const unique = (targets: Target[]) => [...new Map(targets.map((target) => [target.url.href, target])).values()];
+  const pages = unique(routeTargets(wanted, url ? httpUrl(url) : undefined));
+  return unique([...pages, ...(storybook ? await storyTargets(storybook, count - pages.length) : [])]);
 }
 
 /** A page that cannot be captured. Anything else, such as a full disk, stops the run. */
@@ -167,16 +195,33 @@ async function readStorageState(path: string): Promise<BrowserContextOptions["st
 /**
  * Capture a list of routes, a Storybook, or both, at several viewports and in
  * light and dark. It only loads and scrolls; it never clicks or types. Every
- * target gets a frame before any gets a second one, and all frames of a target
- * share a split. A target that does not load is reported and left out.
+ * target gets a frame before any gets a second one, and all frames of a route,
+ * or of a Storybook component, share a split. A target that does not load is
+ * reported and left out.
  */
 export async function captureRoutes(options: RoutesCaptureOptions): Promise<CaptureSummary> {
   const { out, overwrite, roles, mergeCanvasHook, count = 120, log = () => {} } = options;
   const storageState = options.storageState === undefined ? undefined : await readStorageState(options.storageState);
-  const targets = await findTargets(options);
-  if (count < targets.length) log(`${targets.length} pages found, but only ${count} frames requested: the last ${targets.length - count} pages are left out`);
+  const targets = await findTargets(options, count);
+  if (count < targets.length) {
+    const components = new Set(targets.filter(({ story }) => story).map(({ group }) => group)).size;
+    const left = targets.length - count;
+    log(`${targets.length} pages found, but only ${count} frames requested: ${components
+      ? `${left} pages are left out. Stories are picked evenly from ${components} components`
+      : `the last ${left} pages are left out`}`);
+  }
 
-  const collector = createPlaywrightCollector({ out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count, log });
+  const empty: string[] = [];
+  let unreadable = 0;
+  const dark = { frames: 0, duplicates: 0 };
+  const collector = createPlaywrightCollector({
+    out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count,
+    onFrame: ({ screenGroup, elements }) => void (elements || empty.push(screenGroup)),
+    log: (message) => {
+      unreadable++;
+      log(message);
+    },
+  });
   await collector.ready();
 
   // Each round visits every target once, and neighbours get different variants.
@@ -202,13 +247,16 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
           const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
           for (let stop = 0; stop < stops; stop++) {
             await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-            await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+            const failures = unreadable;
+            const added = await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
+            if (variant.colorScheme === "dark" && added) dark.frames++;
+            else if (variant.colorScheme === "dark" && unreadable === failures) dark.duplicates++;
           }
           if (collector.size > before) prefetcher.trust(target);
         } catch (error) {
           const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? NAVIGATED_AWAY : undefined;
           if (reason === undefined) throw error;
-          log(`Left out ${target.group}: ${reason}`);
+          log(`Left out ${target.name}: ${reason}`);
           dropped = jobs.filter((other) => other.target === target);
         }
         jobs = jobs.filter((other) => !dropped.includes(other));
@@ -221,5 +269,7 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
     await collector.abort();
     throw error;
   });
-  return collector.finish();
+  const summary = await collector.finish();
+  for (const warning of frameWarnings({ frames: summary.frames, empty: empty.length, dark, where: [...new Set(empty)] })) log(warning);
+  return summary;
 }

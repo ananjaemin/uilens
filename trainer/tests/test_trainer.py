@@ -106,9 +106,27 @@ def reference_preprocess(img):
     img = img.convert("RGB")
     spec = compute_dynamic_canvas(*img.size)
     canvas = Image.new("RGB", (spec.canvas_w, spec.canvas_h), PAD_COLOR)
-    canvas.paste(img.resize((spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR), (0, 0))
+    canvas.paste(
+        img.resize((spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR, reducing_gap=2.0),
+        (0, 0),
+    )
     arr = (np.asarray(canvas, dtype=np.float32) / 255.0 - MEAN) / STD
     return np.ascontiguousarray(arr.transpose(2, 0, 1)[None]), spec
+
+
+def test_preprocess_high_dpi_matches_reducing_gap():
+    rng = np.random.default_rng(7)
+    img = Image.fromarray(rng.integers(0, 256, (2622, 1206, 3), np.uint8))
+    tensor, spec = preprocess_pil(img)
+    expected = img.resize(
+        (spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR, reducing_gap=2.0
+    )
+    ref_arr = (np.asarray(expected, dtype=np.float32) / 255.0 - MEAN) / STD
+    np.testing.assert_allclose(
+        tensor[0, :, : spec.resized_h, : spec.resized_w],
+        ref_arr.transpose(2, 0, 1),
+        atol=1e-6,
+    )
 
 
 @pytest.mark.parametrize(

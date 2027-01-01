@@ -60,6 +60,7 @@ const cards = (count: number) => `${STYLE}<div class="grid">${repeat(count, card
 const modal = `<div role="dialog" aria-modal="true" style="position:fixed;inset:150px 200px;background:#fff">
   <button aria-label="Close" style="width:30px;height:30px"><svg width="10" height="10"></svg></button><input placeholder="Name"><button>Save</button></div>`;
 const overlay = (color: string) => `<div style="position:fixed;inset:0;background:${color}"></div>`;
+const picker = `<div role="dialog" aria-modal="true" style="width:170px;height:34px"><button title="red" style="width:22px;height:22px"></button><button title="blue" style="width:22px;height:22px"></button></div>`;
 const image = `src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA="`;
 
 /** Each has at least one element or screen state, so an empty page cannot pass by accident. */
@@ -94,6 +95,14 @@ const SCENARIOS: [name: string, html: string, minNodes?: number][] = [
   ["an image map", `<map name="m"><area shape="rect" coords="0,0,200,200" href="#"></map><button><img usemap="#m" width="200" height="100" ${image}></button>`],
   ["a 3D scene", `<div style="transform-style:preserve-3d;position:relative;height:200px"><button style="position:absolute;inset:0;background:red;transform:translateZ(50px)">Near</button><button style="position:absolute;inset:0;background:blue;transform:translateZ(10px)">Far</button></div>`],
   ["text in display: contents over a control", `<button style="position:absolute;left:0;top:0;width:200px;height:40px">Under</button><div role="tab" style="display:contents">${"text ".repeat(80)}</div>`],
+  ["an inline color picker with aria-modal", `${cards(6)}<div style="position:fixed;left:10px;top:10px;background:#fff">${picker}<button>Undo</button></div>`],
+  ["an inline color picker below a modal", `${cards(6)}<div style="position:fixed;left:10px;top:10px;background:#fff">${picker}</div>${overlay("rgba(0,0,0,.5)")}${modal}`],
+  ["hidden switches with labels", `<style>.hide{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);padding:0;border:0}</style>
+    <button class="hide" role="switch" id="s1"></button><label for="s1"><span style="display:block">Wifi</span><i style="display:inline-block;width:48px;height:24px;background:#080"></i></label>
+    <button class="hide" role="switch" id="s2"></button><label for="s2" style="display:block;background:#eee">Bluetooth</label>
+    <label title="Thin" style="display:inline-block;width:32px;height:32px"><input type="radio" style="opacity:0"></label><button role="switch" style="opacity:0">Bare</button>`],
+  ["classes with a prefix", `<span class="cds--tag"><span class="cds--tag__label">Beta</span></span><div class="cds--loading" style="width:40px;height:40px"><svg><title>Loading your account settings</title></svg></div>
+    <div class="ant-card ant-card-loading" style="width:90px;height:90px"></div><button class="my-loading">Go</button><div class="app-loading" style="width:90px;height:90px"><i class="cds--loading" style="display:block;width:20px;height:20px"></i></div>`],
   ["text that sticks out of its box", `<button style="display:block;width:300px;height:60px">Under</button><a href="#" style="display:block;background:#fff;height:1px;margin-top:-50px;font-size:40px;line-height:50px">Overflowing</a>`],
 ];
 
@@ -141,6 +150,7 @@ function fuzzPage(seed: number): string {
     "div role=button", "div role=tab", "div role=menuitem", "div role=checkbox aria-checked=true", "div role=textbox", "div role=alert", "div role=status",
     "div role=progressbar", "div role=none", "div contenteditable", "div class='Card'", "span class='badge x'", "span class='chip'", "div class='my-toast'",
     "i class='spinner'", "div class='page-loader big'", "div class='empty-state'", "div aria-modal=true", "div aria-busy=true",
+    "button role=switch", "span class='cds--tag'", "div class='cds--loading'", "div aria-hidden=true",
   ];
   let ids = 0;
   let shadows = 0;
@@ -154,6 +164,7 @@ function fuzzPage(seed: number): string {
     ].filter(Boolean).join(" ");
     const start = `<${tag} id=${id} ${flags} style="${style()}"`;
     if (name === "input") return `${start} type=${pick(["text", "checkbox", "radio", "button", "submit", "range", "hidden", "image"])} ${chance(0.4) ? "checked" : ""} value=Go>${chance(0.3) ? `<label for=${id}>For ${id}</label>` : ""}`;
+    if (tag === "button role=switch" && chance(0.6)) return `${start}></button><label for=${id} style="${style()}" ${chance(0.3) ? "title=Thin" : ""}>${pick(["", "On", "<b style='display:block'>Wifi</b><i></i>"])}</label>`;
     if (name === "img") return `${start} ${image} alt=Picture ${chance(0.3) ? "usemap=#map" : ""}>`;
     if (name === "svg") return `${start}><rect width="60" height="40"/><g><circle cx="60" cy="60" r="30"/></g><text y="20">svg</text></svg>`;
     if (name === "select") return `${start}><option>One</select>`;
@@ -230,7 +241,7 @@ describe("labelPage and the version without shortcuts", () => {
   });
 });
 
-/** `labelPage` as it was in 216de74, unchanged. */
+/** `labelPage` as it was in 216de74, plus every later change to what it returns. */
 function referenceLabelPage(): PageGroundTruth {
   type Rect = { x1: number; y1: number; x2: number; y2: number };
   const MIN_SIZE = 6;
@@ -313,7 +324,7 @@ function referenceLabelPage(): PageGroundTruth {
     return false;
   }
 
-  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
+  function drawnRect(el: Element, ignoreOpacity = false): Rect | null {
     const style = getComputedStyle(el);
     if (style.visibility !== "visible" || style.display === "none") return null;
     const full = rectOf(el);
@@ -331,7 +342,11 @@ function referenceLabelPage(): PageGroundTruth {
     }
     if (opacity < 0.1 || rect.x2 - rect.x1 < MIN_SIZE || rect.y2 - rect.y1 < MIN_SIZE) return null;
     if (area(rect) < area(full) * MIN_VISIBLE) return null;
-
+    return rect;
+  }
+  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
+    const rect = drawnRect(el, ignoreOpacity);
+    if (!rect) return null;
     const steps = [0.1, 0.3, 0.5, 0.7, 0.9];
     let hits = 0;
     for (const fx of steps) {
@@ -351,23 +366,39 @@ function referenceLabelPage(): PageGroundTruth {
     const isInput = el instanceof HTMLInputElement;
     // Typed values can be private, so only button captions are read from `value`.
     const caption = isInput && /^(submit|button|reset)$/.test(el.type) ? el.value : "";
-    const label = isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? el.labels?.[0]?.innerText : "";
+    const captionOf = (label?: HTMLLabelElement) => (label ? label.innerText.trim() || label.getAttribute("aria-label") || label.getAttribute("title") : "");
+    const label = isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? captionOf(el.labels?.[0]) : "";
+    const buttonLabel = el instanceof HTMLButtonElement ? captionOf(el.labels[0]) : "";
     const inner = el instanceof HTMLElement && !(el instanceof HTMLSelectElement) && !isInput ? el.innerText : "";
-    const text = el.getAttribute("aria-label") || labelledBy || caption || label || el.getAttribute("placeholder") || inner || el.getAttribute("title") || el.getAttribute("alt") || "";
+    const text = el.getAttribute("aria-label") || labelledBy || caption || label || el.getAttribute("placeholder") || inner || buttonLabel || el.getAttribute("title") || el.getAttribute("alt") || "";
     return text.replace(/\s+/g, " ").trim().slice(0, 80);
   }
 
-  const isDialog = (el: Element) =>
-    attr(el, "aria-modal") === "true" || isModal(el);
   const isFloating = (el: Element) => {
     for (let node: Element | null = el; node && node !== document.body; node = parentOf(node)) {
       if (getComputedStyle(node).position === "fixed") return true;
     }
     return false;
   };
-  const isSpinner = (el: Element) =>
-    (attr(el, "role") === "progressbar" && !el.hasAttribute("aria-valuenow")) ||
-    (hasClass(el, /^(.*[-_])?(spinner|loader)([-_].*)?$/) && el.textContent!.trim().length < 20);
+  const isLoadingMark = (el: Element): boolean => {
+    const classes = className(el).split(/\s+/);
+    const isMark = (name: string) =>
+      /^(?!(is|has|not?|lazy)[-_]).*[^-_][-_]+loading$/.test(name) && !classes.includes(name.replace(/[-_]+loading$/, ""));
+    const { width, height } = el.getBoundingClientRect();
+    return classes.some(isMark) && !el.matches("a, button, input, select, textarea, img, body, html") &&
+      width <= height * 1.5 && height <= width * 1.5 && ![...el.querySelectorAll("*")].some(isSpinner);
+  };
+  const isSpinner = (el: Element): boolean => {
+    const titles = [...el.querySelectorAll("svg title")].reduce((sum, title) => sum + title.textContent!.length, 0);
+    const length = el.textContent!.trim().length;
+    return (attr(el, "role") === "progressbar" && !el.hasAttribute("aria-valuenow")) ||
+      ((hasClass(el, /^(.*[-_])?(spinner|loader)([-_].*)?$/) || isLoadingMark(el)) && (length < 20 || length - titles < 20));
+  };
+  const isBadge = (el: Element) => {
+    const isPrefixed = (node: Element) => hasClass(node, /^(?!(has|with|no)[-_]).*[-_](badge|chip|tag|pill)$/);
+    const inBadge = (node: Element | null): boolean => node !== null && (isPrefixed(node) || inBadge(parentOf(node)));
+    return hasClass(el, /^(badge|chip|tag|pill)$/) || (isPrefixed(el) && labelText(el) !== "" && !inBadge(parentOf(el)));
+  };
   const isAlert = (el: Element) => /^(alert|status)$/.test(attr(el, "role")) || hasClass(el, /^(.*[-_])?toast$/);
   const isIconOnly = (el: Element) => {
     const letters = ((el as HTMLElement).innerText ?? "").replace(/[^\p{L}\p{N}]/gu, "").length;
@@ -407,7 +438,7 @@ function referenceLabelPage(): PageGroundTruth {
     if (el instanceof HTMLButtonElement || el.tagName === "SUMMARY") return buttonRole(el);
     if (el instanceof HTMLAnchorElement) return el.hasAttribute("href") ? "link" : null;
     if (el.tagName === "ARTICLE" || hasClass(el, /^card$/)) return "card";
-    if (hasClass(el, /^(badge|chip|tag|pill)$/)) return "badge_chip";
+    if (isBadge(el)) return "badge_chip";
     return null;
   }
 
@@ -426,17 +457,83 @@ function referenceLabelPage(): PageGroundTruth {
     return states;
   }
 
-  const openDialogs = all.filter((el) => isDialog(el) && visibleRect(el) !== null);
+  const hitAt = (x: number, y: number): Element | null => {
+    let top = document.elementFromPoint(x, y);
+    while (top?.shadowRoot) {
+      const inner: Element | null = top.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner.getRootNode() !== top.shadowRoot) break;
+      top = inner;
+    }
+    return top;
+  };
+  const isBlocked = (el: Element): boolean | null => {
+    const rect = drawnRect(el);
+    if (!rect) return null;
+    if (isInert(el)) return true;
+    for (let node: Element | null = el; node; node = parentOf(node)) if (attr(node, "aria-hidden") === "true") return true;
+    const top = hitAt((rect.x1 + rect.x2) / 2, (rect.y1 + rect.y2) / 2);
+    if (!top) return null;
+    if (contains(el, top)) return false;
+    if (contains(top, el)) return [document.body, el].every((node) => getComputedStyle(node).pointerEvents === "none") ? true : null;
+    const labels = "labels" in el ? [...((el.labels as NodeListOf<HTMLLabelElement> | null) ?? [])] : [];
+    return !labels.some((label) => contains(label, top));
+  };
+  const visible = all.filter((el) => (isModal(el) || attr(el, "aria-modal") === "true") && visibleRect(el) !== null);
+  const claimed = visible.filter((el) => !isModal(el));
+  const CONTROLS = "a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [role=radio], [role=combobox], [role=textbox]";
+  const outside = all.filter((el) => el.matches(CONTROLS) && !visible.some((dialog) => contains(dialog, el))).map(isBlocked);
+  const blocked = outside.filter((answer) => answer === true).length;
+  const usable = outside.filter((answer) => answer === false).length;
+  const blocking = claimed.filter((el) => {
+    const share = area(visibleRect(el)!) / area(viewport);
+    if (share >= 0.25 && isFloating(el)) return true;
+    if (blocked + usable > 0) return blocked > usable;
+    const { y1, y2 } = visibleRect(el)!;
+    if (share >= 0.02 && y2 - y1 >= 60) return true;
+    for (let node: Element | null = el; node && node !== document.body; node = parentOf(node)) {
+      if (getComputedStyle(node).position === "fixed" && area(clip(rectOf(node), viewport)) >= area(viewport) * 0.9) return true;
+    }
+    return false;
+  });
+  const onTop = blocking.filter((el) => {
+    const { x1, y1, x2, y2 } = visibleRect(el)!;
+    const steps = [0.1, 0.3, 0.5, 0.7, 0.9];
+    return steps.some((fx) => steps.some((fy) => contains(el, hitAt(x1 + (x2 - x1) * fx, y1 + (y2 - y1) * fy))));
+  });
+  const openDialogs = all.filter((el) => visible.includes(el) &&
+    (isModal(el) || (onTop.length || claimed.length < visible.length ? onTop : blocking).includes(el)));
+
+  function switchLabelRect(label: HTMLLabelElement): Rect | null {
+    const whole = visibleRect(label);
+    if (!whole) return null;
+    const style = getComputedStyle(label);
+    const plain = style.backgroundColor === "rgba(0, 0, 0, 0)" && style.backgroundImage === "none" && style.borderStyle === "none" && style.boxShadow === "none" &&
+      ["::before", "::after"].every((pseudo) => /^(none|normal)$/.test(getComputedStyle(label, pseudo).content));
+    if (!plain) return whole;
+    const parts = [label, ...label.querySelectorAll("*")].flatMap((el) => {
+      const box = drawnRect(el);
+      if (!box) return [];
+      if (el !== label && !el.childNodes.length) return [box];
+      return [...el.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE && node.nodeValue!.trim()).flatMap((node) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return [...range.getClientRects()].map((r) => clip({ x1: r.left, y1: r.top, x2: r.right, y2: r.bottom }, box));
+      });
+    }).filter((part) => area(part) > 0);
+    const side = (pickSide: (...values: number[]) => number, key: keyof Rect) => pickSide(...parts.map((part) => part[key]));
+    const tight = { x1: side(Math.min, "x1"), y1: side(Math.min, "y1"), x2: side(Math.max, "x2"), y2: side(Math.max, "y2") };
+    return tight.x2 - tight.x1 >= MIN_SIZE && tight.y2 - tight.y1 >= MIN_SIZE ? tight : whole;
+  }
+
   const found: { rect: Rect; element: DatasetElement }[] = [];
   for (const el of all) {
     const role = roleOf(el);
     if (!role) continue;
-    let rect: Rect | null;
-    if (el instanceof HTMLInputElement && role === "checkbox_toggle") {
-      // Styled checkboxes are often an invisible input over, or beside, a drawn label.
-      rect = visibleRect(el, true) ?? (el.labels?.[0] ? visibleRect(el.labels[0]) : null);
-    } else {
-      rect = visibleRect(el);
+    let rect = visibleRect(el);
+    if (!rect && role === "checkbox_toggle" && (el instanceof HTMLInputElement || el instanceof HTMLButtonElement)) {
+      const label = el.labels?.[0];
+      if (label) rect = el instanceof HTMLButtonElement ? switchLabelRect(label) : visibleRect(label);
+      rect ??= visibleRect(el, true);
     }
     if (!rect) continue;
     // Wrappers such as <li role="tab"><a> describe one control; keep the outer one.

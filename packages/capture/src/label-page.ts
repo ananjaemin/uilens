@@ -93,6 +93,7 @@ export function labelPage(): PageGroundTruth {
   // A modal dialog stays usable inside an inert parent. A popover does not.
   const isInert = inherited(false, (el) => (el.hasAttribute("inert") ? true : isModal(el) ? false : undefined));
   const isFloating = inherited(false, (el) => (el === body ? false : styleOf(el).position === "fixed" ? true : undefined));
+  const isAriaHidden = inherited(false, (el) => (attr(el, "aria-hidden") === "true" ? true : undefined));
 
   const attr = (el: Element, name: string) => el.getAttribute(name)?.trim().toLowerCase() ?? "";
   const hasClass = (classes: string[], pattern: RegExp) => classes.some((name) => pattern.test(name));
@@ -234,9 +235,8 @@ export function labelPage(): PageGroundTruth {
     return around;
   }
 
-  const STEPS = [0.1, 0.3, 0.5, 0.7, 0.9];
-  const POINTS = STEPS.length * STEPS.length;
-  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
+  /** The part of `el` that is on the screen, whatever is drawn over it. Null when that is too little. */
+  function drawnRect(el: Element, ignoreOpacity = false): Rect | null {
     const full = rectOf(el);
     let rect = clip(full, viewport);
     const tooSmall = () =>
@@ -253,7 +253,14 @@ export function labelPage(): PageGroundTruth {
       rect = clip(rect, around.clip);
       if (tooSmall()) return null;
     }
+    return rect;
+  }
 
+  const STEPS = [0.1, 0.3, 0.5, 0.7, 0.9];
+  const POINTS = STEPS.length * STEPS.length;
+  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
+    const rect = drawnRect(el, ignoreOpacity);
+    if (!rect) return null;
     let hits = 0;
     let left = POINTS;
     /** Returns true when the points that are left cannot change the answer. */
@@ -289,22 +296,49 @@ export function labelPage(): PageGroundTruth {
     const isInput = el instanceof HTMLInputElement;
     // Typed values can be private, so only button captions are read from `value`.
     const caption = () => (isInput && /^(submit|button|reset)$/.test(el.type) ? el.value : "");
+    const captionOf = (label?: HTMLLabelElement) =>
+      label ? label.innerText.trim() || label.getAttribute("aria-label") || label.getAttribute("title") : "";
     const label = () =>
-      isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? el.labels?.[0]?.innerText : "";
+      isInput || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement ? captionOf(el.labels?.[0]) : "";
+    // What a button says itself is what people see on it, so its label comes second.
+    const buttonLabel = () => (el instanceof HTMLButtonElement ? captionOf(el.labels[0]) : "");
     const inner = () => (el instanceof HTMLElement && !(el instanceof HTMLSelectElement) && !isInput ? el.innerText : "");
-    const text = el.getAttribute("aria-label") || labelledBy() || caption() || label() || el.getAttribute("placeholder") || inner() || el.getAttribute("title") || el.getAttribute("alt") || "";
+    const text = el.getAttribute("aria-label") || labelledBy() || caption() || label() || el.getAttribute("placeholder") || inner() || buttonLabel() || el.getAttribute("title") || el.getAttribute("alt") || "";
     return text.replace(/\s+/g, " ").trim().slice(0, 80);
   });
 
-  const isDialog = (el: Element) =>
-    attr(el, "aria-modal") === "true" || isModal(el);
   const classesOf = (el: Element): string[] => {
     const value = el.getAttribute("class");
     return value ? value.toLowerCase().split(/\s+/) : [];
   };
-  const isSpinner = (el: Element, role = attr(el, "role"), classes = classesOf(el)) =>
+  /** Whether `el` has hardly any text. The <title> of a drawing is not shown, so it does not count. */
+  const isWordless = (el: Element) => {
+    let length = el.textContent!.trim().length;
+    if (length >= 20) for (const title of el.querySelectorAll("svg title")) length -= title.textContent!.length;
+    return length < 20;
+  };
+  /**
+   * A class such as `cds--loading`. Unlike "spinner", the word is also used for the state of a control
+   * (`ant-btn ant-btn-loading`, `is-loading`) and for the area around an indicator, which are not spinners.
+   */
+  const isLoadingMark = (el: Element, classes: string[]): boolean => {
+    const names = classes.filter((name) => name.endsWith("loading") && /^(?!(is|has|not?|lazy)[-_]).*[^-_][-_]+loading$/.test(name));
+    if (!names.some((name) => !classes.includes(name.replace(/[-_]+loading$/, "")))) return false;
+    if (el.matches("a, button, input, select, textarea, img, body, html")) return false;
+    const { width, height } = el.getBoundingClientRect();
+    return width <= height * 1.5 && height <= width * 1.5 && !hasSpinner(el);
+  };
+  const isSpinner = (el: Element, role = attr(el, "role"), classes = classesOf(el)): boolean =>
     (role === "progressbar" && !el.hasAttribute("aria-valuenow")) ||
-    (hasClass(classes, /^(.*[-_])?(spinner|loader)([-_].*)?$/) && el.textContent!.trim().length < 20);
+    ((hasClass(classes, /^(.*[-_])?(spinner|loader)([-_].*)?$/) || isLoadingMark(el, classes)) && isWordless(el));
+  const PREFIXED_BADGE = /^(?!(has|with|no)[-_]).*[-_](badge|chip|tag|pill)$/;
+  /** `badge`, or a class such as `cds--tag`. Inside another badge, the latter is a part of that one. */
+  const isBadge = (el: Element, classes: string[]) => {
+    if (hasClass(classes, /^(badge|chip|tag|pill)$/)) return true;
+    if (!hasClass(classes, PREFIXED_BADGE) || !labelText(el)) return false;
+    for (let outer = parentOf(el); outer; outer = parentOf(outer)) if (hasClass(classesOf(outer), PREFIXED_BADGE)) return false;
+    return true;
+  };
   const isIconOnly = (el: Element) => {
     const { width, height } = el.getBoundingClientRect();
     if (!(width <= 64 && height <= 64 && width / height < 1.8)) return false;
@@ -347,7 +381,7 @@ export function labelPage(): PageGroundTruth {
     if (el instanceof HTMLButtonElement || el.tagName === "SUMMARY") return "button";
     if (el instanceof HTMLAnchorElement) return el.hasAttribute("href") ? "link" : null;
     if (el.tagName === "ARTICLE" || hasClass(classes, /^card$/)) return "card";
-    if (hasClass(classes, /^(badge|chip|tag|pill)$/)) return "badge_chip";
+    if (isBadge(el, classes)) return "badge_chip";
     return null;
   }
 
@@ -370,8 +404,108 @@ export function labelPage(): PageGroundTruth {
     return false;
   };
 
-  const openDialogs = all.filter((el) => isDialog(el) && visibleRect(el) !== null);
+  /** The top element at a point, also inside shadow roots. */
+  const hitAt = (x: number, y: number): Element | null => {
+    let top = document.elementFromPoint(x, y);
+    while (top?.shadowRoot) {
+      const inner: Element | null = top.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner.getRootNode() !== top.shadowRoot) break;
+      top = inner;
+    }
+    return top;
+  };
+  /** Whether something keeps people from using this control. Null when that cannot be told. */
+  const isBlocked = (el: Element, { x1, y1, x2, y2 }: Rect): boolean | null => {
+    if (isInert(el) || isAriaHidden(el)) return true;
+    const top = hitAt((x1 + x2) / 2, (y1 + y2) / 2);
+    if (!top) return null;
+    if (contains(el, top)) return false;
+    // Libraries also block a page with `pointer-events: none` on <body>. On the control alone it says nothing.
+    if (contains(top, el)) return styleOf(body).pointerEvents === "none" && styleOf(el).pointerEvents === "none" ? true : null;
+    // A styled checkbox can lie below its own label.
+    return !("labels" in el && [...((el.labels as NodeListOf<HTMLLabelElement> | null) ?? [])].some((label) => contains(label, top)));
+  };
+
+  /**
+   * The modals that are open. `aria-modal` alone does not make one: some apps put it on small widgets
+   * that are always there, next to controls that keep working.
+   */
+  function findOpenDialogs(): Element[] {
+    const native: Element[] = [];
+    const claimed: { el: Element; rect: Rect }[] = [];
+    for (const el of all) {
+      const modal = isModal(el);
+      if (!modal && attr(el, "aria-modal") !== "true") continue;
+      const rect = visibleRect(el);
+      if (!rect) continue;
+      if (modal) native.push(el);
+      else claimed.push({ el, rect });
+    }
+    if (!claimed.length) return native;
+
+    const CONTROLS = "a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [role=radio], [role=combobox], [role=textbox]";
+    let blocked = 0;
+    let usable = 0;
+    for (const el of all) {
+      if (!el.matches(CONTROLS) || native.some((dialog) => contains(dialog, el)) || claimed.some((dialog) => contains(dialog.el, el))) continue;
+      const rect = drawnRect(el);
+      const answer = rect && isBlocked(el, rect);
+      if (answer === true) blocked++;
+      if (answer === false) usable++;
+    }
+    const blocking = claimed.filter(({ el, rect }) => {
+      const share = area(rect) / viewportArea;
+      // Too large for a widget, even when the page around it has no backdrop.
+      if (share >= 0.25 && isFloating(el)) return true;
+      if (blocked + usable > 0) return blocked > usable;
+      // Nothing around it to tell from, as in a Storybook. A single row of controls is a widget.
+      if (share >= 0.02 && rect.y2 - rect.y1 >= 60) return true;
+      for (let node: Element | null = el; node && node !== body; node = parentOf(node)) {
+        if (styleOf(node).position === "fixed" && area(clip(rectOf(node), viewport)) >= viewportArea * 0.9) return true;
+      }
+      return false;
+    });
+    // Under another modal everything is blocked, which says nothing about a widget or a modal below it.
+    const onTop = blocking.filter(({ el, rect }) => STEPS.some((fx) => STEPS.some((fy) => {
+      const top = hitAt(rect.x1 + (rect.x2 - rect.x1) * fx, rect.y1 + (rect.y2 - rect.y1) * fy);
+      return top !== null && contains(el, top);
+    })));
+    const open = new Set([...native, ...(native.length || onTop.length ? onTop : blocking).map(({ el }) => el)]);
+    return all.filter((el) => open.has(el));
+  }
+  const openDialogs = findOpenDialogs();
   const inOpenDialog = (el: Element) => openDialogs.some((dialog) => contains(dialog, el));
+
+  /**
+   * Where the label of a hidden switch is drawn. Labels often stretch over the whole row, so this is
+   * the box around what they show, unless the label itself has a look of its own.
+   */
+  function switchLabelRect(label: HTMLLabelElement): Rect | null {
+    const whole = visibleRect(label);
+    if (!whole) return null;
+    const { backgroundColor, backgroundImage, borderStyle, boxShadow } = styleOf(label);
+    const plain = backgroundColor === "rgba(0, 0, 0, 0)" && backgroundImage === "none" && borderStyle === "none" && boxShadow === "none" &&
+      ["::before", "::after"].every((pseudo) => /^(none|normal)$/.test(getComputedStyle(label, pseudo).content));
+    if (!plain) return whole;
+    const parts: Rect[] = [];
+    for (const el of [label, ...label.querySelectorAll("*")]) {
+      const box = drawnRect(el);
+      if (!box) continue;
+      if (el !== label && !el.childNodes.length) parts.push(box);
+      for (const node of el.childNodes) {
+        if (node.nodeType !== Node.TEXT_NODE || !node.nodeValue!.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        for (const r of range.getClientRects()) parts.push(clip({ x1: r.left, y1: r.top, x2: r.right, y2: r.bottom }, box));
+      }
+    }
+    const shown = parts.filter((part) => area(part) > 0);
+    const tight: Rect = {
+      x1: Math.min(...shown.map(({ x1 }) => x1)), y1: Math.min(...shown.map(({ y1 }) => y1)),
+      x2: Math.max(...shown.map(({ x2 }) => x2)), y2: Math.max(...shown.map(({ y2 }) => y2)),
+    };
+    return tight.x2 - tight.x1 >= MIN_SIZE && tight.y2 - tight.y1 >= MIN_SIZE ? tight : whole;
+  }
 
   // The few elements each screen state has to look at, picked out while the roles are read.
   const busy: Element[] = [];
@@ -393,12 +527,12 @@ export function labelPage(): PageGroundTruth {
 
     let role = roleOf(el, ariaRole, classes, spins);
     if (!role) continue;
-    let rect: Rect | null;
-    if (el instanceof HTMLInputElement && role === "checkbox_toggle") {
-      // Styled checkboxes are often an invisible input over, or beside, a drawn label.
-      rect = visibleRect(el, true) ?? (el.labels?.[0] ? visibleRect(el.labels[0]) : null);
-    } else {
-      rect = visibleRect(el);
+    let rect = visibleRect(el);
+    if (!rect && role === "checkbox_toggle" && (el instanceof HTMLInputElement || el instanceof HTMLButtonElement)) {
+      // Styled checkboxes are often an invisible control over, or beside, a drawn label.
+      const label = el.labels?.[0];
+      if (label) rect = el instanceof HTMLButtonElement ? switchLabelRect(label) : visibleRect(label);
+      rect ??= visibleRect(el, true);
     }
     if (!rect) continue;
     if (role === "toast" && !(isFloating(el) && labelText(el))) continue;

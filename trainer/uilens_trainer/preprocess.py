@@ -59,7 +59,11 @@ def preprocess_pil(
     if img.mode != "RGB":
         img = img.convert("RGB")
     spec = compute_dynamic_canvas(img.width, img.height, max_side, stride)
-    resized = img.resize((spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR)
+    # `reducing_gap=2.0` matches sharp/libvips's integer pre-shrink on >=2x downscales (e.g. 3x mobile / 4K)
+    # without changing <=2x resizes.
+    resized = img.resize(
+        (spec.resized_w, spec.resized_h), Image.Resampling.BILINEAR, reducing_gap=2.0
+    )
     canvas = Image.new("RGB", (spec.canvas_w, spec.canvas_h), PAD_COLOR)
     canvas.paste(resized, (0, 0))
     pixels = np.asarray(canvas)

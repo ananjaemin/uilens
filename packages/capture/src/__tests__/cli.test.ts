@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseCli } from "../cli.js";
+import { parseCli, splitWarning } from "../cli.js";
 
 // Parsing must work even when none of the capture backends can load.
 vi.mock("playwright", () => { throw new Error("loaded Playwright during parsing"); });
@@ -67,4 +67,18 @@ describe("parseCli", () => {
     ["record --url http://localhost --storage-state auth.json", /--storage-state only applies to routes/],
     ["nothing", /Expected one command: .*routes, record/],
   ])("rejects %s", (line, message) => expect(() => parse(line)).toThrow(message));
+});
+
+describe("splitWarning", () => {
+  const warn = (name: string, train: number, val: number, test: number) => splitWarning(name, { splits: { train, val, test } });
+
+  it("says nothing when every split has frames", () => expect(warn("generic", 8, 1, 1)).toBeNull());
+
+  it.each([
+    ["generic", 3, 0, 0, /^Warning: no frames in val or test, .*validated.*several pages with routes.*record or createPlaywrightCollector/],
+    ["generic", 9, 1, 0, /^Warning: no frames in test, .*tested/],
+    ["routes", 2, 1, 0, /^Warning: no frames in test, .*more --routes or stories of other components/],
+    ["record", 2, 0, 0, /Visit more screens/],
+    ["webapp", 2, 0, 0, /Raise --count/],
+  ])("explains what %s can do about %i/%i/%i", (name, train, val, test, message) => expect(warn(name, train, val, test)).toMatch(message));
 });

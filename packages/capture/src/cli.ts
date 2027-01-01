@@ -51,7 +51,8 @@ Generic, routes and record options
 Routes options
   --routes <a,b,c>     Paths below --url, or full URLs, separated by commas
   --routes-file <path> The same, one per line. Blank lines and # comments are skipped
-  --storybook <url>    Capture every story in this Storybook
+  --storybook <url>    Capture every story in this Storybook, one of each component first.
+                       All stories of a component share a split
   --storage-state <path>  Sign in with cookies and local storage that Playwright saved with
                        context.storageState({ path })
 
@@ -177,6 +178,20 @@ export function parseCli(args: string[]): { name: string; options: CliOptions & 
   };
 }
 
+/** Null when the dataset has frames to validate and to test with. */
+export function splitWarning(name: string, { splits }: Pick<CaptureSummary, "splits">): string | null {
+  const missing = (["val", "test"] as const).filter((split) => splits[split] === 0);
+  if (!missing.length) return null;
+  const advice = name === "generic"
+    ? "Raise --count if the page has more to show, or capture several pages with routes. For a single-page app, use record or createPlaywrightCollector"
+    : name === "routes"
+      ? "Add more --routes or stories of other components, as all frames of one share a split. For screens behind clicks, use record or createPlaywrightCollector"
+      : name === "record"
+        ? "Visit more screens, as all frames of one share a split"
+        : "Raise --count, or capture more screens";
+  return `Warning: no frames in ${missing.join(" or ")}, so a model trained on this cannot be ${missing.includes("val") ? "validated" : "tested"} properly. ${advice}`;
+}
+
 async function main(): Promise<void> {
   const parsed = parseCli(process.argv.slice(2));
   if (!parsed) return console.log(USAGE);
@@ -192,6 +207,8 @@ async function main(): Promise<void> {
   console.log(`Roles: ${counts(summary.roles)}`);
   console.log(`Element states: ${counts(summary.elementStates)}`);
   console.log(`Screen states: ${counts(summary.screenStates)}`);
+  const warning = splitWarning(name, summary);
+  if (warning) console.error(warning);
 }
 
 // Package managers start the bin through a link. Tests import this file without running it.

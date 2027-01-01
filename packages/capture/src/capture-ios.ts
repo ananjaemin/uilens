@@ -27,6 +27,13 @@ interface Snapshot {
   height: number;
 }
 
+/** Why the picture and the tree do not fit. Only a turned simulator has the sides of one swapped in the other. */
+function shapeError({ width, height }: { width: number; height: number }, scale: { x: number; y: number }): string {
+  const tree = { width: width / scale.x, height: height / scale.y };
+  const turned = width > height || Math.abs((tree.width / tree.height) * (width / height) - 1) < 0.05;
+  return `The screenshot and the accessibility tree have different shapes. ${turned ? "Turn the simulator to portrait" : "Close whatever covers the app and retry"}`;
+}
+
 class Explorer {
   private readonly seen = new Set<string>();
   /** Which group first reached a page. A page linked from two branches stays in one split. */
@@ -49,7 +56,7 @@ class Explorer {
     const tree = await this.device.snapshot();
     if (!tree) return null;
     const screen = parseIosSnapshot(tree, size);
-    if (Math.abs(screen.scale.x / screen.scale.y - 1) > 0.05) throw new Error("The screenshot and the accessibility tree have different shapes. Turn the simulator to portrait");
+    if (Math.abs(screen.scale.x / screen.scale.y - 1) > 0.05) throw new Error(shapeError(size, screen.scale));
     return { screen, activity: screen.title, signature: hash(JSON.stringify([screen.package, screen.title, screen.elements])) };
   }
 
@@ -110,13 +117,16 @@ class Explorer {
 
   private async launch(): Promise<Snapshot> {
     await this.device.openApp(this.bundle);
+    let blocked = false;
     for (let attempt = 0; attempt < 6; attempt++) {
       const shot = await this.snapshot();
+      blocked = shot?.screen.systemAlert ?? blocked;
       if (shot?.screen.package !== this.bundle || !shot.screen.elements.length) continue;
       // Some apps reopen the page they were closed on.
       if (!shot.screen.dialog && shot.screen.controls.some(({ id }) => id === "BackButton") && (await this.device.back())) continue;
       return shot;
     }
+    if (blocked) throw new Error("A system alert is blocking the simulator (dismiss it and retry)");
     const reason = this.device.snapshotError;
     throw new Error(`${this.bundle} did not come to the front. Check that it is installed in the simulator${reason && ` (${reason})`}`);
   }
@@ -128,9 +138,10 @@ class Explorer {
       // Going back pops a page but never closes an alert or sheet. Those only close with their own button.
       const close = now?.screen.dialog ? now.screen.controls.find(({ element }) => element.role === "modal_close" && !element.states.length) : undefined;
       if (now?.screen.dialog && !close) break;
-      if (!(close ? await this.tap(close, now!.screen) : await this.device.back())) break;
+      const moved = close ? await this.tap(close, now!.screen) : await this.device.back();
       now = await this.snapshot();
       if (now && samePage(now, page)) return;
+      if (!moved) break;
       if (now && now.screen.package !== this.bundle) break;
     }
     throw new LostScreen(`Could not return to "${page.screen.title || "the previous page"}"`);

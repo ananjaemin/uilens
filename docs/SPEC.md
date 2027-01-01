@@ -113,7 +113,8 @@ The file comes from Playwright's `context.storageState({ path })` and is checked
 The accessibility tree reports every text field as editable, so these are treated as plain text and get no label:
 
 - nodes with `editable: false`;
-- text views that are not marked editable, or that UIKit has split into paragraphs;
+- text views that are not marked editable, or that UIKit has split into paragraphs (via `TextViewParagraph` or nested `TextView` nodes), or that contain `Link` children;
+- disabled (`enabled: false`) non-focused, non-secure fields inside a list row without a distinct placeholder;
 - text fields and text views that are the value of a row: at most 24 pt high, narrower than 40% of the row, and starting in its right half. A focused or secure field is always an input.
 
 ### Safety of Mobile Exploration
@@ -144,7 +145,7 @@ Both `trainer/` (Python) and `packages/runtime/` (TypeScript) MUST implement the
    - `Math.round` rounds halves up. Python must not use its own `round`, which rounds halves to even.
 2. **Resize & Top-Left Pad**:
    - Convert input image to 8-bit RGB (`3` channels). Use the stored values: ignore the color profile, and drop alpha **before** resizing.
-   - Resize to `(resizedW, resizedH)` using bilinear interpolation. When enlarging, align to pixel centers like PIL.
+   - Resize to `(resizedW, resizedH)` using bilinear interpolation. When enlarging, align to pixel centers like PIL; when shrinking by more than 2×, Python passes `reducing_gap=2.0` to match `sharp`/libvips's integer pre-shrink on high-DPI mobile and 4K screens.
    - Place at `(0, 0)` (top-left) on a `(canvasW, canvasH)` RGB canvas filled with constant gray `(114, 114, 114)`.
 3. **Normalize & Layout**:
    - Convert uint8 `[0..255]` to float32 `[0..1]` (`v / 255.0`).

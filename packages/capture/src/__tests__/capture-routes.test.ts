@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { chromium } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { scrollPage, withBrowser } from "../browser.js";
-import { captureRoutes } from "../capture-routes.js";
+import { captureGeneric } from "../capture-generic.js";
+import { captureRoutes, interleaveStories } from "../capture-routes.js";
 import { groupsOf, readFrames, splitsByGroup, startWebApp, tempDir, type WebApp } from "./web-app.js";
 
 const story = `<!doctype html><meta name="viewport" content="width=device-width"><body><button></button>
@@ -25,6 +26,12 @@ beforeAll(async () => {
     "/book/iframe.html": story,
     "/old/stories.json": JSON.stringify({ v: 3, stories: { "a--b": { id: "a--b" }, "a--page": { id: "a--page", parameters: { docsOnly: true } } } }),
     "/old/iframe.html": story,
+    "/titled/index.json": JSON.stringify({ v: 5, entries: Object.fromEntries([
+      ["components-accordion--a", "Components/Accordion"], ["components-accordion--b", "Components/Accordion"], ["components-accordion--c", "Components/Accordion"],
+      ["components-button--a", "Components/Button"], ["components-button--b", "Components/Button"], ["components-tag--a", "Components/Tag"],
+    ].map(([id, title]) => [id, { id, title, type: "story" }])) }),
+    "/titled/iframe.html": story,
+    "/blank": `<!doctype html><p>Nothing to use here</p>`,
     "/broken/index.json": JSON.stringify({ v: 5, entries: { "x--y": { id: "x--y", type: "story" } } }),
     "/broken/iframe.html": `<body class="sb-show-errordisplay"><button>Error</button>`,
     // Moves on whenever its labels are read. The next address and the label both change each time, so
@@ -53,6 +60,32 @@ describe("captureRoutes targets", () => {
     [{ url: "nope", routes: ["/"] }, /not a valid URL/],
   ])("rejects %j", async (options, message) => {
     await expect(captureRoutes({ out: "unused", ...options })).rejects.toThrow(message);
+  });
+});
+
+describe("interleaveStories", () => {
+  const stories = (sizes: Record<string, number>) =>
+    Object.entries(sizes).flatMap(([group, size]) => Array.from({ length: size }, (_, i) => ({ group, id: `${group}${i}` })));
+  const ids = (sizes: Record<string, number>, count: number) => interleaveStories(stories(sizes), count).map(({ id }) => id);
+
+  it("takes one story of every component before a second one of any", () => {
+    expect(ids({ a: 3, b: 1, c: 2 }, 100)).toEqual(["a0", "b0", "c0", "a1", "c1", "a2"]);
+  });
+
+  it("spreads a count that ends within a round over the whole index", () => {
+    const sizes = { a: 2, b: 2, c: 2, d: 2, e: 2, f: 2 };
+    expect(ids(sizes, 3).slice(0, 3)).toEqual(["a0", "c0", "e0"]);
+    expect(ids(sizes, 8).slice(0, 8)).toEqual(["a0", "b0", "c0", "d0", "e0", "f0", "a1", "d1"]);
+    // The others stay in line, for stories that fail to render.
+    for (const count of [-1, 0, 1, 3, 8, 12, 50]) expect(ids(sizes, count).sort()).toEqual(ids(sizes, 12).sort());
+  });
+
+  it("samples a Storybook the size of Carbon from A to Z", () => {
+    const names = Array.from({ length: 136 }, (_, i) => `c${String(i).padStart(3, "0")}`);
+    const first = interleaveStories(stories(Object.fromEntries(names.map((name, i) => [name, 1 + (i % 7)]))), 24).slice(0, 24).map(({ group }) => group);
+    expect(new Set(first).size).toBe(24);
+    expect(first[0]).toBe("c000");
+    expect(Number(first.at(-1)!.slice(1))).toBeGreaterThan(125);
   });
 });
 
@@ -129,17 +162,53 @@ describe.concurrent("captureRoutes", () => {
     onTestFinished(dir.remove);
     await captureRoutes({ out, storybook: `${app.url}/book/?path=/docs/button--docs`, count: 6, log });
     const frames = await readFrames(out);
-    expect(groupsOf(frames)).toEqual(["button--ghost", "button--primary", "card--plain"]);
+    // Without titles in the index, the component is the start of the ID.
+    expect(groupsOf(frames)).toEqual(["button", "card"]);
     expect(frames).toHaveLength(6);
-    for (const { elements, meta } of frames) expect(elements.map(({ text }) => text)).toEqual([meta!.screenGroup]);
+    expect(frames.slice(0, 3).map(({ elements }) => elements.map(({ text }) => text))).toEqual([["button--primary"], ["card--plain"], ["button--ghost"]]);
+    for (const { elements, meta } of frames) expect(elements[0]!.text.split("--")[0]).toBe(meta!.screenGroup);
     expect([...splitsByGroup(frames).values()].every(({ size }) => size === 1)).toBe(true);
+  });
+
+  it("samples stories across components and keeps each component in one split", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    const shown = (frames: Awaited<ReturnType<typeof readFrames>>) => frames.map(({ elements, meta }) => [elements[0]!.text, meta!.screenGroup]);
+    await captureRoutes({ out, storybook: `${app.url}/titled`, count: 2, log });
+    expect(shown(await readFrames(out))).toEqual([["components-accordion--a", "Components/Accordion"], ["components-button--a", "Components/Button"]]);
+    expect(messages).toEqual(["6 pages found, but only 2 frames requested: 4 pages are left out. Stories are picked evenly from 3 components"]);
+
+    const { splits } = await captureRoutes({ out, overwrite: true, storybook: `${app.url}/titled`, count: 6, log });
+    const frames = await readFrames(out);
+    expect(shown(frames).map(([text]) => text)).toEqual([
+      "components-accordion--a", "components-button--a", "components-tag--a", "components-accordion--b", "components-button--b", "components-accordion--c",
+    ]);
+    expect([...splitsByGroup(frames).values()].every(({ size }) => size === 1)).toBe(true);
+    expect(splits.val * splits.test).toBeGreaterThan(0);
+  });
+
+  it("warns about frames without elements and about pages without a dark theme", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    const empty = expect.stringMatching(/^Warning: 3 of 3 frames have no labelled elements: \/blank\. /);
+    const dark = expect.stringMatching(/^Warning: no dark frames, .*prefers-color-scheme/);
+    await captureRoutes({ out, url: app.url, routes: ["/blank"], log });
+    expect(messages).toEqual([empty, dark]);
+
+    messages.length = 0;
+    await captureGeneric({ out, overwrite: true, url: `${app.url}/blank`, count: 6, seedStart: 0, log });
+    expect(messages).toEqual([expect.stringMatching(/^Warning: 3 of 3 frames have no labelled elements\. /), dark]);
+
+    messages.length = 0;
+    await captureGeneric({ out, overwrite: true, url: `${app.url}/settings`, count: 6, seedStart: 0, log });
+    expect(messages).toEqual([]);
   });
 
   it("falls back to stories.json and combines stories with routes", async ({ expect, onTestFinished }) => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);
     await captureRoutes({ out, url: app.url, routes: ["/settings"], storybook: `${app.url}/old`, count: 2, log });
-    expect(groupsOf(await readFrames(out))).toEqual(["/settings", "a--b"]);
+    expect(groupsOf(await readFrames(out))).toEqual(["/settings", "a"]);
   });
 
   it("explains a missing Storybook and stories that fail to render", async ({ expect, onTestFinished }) => {

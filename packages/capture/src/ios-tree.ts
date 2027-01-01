@@ -65,6 +65,8 @@ export interface IosScreen extends AndroidScreen {
   controls: IosControl[];
   /** Pixels per point. */
   scale: { x: number; y: number };
+  /** A prompt of the system, such as a permission alert, is in front of the app. */
+  systemAlert: boolean;
 }
 
 /** Sizes in points. */
@@ -76,13 +78,20 @@ const MAX_VALUE_HEIGHT = 24;
 const MAX_VALUE_WIDTH = 0.4;
 
 const TOGGLE = /^(switch|checkbox|toggle|togglebutton|radiobutton)$/;
+/** Toggles that are on or off by themselves. A radio button is one value of a list. */
+const SWITCH = /^(switch|checkbox|toggle|togglebutton)$/;
 const TEXT_INPUT = /^(searchfield|textfield|securetextfield|textview|search)$/;
 const SECRET = /^securetextfield$/;
 const BUTTON = /^(button|backbutton|popupbutton|menubutton)$/;
+const TEXT_VIEW = /^textview$/;
 const ROW = /^(cell|menuitem)$/;
+/** UIKit and SwiftUI report the headers and footers of a list as cells too. */
+const SECTION_TEXT = /HeaderFooter|Section(Header|Footer)/;
 const SCROLLER = /^(scrollview|collectionview|collection|table|tableview|webview)$/;
 /** Controls that react to a tap in the middle of the row around them. */
 const ADJUSTABLE = /^(slider|stepper|segmentedcontrol|picker|pickerwheel|datepicker)$/;
+/** Bars and controls whose selected item says nothing about the row or list around them. */
+const OWN_SELECTION = /^(tabbar|tabgroup|segmentedcontrol|picker|pickerwheel|datepicker)$/;
 const MODAL = /^(alert|sheet|actionsheet|dialog)$/;
 const DECORATION = /DimmingOverlay|DimmingView|ScrollIndicator|scroll ?bar|스크롤 ?막대/i;
 const CLOSE = /\b(close|dismiss|cancel)\b|닫기|취소/i;
@@ -95,7 +104,7 @@ const BLOCKED = new RegExp(
     BLOCKED_ENGLISH,
     "\\b(?:" + [
       "cellular", "apple (?:id|account)", "i ?cloud", "touch id", "sign[\\s-]?(?:in|out|up)", "app store", "game cent", "wallet", "family",
-      "find my", "trust", "transfer", "air ?drop", "(?<!i )phone\\b", "internet\\b",
+      "find my", "trust", "transfer", "air ?drop", "(?<!i )phone\\b", "internet\\b", "favorites?", "my info",
     ].join("|") + ")",
     // Data loss and power
     "재설정", "초기화", "지우기", "지움", "삭제", "제거", "포맷", "전원", "종료", "재시동", "재시작", "업데이트", "설치", "개발자", "활성화", "끄기", "켜기", "중단",
@@ -107,7 +116,7 @@ const BLOCKED = new RegExp(
     "언어", "지역", "날짜", "시간대",
     // Accounts, money and anything that reaches another person
     "계정", "로그인", "로그아웃", "가입", "탈퇴", "가족", "지갑", "나의 ?찾기", "긴급", "구조 ?요청", "전화", "통화", "보내기", "전송", "공유", "게시", "제출",
-    "결제", "구입", "구매", "주문", "구독", "기부",
+    "결제", "구입", "구매", "주문", "구독", "기부", "즐겨찾기", "사용자 ?정보",
   ].join("|"),
   "i",
 );
@@ -137,7 +146,20 @@ export function readIosSnapshot(json: unknown): IosSnapshot {
   return data as IosSnapshot;
 }
 
-function scaleOf({ nodes, viewport }: IosSnapshot, size: { width: number; height: number }): { x: number; y: number } {
+/** With a permission alert in front, the snapshot holds only that alert, and `viewport` is the size of the alert. */
+function loneAlert({ nodes }: IosSnapshot): IosNode | undefined {
+  const root = nodes[0];
+  return root && [root.type, root.kind].some((value) => name(value) === "alert") && nodes.every((node) => node === root || node.parentIndex !== undefined) ? root : undefined;
+}
+
+function scaleOf(snapshot: IosSnapshot, size: { width: number; height: number }): { x: number; y: number } {
+  const { nodes, viewport } = snapshot;
+  const alert = loneAlert(snapshot)?.rect;
+  if (alert) {
+    // Alerts are centred, so the space on the left is also there on the right.
+    const scale = size.width / (2 * alert.x + alert.width);
+    return positive(scale) ? { x: scale, y: scale } : { x: 1, y: 1 };
+  }
   const app = nodes.find((node) => name(node.type) === "application" || /UIApplication$/.test(node.subrole ?? "") || /UIApplication$/.test(node.role ?? ""));
   const logical = [viewport, app?.rect].find((rect) => rect && positive(rect.width) && positive(rect.height));
   return logical ? { x: size.width / logical.width, y: size.height / logical.height } : { x: 1, y: 1 };
@@ -158,7 +180,12 @@ interface Item {
   inSecret: boolean;
   /** Outermost modal ancestor, excluding this node. */
   inModal?: Item;
-  hasCheckmark: boolean;
+  /** Outermost switch or checkbox around this node. */
+  inToggle?: Item;
+  /** It is the picked value of a list, or holds the mark that says so. */
+  picked: boolean;
+  /** Holds choices of its own, such as two buttons side by side. Tapping its centre may pick one. */
+  picksInside: boolean;
   children: Item[];
 }
 
@@ -186,7 +213,9 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
       inButton: !!parent && (parent.inButton || BUTTON.test(parent.type)),
       inSecret: !!parent?.inSecret || isSecret({ node, type, kind }),
       inModal: parent?.inModal ?? (parent && isModal(parent) ? parent : undefined),
-      hasCheckmark: false,
+      inToggle: parent?.inToggle ?? (parent && isA(parent, TOGGLE) ? parent : undefined),
+      picked: /^checkmark$/i.test(node.identifier ?? "") || ((node.selected === true || node.checked === true) && !isA({ type, kind }, SWITCH)),
+      picksInside: false,
     };
     parent?.children.push(item);
     byIndex.set(node.index, item);
@@ -195,9 +224,22 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
   // Parents always precede their linked children, even if siblings are interleaved.
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!;
-    if (item.parent && (item.hasCheckmark || /^checkmark$/i.test(item.node.identifier ?? ""))) item.parent.hasCheckmark = true;
+    const picked = item.children.find((child) => child.picked);
+    if (picked && !isA(item, OWN_SELECTION) && !item.children.some((child) => isAlternative(child, picked))) item.picked = true;
+    else item.picksInside = picked !== undefined;
+    item.picksInside ||= item.children.some((child) => child.picksInside);
   }
   return items;
+}
+
+/** Whether two buttons are choices next to each other, unlike a row and the info button at its end. */
+function isAlternative(button: Item, picked: Item): boolean {
+  if (button.picked || !isA(button, BUTTON) || !isA(picked, BUTTON) || picked.node.selected !== true) return false;
+  const [a, b] = [button.box, picked.box];
+  const x = (a[0] + a[2]) / 2;
+  const y = (a[1] + a[3]) / 2;
+  const ratio = width(a) / width(b);
+  return y >= b[1] && y <= b[3] && (x < b[0] || x > b[2]) && ratio > 0.6 && ratio < 1.6;
 }
 
 function descendants(item: Item): Item[] {
@@ -217,6 +259,9 @@ function descendants(item: Item): Item[] {
 /** Agent-device can name the control in either field, for example `type: "Other"` with `kind: "SecureTextField"`. */
 const isA = ({ type, kind }: Pick<Item, "type" | "kind">, pattern: RegExp) => pattern.test(type) || pattern.test(kind);
 const isSecret = (item: Pick<Item, "node" | "type" | "kind">) => item.node.password === true || isA(item, SECRET);
+
+const isRow = (item: Item) => isA(item, ROW) && ![item.node.role, item.node.subrole].some((value) => SECTION_TEXT.test(value ?? ""));
+const isOn = ({ node }: Item) => node.checked === true || /^(on|true|1)$/i.test(str(node.value));
 
 const isCovered = ({ node }: Item) => node.interactionBlocked === "covered";
 const isDecoration = ({ node, type }: Item) =>
@@ -274,19 +319,41 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   const statusBar = barTops.length ? Math.min(...barTops, 62 * scale.y) : (size.height / size.width > 2 ? 44 : 20) * scale.y;
   const inModal = (item: Item) => modal !== null && (!modal.root || item.inModal === modal.root);
 
+  const isLabelled = (item: Item) =>
+    width(item.box) >= MIN_SIZE && height(item.box) >= MIN_SIZE && !isCovered(item) && !isDecoration(item) && !item.inSystem && item.box[3] > statusBar;
+
   /**
-   * Text views and fields that only show text: explanations below a list, and values at the end of a
-   * row, such as "Not Set", that become fields after a tap on Edit. `editable` cannot tell them apart.
+   * Text views and fields that only show text: explanations below a list, and titles and values of
+   * rows that become fields after a tap on Edit. `editable` cannot tell them apart.
    */
   function isReadOnly(item: Item): boolean {
     const { node, box } = item;
     if (node.editable === false) return true;
-    if (isA(item, /^textview$/)) {
+    if (isA(item, TEXT_VIEW)) {
       // UIKit splits a text view into paragraphs only when it cannot be edited.
       if (node.editable !== true || item.children.some((child) => /TextViewParagraph/.test(child.node.role ?? ""))) return true;
     } else if (!isA(item, /^textfield$/)) return false;
-    if (node.focused === true || isSecret(item) || height(box) > MAX_VALUE_HEIGHT * scale.y) return false;
-    return rowValues.has(item);
+    if (node.focused === true || isSecret(item)) return false;
+    // XCTest gives no roles and reports paragraphs as text views too. Links only open in text that cannot be edited.
+    if (isA(item, TEXT_VIEW) && ((item.parent && isA(item.parent, TEXT_VIEW)) || item.children.some((child) => isA(child, /^(textview|link)$/)))) return true;
+    return rowTitles.has(item) || (rowValues.has(item) && height(box) <= MAX_VALUE_HEIGHT * scale.y);
+  }
+
+  /**
+   * iOS lists a switch up to four times: its cell, the switch with the title, the title as a button
+   * and the bare switch. The switch with the title stays. `inside` are the descendants of `item`.
+   */
+  function repeatsSwitch(item: Item, role: WebappRole, inside: Item[]): boolean {
+    const label = str(item.node.label);
+    if (item.inToggle) {
+      const same = role === "checkbox_toggle" || role === "button" || role === "icon_button";
+      return same && isLabelled(item.inToggle) && (!label || label === str(item.inToggle.node.label));
+    }
+    if (role !== "menu_item" && role !== "card") return false;
+    const toggles = inside.filter((child) => isA(child, TOGGLE) && !child.inToggle);
+    const title = str(toggles[0]?.node.label);
+    if (toggles.length !== 1 || !title || !isLabelled(toggles[0]!)) return false;
+    return [item, ...inside].every((part) => part.inToggle || isDecoration(part) || ["", title].includes(str(part.node.label)));
   }
 
   function roleOf(item: Item): WebappRole | null {
@@ -310,48 +377,55 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
       const showsText = item.children.some((child) => child.type === "statictext" && str(child.node.label));
       return squarish && Math.max(w, h) <= MAX_ICON && !showsText ? "icon_button" : "button";
     }
-    if (is(ROW)) return h >= MIN_CARD_HEIGHT && width(box) >= size.width * 0.45 ? "card" : "menu_item";
+    if (isRow(item)) return h >= MIN_CARD_HEIGHT && width(box) >= size.width * 0.45 ? "card" : "menu_item";
     return null;
   }
 
-  const touchy = new CenterIndex(size.height);
+  const inputs = new CenterIndex(size.height);
   const choiceLists = new Set<Item | undefined>();
   for (const item of items) {
-    const { type, kind, node, box } = item;
-    if (area(box) > 0 && [type, kind].some((value) => TOGGLE.test(value) || ADJUSTABLE.test(value) || TEXT_INPUT.test(value))) {
-      touchy.add(box, item.order);
-    }
-    if (ROW.test(type) && (node.selected === true || node.checked === true || item.hasCheckmark)) choiceLists.add(item.parent);
+    if (area(item.box) > 0 && isA(item, TEXT_INPUT)) inputs.add(item.box, item.order);
+    if (item.picked && isRow(item)) choiceLists.add(item.parent);
   }
 
   /** Text inputs small enough, and far enough to the right in a row, to be its value. */
   const rowValues = new Set<Item>();
+  /** Disabled text inputs in a row. Without a border their text looks like any other, unless it is a placeholder. */
+  const rowTitles = new Set<Item>();
   for (const row of items) {
-    if (!isA(row, ROW)) continue;
+    if (!isRow(row)) continue;
     const [x1, y1, x2, y2] = row.box;
-    for (const index of touchy.within(row.box)) {
+    for (const index of inputs.within(row.box)) {
       const item = items[index]!;
-      const { box } = item;
-      if (
-        isA(item, TEXT_INPUT) && box[0] >= x1 && box[1] >= y1 && box[2] <= x2 && box[3] <= y2 &&
-        width(box) < width(row.box) * MAX_VALUE_WIDTH && box[0] > (x1 + x2) / 2
-      ) rowValues.add(item);
+      const { box, node } = item;
+      if (box[0] < x1 || box[1] < y1 || box[2] > x2 || box[3] > y2) continue;
+      if (width(box) < width(row.box) * MAX_VALUE_WIDTH && box[0] > (x1 + x2) / 2) rowValues.add(item);
+      const placeholder = str(node.placeholder);
+      const shown = str(node.value) || placeholder || str(node.label);
+      if (node.enabled === false && shown && shown !== placeholder) rowTitles.add(item);
     }
+  }
+
+  const touchy = new CenterIndex(size.height);
+  for (const item of items) {
+    if (area(item.box) === 0) continue;
+    if (isA(item, TOGGLE) || isA(item, ADJUSTABLE) || (isA(item, TEXT_INPUT) && (item.inSecret || !isReadOnly(item)))) touchy.add(item.box, item.order);
   }
 
   let found: Found[] = [];
   for (const item of items) {
     const { node, box } = item;
-    if (width(box) < MIN_SIZE || height(box) < MIN_SIZE || isCovered(item) || isDecoration(item) || item.inSystem || box[3] <= statusBar) continue;
+    if (!isLabelled(item)) continue;
     const role = roleOf(item);
     if (!role) continue;
 
     const inside = descendants(item);
+    if (repeatsSwitch(item, role, inside)) continue;
     // Also true below a password field: whatever is inside one can repeat what was typed.
     const secret = item.inSecret;
     const readable = inside.filter((child) => !child.inSecret);
-    const isRow = role === "menu_item" || role === "card";
-    const on = role === "checkbox_toggle" && (node.checked === true || /^(on|true|1)$/i.test(str(node.value)));
+    const opens = role === "menu_item" || role === "card";
+    const on = role === "checkbox_toggle" && isOn(item);
     const states: ElementState[] = [];
     if (node.enabled === false) states.push("disabled");
     if (node.selected === true || on) states.push("active_selected");
@@ -362,7 +436,7 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     else if (role === "text_input") lines = [str(node.value) || str(node.placeholder) || str(node.label)];
     else if (str(node.label)) {
       // Rows show their value next to the title. For other controls it is only a state.
-      const value = isRow && readable.length === inside.length ? str(node.value) : "";
+      const value = opens && readable.length === inside.length ? str(node.value) : "";
       lines = [str(node.label), str(node.label).includes(value) ? "" : value];
     } else lines = [...new Set(readable.map((child) => str(child.node.label)))];
     lines = lines.filter(Boolean);
@@ -370,10 +444,10 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     found.push({
       element: { bbox: box, role, states, text: clean(lines.join(" ")) },
       title: clean(lines[0] ?? ""),
-      toggles: role === "checkbox_toggle" || (isRow && touchy.first(box) !== undefined),
+      toggles: role === "checkbox_toggle" || (opens && (item.picksInside || touchy.first(box) !== undefined)),
       id: str(node.identifier),
       labels: secret ? "" : [node, ...readable.map((child) => child.node)].flatMap((part) => [str(part.label), splitWords(str(part.identifier))]).filter(Boolean).join("\n"),
-      choice: isRow && choiceLists.has(item.parent),
+      choice: opens && choiceLists.has(item.parent),
       hittable: node.hittable !== false,
       secret,
       inModal: inModal(item),
@@ -390,15 +464,18 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     .reduce<BBox | null>((best, { box }) => (!best || area(box) > area(best) ? box : best), null);
 
   const system = snapshot.systemSurface as { bundleId?: string } | string | undefined;
+  // `appBundleId` still names the app behind a lone alert.
+  const systemAlert = !!system || loneAlert(snapshot) !== undefined;
   return {
     screen_states: modal ? ["modal_dimmed"] : [],
     elements: controls.map(({ element }) => element),
     controls: controls.map(({ inModal: _, secret: __, ...control }) => control),
-    package: (typeof system === "string" ? system : system && (system.bundleId ?? "system")) || snapshot.appBundleId || "",
+    package: (typeof system === "string" ? system : system && (system.bundleId ?? "system")) || (systemAlert ? "system" : snapshot.appBundleId) || "",
     title: findTitle(items, modal?.root ?? null),
     dialog: modal?.box ?? null,
     scrollArea,
     scale,
+    systemAlert,
   };
 }
 
