@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
+from .preprocess import OUTPUT_STRIDE, compute_dynamic_canvas
+
 Element = dict[str, Any]
 ACCENTS = [(37, 99, 235), (79, 70, 229), (22, 163, 74), (220, 38, 38), (17, 24, 39), (234, 88, 12)]
 MODAL_TITLES = ["Delete item?", "Edit details", "Confirm changes", "Invite people", "Settings"]
@@ -43,6 +45,11 @@ def _covered(el: Element, box: list[int]) -> bool:
     return iw * ih > 0.5 * (x2 - x1) * (y2 - y1)
 
 
+def _inside(box: list[int], outer: list[int]) -> bool:
+    """True when ``box`` is not empty and lies fully within ``outer``."""
+    return outer[0] <= box[0] < box[2] <= outer[2] and outer[1] <= box[1] < box[3] <= outer[3]
+
+
 def _element(box: list[int], role: str, states: list[str] | None = None) -> Element:
     return {"bbox": list(box), "role": role, "states": states or []}
 
@@ -58,12 +65,12 @@ def _is_dark(img: Image.Image) -> bool:
 def add_modal(
     img: Image.Image, elements: list[Element], rng: random.Random
 ) -> tuple[Image.Image, list[Element]]:
-    """Dim the frame and draw a modal. Elements still visible around it become occluded."""
+    """Dim the frame and draw a modal. Elements still visible around it become occluded.
+
+    Returns both inputs unchanged when the frame is too small or narrow for a modal.
+    """
     w, h = img.size
     u = max(w, h) / 1280  # UI scale relative to a 1280 px desktop frame
-    dark = _is_dark(img)
-    img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), rng.uniform(0.35, 0.65))
-
     mw = int(min(w * 0.9, rng.uniform(320, 600) * u))
     mh = int(min(h * 0.8, rng.uniform(180, 420) * u))
     mx = int((w - mw) / 2 + rng.uniform(-0.04, 0.04) * w)
@@ -71,18 +78,31 @@ def add_modal(
     mx, my = min(max(mx, 0), w - mw), min(max(my, 0), h - mh)
     modal = [mx, my, mx + mw, my + mh]
 
+    pad = max(4, int(20 * u))
+    close = max(10, int(rng.uniform(24, 34) * u))
+    cx2, cy1 = mx + mw - pad // 2, my + pad // 2
+    close_box = [cx2 - close, cy1, cx2, cy1 + close]
+    bw = int(min(mw * 0.45, rng.uniform(80, 160) * u))
+    bh = max(12, int(rng.uniform(32, 44) * u))
+    button_box = [mx + mw - pad - bw, my + mh - pad - bh, mx + mw - pad, my + mh - pad]
+    if not (
+        _inside(modal, [0, 0, w, h])
+        and _inside(close_box, modal)
+        and _inside(button_box, [mx + pad, close_box[3], mx + mw, my + mh])
+        and bw >= bh
+    ):
+        return img, elements
+
+    dark = _is_dark(img)
+    img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), rng.uniform(0.35, 0.65))
     surface = (31, 41, 55) if dark else (255, 255, 255)
     ink = (243, 244, 246) if dark else (17, 24, 39)
     muted = (107, 114, 128) if dark else (203, 208, 216)
-    pad = max(4, int(20 * u))
     draw = ImageDraw.Draw(img)
     draw.rounded_rectangle(modal, radius=int(rng.uniform(0, 18) * u), fill=surface)
     title_font = ImageFont.load_default(size=max(8, int(18 * u)))
     draw.text((mx + pad, my + pad), rng.choice(MODAL_TITLES), fill=ink, font=title_font)
 
-    close = max(10, int(rng.uniform(24, 34) * u))
-    cx2, cy1 = mx + mw - pad // 2, my + pad // 2
-    close_box = [cx2 - close, cy1, cx2, cy1 + close]
     if rng.random() < 0.3:
         draw.rounded_rectangle(close_box, radius=close // 4, fill=muted)
     inset, line = close * 0.3, max(1, int(2 * u))
@@ -95,9 +115,6 @@ def add_modal(
     draw.line([x1, y1, x2, y2], fill=ink, width=line)
     draw.line([x1, y2, x2, y1], fill=ink, width=line)
 
-    bw = int(min(mw * 0.45, rng.uniform(80, 160) * u))
-    bh = max(12, int(rng.uniform(32, 44) * u))
-    button_box = [mx + mw - pad - bw, my + mh - pad - bh, mx + mw - pad, my + mh - pad]
     draw.rounded_rectangle(button_box, radius=int(6 * u), fill=rng.choice(ACCENTS))
     draw.text(
         ((button_box[0] + button_box[2]) / 2, (button_box[1] + button_box[3]) / 2),
@@ -126,6 +143,7 @@ def add_modal(
 def add_toast(
     img: Image.Image, elements: list[Element], rng: random.Random
 ) -> tuple[Image.Image, list[Element]]:
+    """Draw a toast. Returns both inputs unchanged when the frame is too small for one."""
     w, h = img.size
     u = max(w, h) / 1280
     tw, th = int(min(w * 0.9, rng.uniform(220, 380) * u)), max(14, int(rng.uniform(40, 64) * u))
@@ -134,6 +152,8 @@ def add_toast(
     y = rng.choice([margin, h - th - margin])
     x, y = min(max(x, 0), w - tw), min(max(y, 0), h - th)
     box = [x, y, x + tw, y + th]
+    if tw < th or not _inside(box, [0, 0, w, h]):
+        return img, elements
     fill = rng.choice([(17, 24, 39), (255, 255, 255), (22, 101, 52), (153, 27, 27)])
     ink = (17, 24, 39) if _luma(fill) > 128 else (255, 255, 255)
     img = img.copy()
@@ -157,9 +177,25 @@ def add_toast(
 
 
 def add_button_spinner(
-    img: Image.Image, elements: list[Element], rng: random.Random
+    img: Image.Image, elements: list[Element], rng: random.Random, max_side: int = 640
 ) -> tuple[Image.Image, list[Element]]:
-    """Turn one idle foreground button into a loading one. No-op when none is large enough."""
+    """Turn one idle foreground button into a loading one. No-op when none is large enough.
+
+    The spinner goes to the left or right end of the button. In the middle, both would share one
+    output cell, and the spinner would replace the button's size and states in the targets.
+    ``max_side`` must be the one the targets are built with, because it sets the cell size.
+    """
+    spec = compute_dynamic_canvas(*img.size, max_side)
+    # One output cell in image pixels. Centers further apart than this differ.
+    cell = max(OUTPUT_STRIDE / spec.scale_x, 1)
+
+    def cell_of(bbox: list[float]) -> tuple[int, int]:  # the same arithmetic as build_targets
+        x1, y1, x2, y2 = bbox
+        return (
+            int((x1 + x2) / 2 * spec.scale_x / OUTPUT_STRIDE),
+            int((y1 + y2) / 2 * spec.scale_y / OUTPUT_STRIDE),
+        )
+
     blocked = {"loading_inline", "occluded_behind_modal", "disabled"}
     candidates = []
     for i, el in enumerate(elements):
@@ -169,6 +205,7 @@ def add_button_spinner(
             and not blocked & set(el["states"])
             and y2 - y1 >= 14
             and x2 - x1 >= 1.8 * (y2 - y1)
+            and (x2 - x1 - (y2 - y1)) / 2 >= cell
         ):
             candidates.append(i)
     if not candidates:
@@ -177,8 +214,10 @@ def add_button_spinner(
     x1, y1, x2, y2 = (int(v) for v in elements[index]["bbox"])
     size = max(8, int((y2 - y1) * rng.uniform(0.4, 0.6)))
     pad = (y2 - y1 - size) // 2
-    sx = x1 + pad if rng.random() < 0.6 else (x1 + x2 - size) // 2
+    sx = x1 + pad if rng.random() < 0.6 else x2 - pad - size
     box = [sx, y1 + pad, sx + size, y1 + pad + size]
+    if cell_of(box) == cell_of(elements[index]["bbox"]):  # rounding of fractional boxes
+        return img, elements
 
     img = img.copy()
     background = img.getpixel((min(x1 + 3, x2 - 1), (y1 + y2) // 2))
@@ -202,8 +241,12 @@ def rare_state_augment(
     p_spinner: float = 0.25,
     p_toast: float = 0.2,
     roles: set[str] | list[str] | None = None,
+    max_side: int = 640,
 ) -> tuple[Image.Image, list[Element], list[str]]:
-    """Synthesize states that small captures rarely contain. Inputs are not mutated."""
+    """Synthesize states that small captures rarely contain. Inputs are not mutated.
+
+    ``max_side`` is the training resolution, see ``add_button_spinner``.
+    """
     states = list(screen_states)
     allowed = {"modal_close", "button", "spinner", "toast"} if roles is None else set(roles)
     if (
@@ -211,11 +254,18 @@ def rare_state_augment(
         and "modal_dimmed" not in states
         and rng.random() < p_modal
     ):
+        had_toast = any(el["role"] == "toast" for el in elements)
+        before = img
         img, elements = add_modal(img, elements, rng)
-        states.append("modal_dimmed")
+        if img is not before:
+            states.append("modal_dimmed")
+        if had_toast and not any(el["role"] == "toast" for el in elements):
+            states = [state for state in states if state != "toast_visible"]
     if {"button", "spinner"} <= allowed and rng.random() < p_spinner:
-        img, elements = add_button_spinner(img, elements, rng)
+        img, elements = add_button_spinner(img, elements, rng, max_side)
     if "toast" in allowed and "toast_visible" not in states and rng.random() < p_toast:
+        before = img
         img, elements = add_toast(img, elements, rng)
-        states.append("toast_visible")
+        if img is not before:
+            states.append("toast_visible")
     return img, elements, states

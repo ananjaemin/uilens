@@ -40,6 +40,17 @@ beforeAll(async () => {
       location.replace("/away?" + (Number(location.search.slice(1)) + 1));
       return { screen_states: [], elements: [{ bbox: [10, 10, 60, 60], role: "button", states: [], text: "Away " + reads++ }] };
     }</script>`,
+    // Two pages of an app without a dark theme, and the same with one: in CSS, or in a script that only
+    // looks while it loads. Both also in a version for phones only.
+    ...Object.fromEntries(["a", "b"].flatMap((name) => Object.entries({
+      light: "",
+      css: `<style>@media (prefers-color-scheme:dark){body{background:#111}}</style>`,
+      script: `<script>if (matchMedia("(prefers-color-scheme:dark)").matches) document.documentElement.style.background = "#111"</script>`,
+      "phone-css": `<style>@media (prefers-color-scheme:dark) and (max-width:500px){body{background:#111}}</style>`,
+      "phone-script": `<script>if (matchMedia("(prefers-color-scheme:dark) and (max-width:500px)").matches) document.documentElement.style.background = "#111"</script>`,
+      // Never looks the same twice, so nothing can be said about its theme.
+      clock: `<p></p><script>let n = 0; document.fonts.ready.then(() => setInterval(() => document.querySelector("p").style.cssText = "height:9px;background:#f00;width:" + (n++ % 300) + "px", 5))</script>`,
+    }).map(([theme, head]) => [`/theme/${theme}/${name}`, `<!doctype html><meta name="viewport" content="width=device-width">${head}<button>Page ${name}</button>`]))),
     "/account": `<!doctype html><button></button><script>document.querySelector("button").textContent = document.cookie + " " + localStorage.getItem("user")</script>`,
   });
 });
@@ -202,6 +213,38 @@ describe.concurrent("captureRoutes", () => {
     messages.length = 0;
     await captureGeneric({ out, overwrite: true, url: `${app.url}/settings`, count: 6, seedStart: 0, log });
     expect(messages).toEqual([]);
+  });
+
+  it.for([["light", true], ["css", false], ["script", false], ["phone-css", false], ["phone-script", false], ["clock", false]] as const)(
+    "tells over several routes whether the %s theme follows the colour scheme", async ([theme, warns], { expect, onTestFinished }) => {
+      const { dir, out, messages, log } = await setUp();
+      onTestFinished(dir.remove);
+      // The second route is captured in dark first at one size, where no light frame exists that it could repeat.
+      await captureRoutes({ out, url: app.url, routes: [`/theme/${theme}/a`, `/theme/${theme}/b`], count: 12, log });
+      expect(messages.filter((message) => message.startsWith("Warning"))).toEqual(warns ? [expect.stringMatching(/^Warning: no dark frames, .*prefers-color-scheme/)] : []);
+      const frames = await readFrames(out);
+      // Checking the theme changes no frame: two of each size per route, or one without a dark theme.
+      if (theme !== "clock") expect(frames).toHaveLength(theme === "light" ? 6 : theme.startsWith("phone") ? 8 : 12);
+    });
+
+  it("loads a page again at most once per size to check its theme, however many routes there are", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    const routes = Array.from({ length: 5 }, (_, i) => `/plain/${i}`);
+    let loads = 0;
+    const server = createServer((request, response) => {
+      if (request.url!.startsWith("/plain/")) loads++;
+      response.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html><button>Page ${request.url}</button>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    onTestFinished(async () => {
+      server.closeAllConnections();
+      server.close();
+      await dir.remove();
+    });
+    await captureRoutes({ out, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, routes, count: 30, log });
+    // Every route is visited once in each of the six variants. Three more loads check the theme.
+    expect(loads).toBe(routes.length * 6 + 3);
+    expect(messages).toEqual([expect.stringMatching(/^Warning: no dark frames, /)]);
   });
 
   it("falls back to stories.json and combines stories with routes", async ({ expect, onTestFinished }) => {

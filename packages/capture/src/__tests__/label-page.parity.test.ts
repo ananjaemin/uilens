@@ -85,6 +85,9 @@ const SCENARIOS: [name: string, html: string, minNodes?: number][] = [
   ["scroll containers", `<div id="s" style="overflow:auto;height:120px;width:300px">${repeat(30, (i) => `<div><button>Row ${i}</button><a href="#">Link</a></div>`)}</div><script>s.scrollTop = 57</script>`],
   ["styled checkboxes", `<style>.x{position:absolute;opacity:0}</style>${repeat(4, (i) => `<p><input class="x" type="checkbox" id="c${i}" ${i ? "checked" : ""}><label for="c${i}">Pick ${i}</label></p>`)}<input type="radio" id="r" style="display:none"><label for="r">Radio</label>`],
   ["spinners and busy buttons", `<button><span class="spinner"></span>Saving</button><button aria-busy="true">Wait</button><div role="progressbar" style="width:40px;height:40px"></div><div class="btn-loader" style="width:30px;height:30px"></div>`],
+  ["turned spinners", `<div class="spinner" style="width:88px;height:88px;transform:rotate(45deg)"></div><div style="zoom:1.5;rotate:20deg;width:200px"><svg class="loader" width="40" height="40" style="scale:.8 .6;transform:rotate(30deg)"><circle class="spinner" cx="20" cy="20" r="12" style="transform:rotate(9deg)"/></svg></div>
+    <div class="spinner" style="display:none;transform:translate(-50%) rotate(45deg)"></div><span class="spinner" style="transform:rotate(45deg)">Wait</span>
+    <div style="transform:scale(2,1);transform-origin:0 0;width:80px"><div class="spinner" style="width:80px;height:80px;transform:rotate(45deg)"></div></div>`],
   ["a full page spinner", `${cards(6)}<div style="position:fixed;inset:0;background:rgba(255,255,255,.7)"><div class="spinner" style="width:40px;height:40px"></div></div>`],
   ["toasts and an empty one", `${cards(6)}<div role="status" style="position:fixed;right:10px;bottom:10px;background:#333;color:#fff;padding:10px">Saved</div><div class="toast" style="position:fixed;left:10px;bottom:10px;width:90px;height:30px"></div><p role="status">Inline</p>`],
   ["an error banner", `<div role="alert" style="background:#fdd;padding:20px">It failed</div>${cards(6)}`],
@@ -324,10 +327,57 @@ function referenceLabelPage(): PageGroundTruth {
     return false;
   }
 
-  function drawnRect(el: Element, ignoreOpacity = false): Rect | null {
+  /**
+   * The box of a spinner as if it were not turned. The client rect of a square at 45 degrees has twice
+   * its area, although the ring in it looks the same at any angle. Turning keeps the centre in place.
+   * Only its own rotation is left out: what is around it scales the ring along the axes of the page.
+   */
+  function unrotatedRect(el: Element): Rect {
+    const rect = rectOf(el);
+    // Without a box there are no pixels to resolve a transform in percent with.
+    if (!area(rect)) return rect;
+    let matrix = new DOMMatrix();
+    /** The same without the rotation of `el` itself. */
+    let upright = new DOMMatrix();
+    for (let node: Element | null = el; node; node = inTopLayer(node) ? null : parentOf(node)) {
+      const { display, transform, rotate, scale } = getComputedStyle(node);
+      // Inline boxes are not transformed, whatever their style says. Shapes in an SVG are.
+      if (display === "contents" || (display === "inline" && node instanceof HTMLElement)) continue;
+      const turn = rotate.split(" ");
+      const axis = turn.length === 1 ? "rotate(" : turn.length === 2 ? `rotate${turn[0]!.toUpperCase()}(` : `rotate3d(${turn.slice(0, 3)},`;
+      const turned = new DOMMatrix(rotate === "none" ? "" : `${axis}${turn.at(-1)})`);
+      const scaled = new DOMMatrix(scale === "none" ? "" : `scale(${scale.split(" ").slice(0, 2)})`);
+      const transformed = new DOMMatrix(transform === "none" ? "" : transform);
+      matrix = turned.multiply(scaled).multiply(transformed).multiply(matrix);
+      if (node === el) upright = scaled.scale(Math.hypot(transformed.a, transformed.b), Math.hypot(transformed.c, transformed.d));
+      else upright = turned.multiply(scaled).multiply(transformed).multiply(upright);
+    }
+    const { a, b, c, d } = matrix;
+    if (Math.abs(b) < 1e-3 && Math.abs(c) < 1e-3) return rect;
+
+    let width: number;
+    let height: number;
+    if (el instanceof HTMLElement) [width, height] = [el.offsetWidth, el.offsetHeight];
+    else {
+      const style = getComputedStyle(el);
+      [width, height] = [parseFloat(style.width), parseFloat(style.height)];
+      // Shapes have no CSS size.
+      if (!(width > 0 && height > 0) && el instanceof SVGGraphicsElement) ({ width, height } = el.getBBox());
+    }
+    if (!(width > 0 && height > 0)) return rect;
+    // How large the turned box should be, against how large it is, adds what the matrix lacks: zoom and the viewBox of an SVG.
+    const turned = Math.abs(a) * width + Math.abs(c) * height + Math.abs(b) * width + Math.abs(d) * height;
+    const unit = (rect.x2 - rect.x1 + rect.y2 - rect.y1) / turned / 2;
+    // The ring is an ellipse, and this is how far one reaches along each axis of the page.
+    const dx = Math.hypot(upright.a * width, upright.c * height) * unit;
+    const dy = Math.hypot(upright.b * width, upright.d * height) * unit;
+    const [x, y] = [(rect.x1 + rect.x2) / 2, (rect.y1 + rect.y2) / 2];
+    return { x1: x - dx, y1: y - dy, x2: x + dx, y2: y + dy };
+  }
+
+  function drawnRect(el: Element, ignoreOpacity = false, full = rectOf(el)): Rect | null {
     const style = getComputedStyle(el);
     if (style.visibility !== "visible" || style.display === "none") return null;
-    const full = rectOf(el);
     let rect = clip(full, viewport);
     let opacity = ignoreOpacity ? 1 : Number(style.opacity);
     let position = style.position;
@@ -344,8 +394,8 @@ function referenceLabelPage(): PageGroundTruth {
     if (area(rect) < area(full) * MIN_VISIBLE) return null;
     return rect;
   }
-  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
-    const rect = drawnRect(el, ignoreOpacity);
+  function visibleRect(el: Element, ignoreOpacity = false, full = rectOf(el)): Rect | null {
+    const rect = drawnRect(el, ignoreOpacity, full);
     if (!rect) return null;
     const steps = [0.1, 0.3, 0.5, 0.7, 0.9];
     let hits = 0;
@@ -529,7 +579,7 @@ function referenceLabelPage(): PageGroundTruth {
   for (const el of all) {
     const role = roleOf(el);
     if (!role) continue;
-    let rect = visibleRect(el);
+    let rect = role === "spinner" ? visibleRect(el, false, unrotatedRect(el)) : visibleRect(el);
     if (!rect && role === "checkbox_toggle" && (el instanceof HTMLInputElement || el instanceof HTMLButtonElement)) {
       const label = el.labels?.[0];
       if (label) rect = el instanceof HTMLButtonElement ? switchLabelRect(label) : visibleRect(label);

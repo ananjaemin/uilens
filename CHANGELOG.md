@@ -51,6 +51,7 @@ All notable changes to uilens are listed here. The format follows
 
 - GitHub Actions CI for the packages, the benchmark helpers and the trainer.
 - A Playwright fixture recipe in `examples/recipes`.
+- A README for each npm package. `pnpm pack` and `pnpm publish` build the package first (`prepack`).
 
 ### Changed
 
@@ -58,7 +59,8 @@ All notable changes to uilens are listed here. The format follows
   `dataset.jsonl` in one step. A run that fails or is interrupted leaves the old dataset as it was.
 - `--resume` scores the starting checkpoint and an existing `best.pt` again on the current `val`
   split. The better one is exported when no later step matches it.
-- Training checks its options, its device and every `train` and `val` image before it starts.
+- Training checks its options, its device and every `train` and `val` image before it starts. This
+  includes `--workers` (0 or more), `--fpn-channels` (1 or more) and `--max-side` (64 or more).
 - MCP tools reject unknown arguments, so a typo can no longer switch off a check silently.
 - `routes --storybook` interleaves stories evenly across components and keeps all stories of a
   component in one split, instead of taking stories in alphabetical order.
@@ -92,7 +94,22 @@ All notable changes to uilens are listed here. The format follows
   `sharp`/libvips on 3× mobile and 4K screenshots (reducing high-DPI Python↔TS parity score drift
   by >5×).
 - A failed ONNX or INT8 export no longer replaces the previous `model.onnx`.
-- `dataset.jsonl` files that start with a UTF-8 byte order mark can be read.
+- `dataset.jsonl` and `lens.json` files that start with a UTF-8 byte order mark can be read.
+- A `lens.json` that is not valid JSON is reported with its path, and one that repeats a role or state
+  is rejected.
+- ONNX Runtime no longer prints harmless warnings on Linux, such as for a GPU without a PCI bus ID.
+  Importing `@uilens/runtime` changes `ort.env.logLevel` from `'warning'`, its default, to `'error'`.
+  Any other level set before the import is kept, and so is any level set after it.
+- The warning about missing dark frames also works for runs with several routes.
+- Turned spinners are labelled at their real size, not with the larger box around the rotated square.
+- An iOS row and the button that fills it are labelled once, and controls that are mostly cut off or
+  blurred behind a navigation bar are left out.
+- Synthetic spinners no longer share an output cell with their button, which replaced the button's
+  size and `loading_inline` state in the training targets. This holds for every `--max-side`.
+- Synthetic modals and toasts are skipped on frames too small or narrow for them, instead of failing
+  or adding invalid boxes, and `toast_visible` is cleared when a modal hides the only toast.
+- Validation uses all `--eval-limit` frames. With 201 frames and a limit of 200, it used 101.
+- Training stops at the first non-finite loss or gradient, before it reaches the weights.
 
 ### Security
 
@@ -154,6 +171,6 @@ First release.
 - `uilens-trainer`: training, ONNX export with a parity check, and evaluation.
 - Clean-room demos, benchmarks and recipes.
 
-[0.2.1]: https://github.com/ananjaemin/uilens/compare/v0.2.0...feat/v0.2.1-upgrades
+[0.2.1]: https://github.com/ananjaemin/uilens/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ananjaemin/uilens/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ananjaemin/uilens/releases/tag/v0.1.0

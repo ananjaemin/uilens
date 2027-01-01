@@ -235,9 +235,56 @@ export function labelPage(): PageGroundTruth {
     return around;
   }
 
+  /**
+   * The box of a spinner as if it were not turned. The client rect of a square at 45 degrees has twice
+   * its area, although the ring in it looks the same at any angle. Turning keeps the centre in place.
+   * Only its own rotation is left out: what is around it scales the ring along the axes of the page.
+   */
+  function unrotatedRect(el: Element): Rect {
+    const rect = rectOf(el);
+    // Without a box there are no pixels to resolve a transform in percent with.
+    if (!area(rect) || isUpright(el)) return rect;
+    let matrix = new DOMMatrix();
+    /** The same without the rotation of `el` itself. */
+    let upright = new DOMMatrix();
+    for (let node: Element | null = el; node; node = inTopLayer(node) ? null : parentOf(node)) {
+      const { display, transform, rotate, scale } = styleOf(node);
+      // Inline boxes are not transformed, whatever their style says. Shapes in an SVG are.
+      if (display === "contents" || (display === "inline" && node instanceof HTMLElement)) continue;
+      const turn = rotate.split(" ");
+      const axis = turn.length === 1 ? "rotate(" : turn.length === 2 ? `rotate${turn[0]!.toUpperCase()}(` : `rotate3d(${turn.slice(0, 3)},`;
+      const turned = new DOMMatrix(rotate === "none" ? "" : `${axis}${turn.at(-1)})`);
+      const scaled = new DOMMatrix(scale === "none" ? "" : `scale(${scale.split(" ").slice(0, 2)})`);
+      const transformed = new DOMMatrix(transform === "none" ? "" : transform);
+      matrix = turned.multiply(scaled).multiply(transformed).multiply(matrix);
+      if (node === el) upright = scaled.scale(Math.hypot(transformed.a, transformed.b), Math.hypot(transformed.c, transformed.d));
+      else upright = turned.multiply(scaled).multiply(transformed).multiply(upright);
+    }
+    const { a, b, c, d } = matrix;
+    if (Math.abs(b) < 1e-3 && Math.abs(c) < 1e-3) return rect;
+
+    let width: number;
+    let height: number;
+    if (el instanceof HTMLElement) [width, height] = [el.offsetWidth, el.offsetHeight];
+    else {
+      const style = styleOf(el);
+      [width, height] = [parseFloat(style.width), parseFloat(style.height)];
+      // Shapes have no CSS size.
+      if (!(width > 0 && height > 0) && el instanceof SVGGraphicsElement) ({ width, height } = el.getBBox());
+    }
+    if (!(width > 0 && height > 0)) return rect;
+    // How large the turned box should be, against how large it is, adds what the matrix lacks: zoom and the viewBox of an SVG.
+    const turned = Math.abs(a) * width + Math.abs(c) * height + Math.abs(b) * width + Math.abs(d) * height;
+    const unit = (rect.x2 - rect.x1 + rect.y2 - rect.y1) / turned / 2;
+    // The ring is an ellipse, and this is how far one reaches along each axis of the page.
+    const dx = Math.hypot(upright.a * width, upright.c * height) * unit;
+    const dy = Math.hypot(upright.b * width, upright.d * height) * unit;
+    const [x, y] = [(rect.x1 + rect.x2) / 2, (rect.y1 + rect.y2) / 2];
+    return { x1: x - dx, y1: y - dy, x2: x + dx, y2: y + dy };
+  }
+
   /** The part of `el` that is on the screen, whatever is drawn over it. Null when that is too little. */
-  function drawnRect(el: Element, ignoreOpacity = false): Rect | null {
-    const full = rectOf(el);
+  function drawnRect(el: Element, ignoreOpacity = false, full = rectOf(el)): Rect | null {
     let rect = clip(full, viewport);
     const tooSmall = () =>
       rect.x2 - rect.x1 < MIN_SIZE || rect.y2 - rect.y1 < MIN_SIZE || area(rect) < area(full) * MIN_VISIBLE;
@@ -258,8 +305,8 @@ export function labelPage(): PageGroundTruth {
 
   const STEPS = [0.1, 0.3, 0.5, 0.7, 0.9];
   const POINTS = STEPS.length * STEPS.length;
-  function visibleRect(el: Element, ignoreOpacity = false): Rect | null {
-    const rect = drawnRect(el, ignoreOpacity);
+  function visibleRect(el: Element, ignoreOpacity = false, full = rectOf(el)): Rect | null {
+    const rect = drawnRect(el, ignoreOpacity, full);
     if (!rect) return null;
     let hits = 0;
     let left = POINTS;
@@ -527,7 +574,7 @@ export function labelPage(): PageGroundTruth {
 
     let role = roleOf(el, ariaRole, classes, spins);
     if (!role) continue;
-    let rect = visibleRect(el);
+    let rect = role === "spinner" ? visibleRect(el, false, unrotatedRect(el)) : visibleRect(el);
     if (!rect && role === "checkbox_toggle" && (el instanceof HTMLInputElement || el instanceof HTMLButtonElement)) {
       // Styled checkboxes are often an invisible control over, or beside, a drawn label.
       const label = el.labels?.[0];

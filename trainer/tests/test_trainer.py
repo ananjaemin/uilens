@@ -43,7 +43,15 @@ from uilens_trainer.preprocess import (
 )
 from uilens_trainer.presets import ELEM_STATES, SCREEN_STATES, WEBAPP_ROLES, build_manifest
 from uilens_trainer.quantize import _stratified_sample, quantize_onnx_model
-from uilens_trainer.train import ValidationBatches, build_parser, lr_at, train, validate
+from uilens_trainer.train import (
+    ValidationBatches,
+    build_parser,
+    check_args,
+    lr_at,
+    optimizer_step,
+    train,
+    validate,
+)
 
 MANIFEST = build_manifest("test", WEBAPP_ROLES)
 
@@ -826,6 +834,152 @@ def test_rare_state_augmentation_only_adds_supported_roles(roles, synthetic, sta
     assert screen == states
 
 
+@pytest.mark.parametrize(("size", "button"), [
+    ((1280, 720), [600, 340, 720, 380]),
+    ((1280, 720), [601, 341, 665, 375]),
+    ((1280, 720), [600.5, 340.25, 690.75, 379.5]),
+    ((375, 812), [100, 400, 171, 433]),
+    ((3840, 2160), [1801, 1000, 1951, 1060]),
+])
+def test_spinner_keeps_its_button_in_the_targets(size, button):
+    img = Image.new("RGB", size, "white")
+    spec = compute_dynamic_canvas(*size)
+
+    def cell_of(el):
+        x1, y1, x2, y2 = el["bbox"]
+        return int((y1 + y2) / 2 * spec.scale_y / 4), int((x1 + x2) / 2 * spec.scale_x / 4)
+
+    sides = set()
+    for seed in range(50):
+        _, out = add_button_spinner(img, [element(button)], random.Random(seed))
+        assert [el["role"] for el in out] == ["button", "spinner"]
+        targets = build_targets(out, [], spec, WEBAPP_ROLES)
+        assert targets["mask"].sum() == 2
+        for el, loading in zip(out, (1, 0), strict=True):
+            gy, gx = cell_of(el)
+            x1, y1, x2, y2 = el["bbox"]
+            expected = [(x2 - x1) * spec.scale_x / 4, (y2 - y1) * spec.scale_y / 4]
+            assert targets["wh"][:, gy, gx].tolist() == pytest.approx(expected)
+            assert targets["hm"][WEBAPP_ROLES.index(el["role"]), gy, gx] == 1
+            assert targets["elem_state"][ELEM_STATES.index("loading_inline"), gy, gx] == loading
+        inner = out[1]["bbox"]
+        assert button[0] - 1 <= inner[0] and inner[2] <= button[2]
+        assert button[1] - 1 <= inner[1] and inner[3] <= button[3]
+        sides.add(cell_of(out[1])[1] < cell_of(out[0])[1])
+    assert sides == {True, False}
+
+
+def test_spinner_skips_buttons_too_narrow_for_two_centers():
+    img = Image.new("RGB", (1280, 720), "white")
+    narrow = [element([100, 100, 126, 114])]  # centers would be 6 px apart, one cell is 8 px
+    for seed in range(50):
+        out_img, out = add_button_spinner(img, narrow, random.Random(seed))
+        assert out_img is img and out is narrow
+
+
+@pytest.mark.parametrize("max_side", [64, 320, 416, 640, 1280])
+def test_spinner_never_shares_a_cell_with_its_button(max_side):
+    img = Image.new("RGB", (1280, 720), "white")
+    spec = compute_dynamic_canvas(*img.size, max_side)
+    buttons = [[100, 100, 136, 120]]  # with seed 1, it shared a cell with its spinner at 320
+    rng = random.Random(0)
+    for _ in range(200):
+        x, y, h = rng.uniform(0, 600), rng.uniform(0, 600), rng.uniform(14, 100)
+        buttons.append([x, y, x + h * rng.uniform(1.8, 6), y + h])
+    added = 0
+    for button in buttons:
+        for seed in range(5):
+            _, out = add_button_spinner(img, [element(button)], random.Random(seed), max_side)
+            targets = build_targets(out, [], spec, WEBAPP_ROLES)
+            assert targets["mask"].sum() == len(out)
+            loading = targets["elem_state"][ELEM_STATES.index("loading_inline")]
+            assert loading.sum() == len(out) - 1
+            added += len(out) - 1
+    assert added
+
+
+@pytest.mark.parametrize(("max_side", "spinners"), [(320, 0), (640, 1)])
+def test_dataset_places_spinners_for_its_own_max_side(tmp_path, monkeypatch, max_side, spinners):
+    (tmp_path / "images").mkdir()
+    Image.new("RGB", (1280, 720), "white").save(tmp_path / "images/a.png")
+    record = {"id": "a", "split": "train", "image": "images/a.png", "width": 1280, "height": 720,
+              "elements": [element([100, 100, 136, 120])]}
+    (tmp_path / "dataset.jsonl").write_text(json.dumps(record) + "\n")
+    monkeypatch.setattr(dataset_module, "rare_state_augment", partial(
+        rare_state_augment, p_modal=0.0, p_spinner=1.0, p_toast=0.0
+    ))
+    data = UiLensDataset(tmp_path, "train", WEBAPP_ROLES, max_side, augment=True, rare_aug=True)
+    for _ in range(10):
+        sample = data[0]
+        assert sample["mask"].sum() == 1 + spinners
+        assert (sample["hm"][WEBAPP_ROLES.index("spinner")] == 1).sum() == spinners
+        assert sample["elem_state"][ELEM_STATES.index("loading_inline")].sum() == spinners
+
+
+@pytest.mark.parametrize(("size", "modal", "toast"), [
+    ((16, 16), False, False),
+    ((32, 1280), False, False),
+    ((1280, 32), False, False),
+    ((375, 812), True, True),
+])
+def test_overlays_on_extreme_sizes(size, modal, toast):
+    w, h = size
+    img = Image.new("RGB", size, "white")
+    elements = [element([1, 1, w - 1, h - 1], "card")]
+
+    def assert_valid(found):
+        for el in found:
+            x1, y1, x2, y2 = el["bbox"]
+            assert 0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h, el
+
+    for seed in range(100):
+        for add, drawn in ((add_modal, modal), (add_toast, toast)):
+            out_img, out = add(img, elements, random.Random(seed))
+            assert_valid(out)
+            assert (out_img is not img) == (out is not elements) == drawn
+            if add is add_modal and drawn:
+                close, button = (el["bbox"] for el in out[-2:])
+                assert close[3] <= button[1]
+        _, out, states = rare_state_augment(
+            img, elements, [], random.Random(seed), p_modal=1.0, p_spinner=1.0, p_toast=1.0
+        )
+        assert_valid(out)
+        assert ("modal_dimmed" in states, "toast_visible" in states) == (modal, toast)
+
+
+def test_overlays_stay_valid_on_any_size():
+    rng = random.Random(0)
+    drawn = 0
+    for _ in range(400):
+        w, h = (int(2 ** rng.uniform(0, 10.5)) for _ in range(2))
+        _, out, states = rare_state_augment(
+            Image.new("RGB", (w, h)), [], [], rng, p_modal=1.0, p_spinner=1.0, p_toast=1.0
+        )
+        for el in out:
+            x1, y1, x2, y2 = el["bbox"]
+            assert 0 <= x1 < x2 <= w and 0 <= y1 < y2 <= h, (w, h, el)
+        drawn += len(states)
+    assert drawn > 50
+
+
+@pytest.mark.parametrize(("toasts", "kept"), [
+    ([[600, 340, 680, 380]], False),  # behind the modal
+    ([[600, 340, 680, 380], [10, 10, 200, 50]], True),  # one is still visible
+    ([], True),  # labelled without an element, so the modal says nothing about it
+])
+def test_modal_over_the_only_toast_clears_toast_visible(toasts, kept):
+    img = Image.new("RGB", (1280, 720), "white")
+    elements, screen = [element(box, "toast") for box in toasts], ["toast_visible"]
+    for seed in range(20):
+        _, out, states = rare_state_augment(
+            img, elements, screen, random.Random(seed), p_modal=1.0, p_spinner=0.0, p_toast=0.0
+        )
+        assert ("toast_visible" in states) == kept
+        assert "modal_dimmed" in states
+        assert any(el["role"] == "toast" for el in out) == (kept and bool(toasts))
+    assert screen == ["toast_visible"], "inputs must not be mutated"
+
+
 # --- data loading and training -----------------------------------------------------------------
 
 
@@ -858,7 +1012,8 @@ class PooledPixels(torch.nn.Module):
 
 def one_by_one(model, data, limit):
     acc = MetricAccumulator(MANIFEST)
-    for rec in data.records[:: max(1, math.ceil(len(data) / limit))]:
+    for i in np.linspace(0, len(data) - 1, min(len(data), limit), dtype=int):
+        rec = data.records[i]
         tensor, spec = preprocess_pil(load_image(data.root, rec), data.max_side)
         with torch.no_grad():
             out = activate(model(torch.from_numpy(tensor)))
@@ -885,10 +1040,37 @@ def test_batched_validation_equals_single_frames(tmp_path, limit):
         results.append(validate(model, data, MANIFEST, torch.device("cpu"), limit, batches))
     assert all(result == expected for result in results)
     assert model.training
-    assert expected["images"] == len(range(0, 20, math.ceil(20 / limit)))
+    assert expected["images"] == min(20, limit)
     assert sum(slot["tp"] + slot["fp"] for slot in expected["roles"].values()) > 0
     if limit == 200:
         assert [len(b) for b in batches.records] == [8, 8, 3, 1]
+
+
+class SizesOnly:
+    """The parts of a dataset that choosing validation frames needs, without any images."""
+
+    def __init__(self, count):
+        self.records = [{"id": i} for i in range(count)]
+
+    def __len__(self):
+        return len(self.records)
+
+    def canvas_size(self, index):
+        return [(640, 384), (320, 640)][index % 2]
+
+
+@pytest.mark.parametrize(("count", "limit"), [
+    (201, 200), (399, 200), (400, 200), (200, 200), (5, 200), (1000, 7), (9, 1), (1, 1),
+])
+def test_validation_uses_the_whole_limit(count, limit):
+    batches = ValidationBatches(SizesOnly(count), limit)
+    ids = sorted(rec["id"] for batch in batches.records for rec in batch)
+    assert len(ids) == len(set(ids)) == min(count, limit)
+    assert ids[0] == 0
+    if limit > 1:
+        assert ids[-1] == count - 1
+        gaps = {b - a for a, b in zip(ids, ids[1:])}
+        assert not gaps or max(gaps) - min(gaps) <= 1, "evenly spaced"
 
 
 def test_batched_forward_matches_single_frames(net):
@@ -1162,6 +1344,69 @@ def test_preflight_rejects_non_positive_numbers(tmp_path, capsys, option):
     assert error.value.code == 2
     assert f"{option[0]} must be positive" in capsys.readouterr().err
     assert not out.exists()
+
+
+@pytest.mark.parametrize(("option", "message"), [
+    (("--workers", "-1"), "--workers must be a whole number"),
+    (("--fpn-channels", "0"), "--fpn-channels must be positive"),
+    (("--max-side", "32"), "--max-side must be at least 64"),
+    (("--max-side", "63"), "--max-side must be at least 64"),
+])
+def test_check_args_rejects_unusable_sizes(option, message):
+    base = ["--dataset", "missing", "--out", "lens", "--device", "cpu"]
+    check_args(build_parser().parse_args([*base, "--workers", "0", "--max-side", "64"]))
+    with pytest.raises(ValueError, match=message):
+        check_args(build_parser().parse_args([*base, *option]))
+
+
+def test_smallest_max_side_trains_with_one_image_per_batch(tmp_path):
+    root = write_dataset(tmp_path / "data", {"train": 1, "val": 1})
+    small_run(root, tmp_path / "lens", "--steps", 1, "--batch-size", 1, "--max-side", 64)
+    assert (tmp_path / "lens/model.onnx").exists()
+
+
+@pytest.mark.parametrize("key", ["workers", "fpn_channels"])
+def test_check_args_rejects_fractions(key):
+    args = build_parser().parse_args(["--dataset", "missing", "--out", "lens", "--device", "cpu"])
+    setattr(args, key, 1.5)
+    with pytest.raises(ValueError, match="must be a whole number"):
+        check_args(args)
+
+
+@pytest.mark.parametrize("problem", ["gradient", "nan loss", "inf loss"])
+def test_non_finite_step_leaves_the_weights_alone(problem):
+    layer = torch.nn.Linear(2, 1)
+    optimizer = torch.optim.AdamW(layer.parameters(), lr=0.1)
+    optimizer_step(layer, optimizer, layer(torch.ones(1, 2)).sum(), 1)
+    weights = copy.deepcopy(layer.state_dict())
+    moments = copy.deepcopy(optimizer.state_dict()["state"])
+
+    total = layer(torch.ones(1, 2)).sum()
+    if problem == "gradient":
+        loss = (total * 0).abs().sqrt()  # 0, but the slope of sqrt at 0 is infinite
+        assert loss.item() == 0
+    else:
+        loss = total + (math.nan if problem == "nan loss" else math.inf)
+    with pytest.raises(RuntimeError, match="non-finite loss or gradient at step 2"):
+        optimizer_step(layer, optimizer, loss, 2)
+    for name, value in layer.state_dict().items():
+        assert torch.equal(value, weights[name]), name
+    for index, state in optimizer.state_dict()["state"].items():
+        assert all(torch.equal(value, moments[index][name]) for name, value in state.items())
+
+
+def test_training_stops_at_the_first_non_finite_step(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+
+    class BrokenLoss(UiLensLoss):
+        def forward(self, out, target):
+            losses = super().forward(out, target)
+            return {**losses, "total": losses["total"] * math.nan}
+
+    monkeypatch.setattr(train_module, "UiLensLoss", BrokenLoss)
+    with pytest.raises(RuntimeError, match="non-finite loss or gradient at step 1 "):
+        small_run(root, tmp_path / "lens", "--steps", 3)
+    assert not list((tmp_path / "lens").iterdir())
 
 
 @pytest.mark.parametrize(("device", "module"), [

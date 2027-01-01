@@ -15,7 +15,16 @@ const DEFAULTS = {
 
 export async function readManifest(lensDir: string): Promise<LensManifest> {
   const file = path.join(lensDir, 'lens.json');
-  return parseManifest(JSON.parse(await readFile(file, 'utf8')), file);
+  const text = await readFile(file, 'utf8');
+  let json: unknown;
+  try {
+    // Some Windows editors save a byte order mark, which JSON.parse rejects.
+    json = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch (error) {
+    const { message } = error as Error;
+    throw new Error(`Invalid lens manifest ${file}: not valid JSON (${message})`, { cause: error });
+  }
+  return parseManifest(json, file);
 }
 
 /** Checks the fields the runtime relies on and fills in the documented defaults. */
@@ -35,7 +44,13 @@ export function parseManifest(json: unknown, source = 'lens.json'): LensManifest
   for (const key of ['roles', 'elemStates', 'screenStates'] as const) {
     const names: unknown = manifest[key];
     if (!Array.isArray(names) || !names.every((name) => typeof name === 'string')) {
-      fail(`"${key}" must be an array of strings`);
+      return fail(`"${key}" must be an array of strings`);
+    }
+    // Results are keyed by name, so two channels with one name could not be told apart.
+    const seen = new Set<string>();
+    for (const name of names) {
+      if (seen.has(name)) fail(`"${key}" must be unique, got ${JSON.stringify(name)} twice`);
+      seen.add(name);
     }
   }
   if (manifest.roles.length === 0) fail('"roles" must not be empty');

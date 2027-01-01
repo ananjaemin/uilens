@@ -43,12 +43,20 @@ def pick_device(name: str) -> torch.device:
 
 def check_args(args: argparse.Namespace) -> None:
     """Reject settings that would only fail, or be silently replaced, once training is running."""
-    for key in ("steps", "batch_size", "lr", "eval_every", "eval_limit", "max_side"):
+    positive = ("steps", "batch_size", "lr", "eval_every", "eval_limit", "max_side", "fpn_channels")
+    for key in positive:
         value = getattr(args, key)
         if key == "eval_every" and value is None:
             continue  # derived from --steps
         if not (math.isfinite(value) and value > 0):
             raise ValueError(f"--{key.replace('_', '-')} must be positive, got {value}")
+    for key in ("workers", "fpn_channels"):
+        value = getattr(args, key)
+        if not isinstance(value, int) or value < 0:
+            raise ValueError(f"--{key.replace('_', '-')} must be a whole number, got {value}")
+    # At 32, the stride-32 features are 1x1, and BatchNorm cannot train on one value per channel.
+    if args.max_side < 64:
+        raise ValueError(f"--max-side must be at least 64, got {args.max_side}")
     available = {"cuda": torch.cuda.is_available, "mps": torch.backends.mps.is_available}
     if args.device in available and not available[args.device]():
         raise ValueError(
@@ -79,9 +87,10 @@ class ValidationBatches:
         self.cache_bytes = cache_bytes
         self.cached_bytes = 0
         self._cache: dict[int, tuple[np.ndarray, list[CanvasSpec]]] = {}
-        stride = max(1, math.ceil(len(dataset) / limit))  # spread the subset over the whole split
+        count = min(len(dataset), limit)
         buckets: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
-        for i in range(0, len(dataset), stride):
+        for n in range(count):  # evenly spaced from the first to the last frame
+            i = n * (len(dataset) - 1) // max(1, count - 1)
             buckets[dataset.canvas_size(i)].append(dataset.records[i])
         self.records = [
             bucket[i : i + VAL_BATCH_SIZE]
@@ -137,6 +146,22 @@ def write_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
 def selection_score(metrics: dict[str, Any]) -> float:
     """Controls dominate. Screen states break near ties."""
     return metrics["control_f1"] + 0.25 * (metrics["screen_state_f1"] or 0.0)
+
+
+def optimizer_step(
+    net: torch.nn.Module, optimizer: torch.optim.Optimizer, loss: torch.Tensor, step: int
+) -> None:
+    """Backpropagate ``loss`` and update ``net``, or raise before a non-finite value reaches it."""
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
+    # Both in one check, because reading a value back from the GPU makes the CPU wait for it.
+    if not torch.isfinite(loss.detach() + norm):
+        raise RuntimeError(
+            f"non-finite loss or gradient at step {step} (loss {loss.item()}, gradient norm "
+            f"{norm.item()}). The weights were not updated. Try a lower --lr"
+        )
+    optimizer.step()
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
@@ -269,18 +294,13 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             group["lr"] = lr_at(step - schedule_start - 1, args.steps - schedule_start, args.lr)
         batch = {k: v.to(device) for k, v in batch.items()}
         losses = criterion(net(batch["image"]), batch)
-        optimizer.zero_grad(set_to_none=True)
-        losses["total"].backward()
-        torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
-        optimizer.step()
+        optimizer_step(net, optimizer, losses["total"], step)
         for k, v in losses.items():
             running[k] = running.get(k, 0) + v.detach()
         since += 1
 
         if step % eval_every == 0 or step == args.steps:
             means = {k: float(v) / since for k, v in running.items()}
-            if not math.isfinite(means["total"]):
-                raise RuntimeError(f"non-finite loss by step {step}: {means}")
             running, since = {}, 0
             metrics = validate(
                 net, val_set, manifest, device, args.eval_limit, val_batches

@@ -1,14 +1,14 @@
 # uilens — Architecture & Contract Specification (v0.2.1)
 
 > **Stop paying a 100B+ VLM to stare at screenshots of your own app.**
-> Compile your application's UI into a ~5 MB local CPU-first ONNX perception lens (~30 ms/frame, ~80 tokens/screen).
+> Compile your application's UI into a 6.46 MB (FP32) or 2.24 MB (INT8) local CPU-first ONNX perception lens (~30 ms/frame, ~80 tokens/screen).
 
 ## 1. Thesis & Inspiration
 
 `uilens` is an Apache-2.0 clean-room toolkit that applies **App-Specialized Micro-Perception ("Intentional Overfitting for QA")** to automated UI and canvas testing:
 
 - **Inspiration & Credits**: Strongly inspired by [`minpeter/aether`](https://huggingface.co/minpeter/aether) (AetherUI v6, Apache-2.0), which proved that pure Apache-2.0 CPU-first dynamic aspect-ratio ONNX detectors can outperform heavy GPU-bound pipelines for GUI perception.
-- **Complementary Layer**: AetherUI solves the *universal* cross-OS zero-shot problem. `uilens` builds on that insight for teams running continuous QA against *their own app*: compile your app's exact UI roles, element states (disabled, active, inline-loading, behind-modal occlusion), global screen states (dimmed modal, toast, loading, error banner, embedded canvas), and DOM-less canvas regions into a tiny ~5 MB ONNX lens.
+- **Complementary Layer**: AetherUI solves the *universal* cross-OS zero-shot problem. `uilens` builds on that insight for teams running continuous QA against *their own app*: compile your app's exact UI roles, element states (disabled, active, inline-loading, behind-modal occlusion), global screen states (dimmed modal, toast, loading, error banner, embedded canvas), and DOM-less canvas regions into a tiny ONNX lens (6.46 MB in FP32, 2.24 MB in INT8).
 - **Cognitive Tiering**:
   1. **Micro-Eye (`uilens` ONNX, ~30 ms CPU, 0 LLM tokens)**: Detects foreground elements, states, and global screen flags. Automatically routes `embedded_canvas` frames to a specialized sub-lens.
   2. **Deterministic Hands (Code/Playwright/Rule runner, 0 LLM tokens)**: Handles repetitive and real-time canvas/UI interactions.

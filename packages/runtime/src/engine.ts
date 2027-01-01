@@ -21,6 +21,11 @@ import type {
   SubLensRule,
 } from './types.js';
 
+// ONNX Runtime reads this once, when the process creates its first session, and then warns on stderr
+// about harmless things, such as a GPU without a PCI bus ID on Linux. 'warning' is its default. Set
+// on import, not on load, so that any level an application sets afterwards wins, even 'warning'.
+if (ort.env.logLevel === 'warning') ort.env.logLevel = 'error';
+
 /** How many observations `skipIdentical` remembers. */
 const MAX_RECENT = 4;
 const DEFAULT_MAX_RECENT_BYTES = 32 * 1024 * 1024;

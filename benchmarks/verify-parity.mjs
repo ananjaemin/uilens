@@ -4,21 +4,32 @@
  * numerical and detection parity verification against parity_fixture.json.
  *
  * Usage: node benchmarks/verify-parity.mjs [lensDir]
- * Prints the measurements, then exits 1 with every criterion that failed.
+ * Prints the tolerance profile and the measurements, then exits 1 with every criterion that failed.
  */
 
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { UiLensEngine, preprocessImage } from "../packages/runtime/dist/index.js";
+import { UiLensEngine, preprocessImage, readManifest } from "../packages/runtime/dist/index.js";
 
 const MAX_TENSOR_MEAN_DIFF = 0.01;
-const MAX_SCREEN_SCORE_DIFF = 0.02;
-const MAX_MATCHED_SCORE_DIFF = 0.02;
 const MAX_CENTER_PX = 4;
 const MIN_RECALL = 0.95;
 
+/**
+ * Largest score differences, by model format. INT8 activations move in coarse steps, so the small
+ * pixel differences between PIL and libvips can shift a score far more than in FP32. Only the scores,
+ * and so which extra detections count as near the threshold, get this slack: preprocessing, positions,
+ * recall and screen states are held to the same limits.
+ */
+const FP32_TOLERANCE = { profile: "FP32", maxScreenScoreDiff: 0.02, maxMatchedScoreDiff: 0.02 };
+const INT8_TOLERANCE = { profile: "INT8", maxScreenScoreDiff: 0.15, maxMatchedScoreDiff: 0.15 };
+
 const lensDir = resolve(process.argv[2] || "runs/webapp-lens");
-const manifest = JSON.parse(readFileSync(resolve(lensDir, "lens.json"), "utf8"));
+const manifest = await readManifest(lensDir);
+// Other formats, such as "fp32", are held to the strict limits.
+const quantMode = typeof manifest.quantization === "string" ? manifest.quantization : manifest.quantization?.mode;
+const isInt8 = typeof quantMode === "string" && /int8/i.test(quantMode);
+const tolerance = isInt8 ? INT8_TOLERANCE : FP32_TOLERANCE;
 const fixturePath = resolve(lensDir, "parity_fixture.json");
 const fixture = JSON.parse(readFileSync(fixturePath, "utf8"));
 const imagePath = resolve(dirname(fixturePath), fixture.image);
@@ -94,7 +105,7 @@ for (const pyDet of fixture.detections) {
 
 // A detection only one side reports is tolerated just when its score is so close to the threshold
 // that the allowed score difference explains it.
-const nearThreshold = ({ score }) => score - fixture.threshold < MAX_MATCHED_SCORE_DIFF;
+const nearThreshold = ({ score }) => score - fixture.threshold < tolerance.maxMatchedScoreDiff;
 const tsUnmatched = obs.elements.filter((_, idx) => !usedTs.has(idx));
 const pyUnmatchedCount = pyCount - matched;
 const tsUnexplained = tsUnmatched.filter((det) => !nearThreshold(det));
@@ -104,6 +115,7 @@ const tsStates = [...obs.activeScreenStates].sort();
 const screenStatesMatch = pyStates.join() === tsStates.join();
 
 const summary = {
+  tolerance,
   image: imagePath,
   canvasSpecMatch: specMismatches.length === 0,
   maxTensorChannelMeanDiff: Number(maxMeanDiff.toFixed(6)),
@@ -131,17 +143,17 @@ console.log(JSON.stringify(summary, null, 2));
 const failures = [
   [specMismatches.length === 0, `CanvasSpec mismatch: ${specMismatches.join("; ")}`],
   [maxMeanDiff <= MAX_TENSOR_MEAN_DIFF, `Tensor mean diff too high: ${maxMeanDiff}`],
-  [maxScreenDiff <= MAX_SCREEN_SCORE_DIFF, `Screen score diff too high: ${maxScreenDiff}`],
+  [maxScreenDiff <= tolerance.maxScreenScoreDiff, `Screen score diff too high: ${maxScreenDiff}`],
   [screenStatesMatch, `Active screen states differ: TS=[${tsStates}] vs Py=[${pyStates}]`],
   [pyCount === 0 || matched / pyCount >= MIN_RECALL, `Matched ratio too low: ${matched}/${pyCount}`],
   [tsUnexplained.length === 0, `${tsUnexplained.length} extra TS detections: ${tsUnexplained.map(({ role, score }) => `${role} ${score.toFixed(3)}`).join(", ")}`],
   [Math.abs(tsCount - pyCount) <= Math.floor(pyCount * (1 - MIN_RECALL)), `Detection counts too far apart: TS=${tsCount} vs Py=${pyCount}`],
   [obs.suppressedOccluded === fixture.suppressed.length, `Suppressed counts differ: TS=${obs.suppressedOccluded} vs Py=${fixture.suppressed.length}`],
-  [maxScoreDiff < MAX_MATCHED_SCORE_DIFF, `Matched score diff too high: ${maxScoreDiff}`],
+  [maxScoreDiff < tolerance.maxMatchedScoreDiff, `Matched score diff too high: ${maxScoreDiff}`],
 ].flatMap(([ok, message]) => (ok ? [] : [message]));
 
 if (failures.length > 0) {
-  console.error(["PARITY CHECK FAILED", ...failures].join("\n- "));
+  console.error([`PARITY CHECK FAILED (${tolerance.profile} tolerance)`, ...failures].join("\n- "));
   process.exit(1);
 }
-console.log("PARITY CHECK PASSED");
+console.log(`PARITY CHECK PASSED (${tolerance.profile} tolerance)`);

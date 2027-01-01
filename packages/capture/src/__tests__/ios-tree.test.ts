@@ -93,6 +93,31 @@ describe("parseIosSnapshot", () => {
     expect(JSON.stringify(screen.elements)).not.toContain("s3cr3t");
   });
 
+  it("keeps no text of a password field that is listed twice when the field itself is left out", () => {
+    const plain = (y: number, height: number) => node("TextField", [16, y, 370, height], { label: "s3cr3t", value: "s3cr3t", identifier: "s3cr3t" });
+    const secure = (y: number, height: number, attrs: Tree["node"] = {}) => node("SecureTextField", [16, y, 370, height], { value: "s3cr3t", ...attrs });
+    for (const pair of [
+      // At the bottom edge the password field is a sliver and the plain one just is not, whole or cut off.
+      [plain(854, 20), secure(855, 19)],
+      [secure(855, 19), plain(854, 20)],
+      [plain(854, 44), secure(855, 44)],
+      // Too little of it is left to cover half of the plain one.
+      [plain(834, 40), secure(865, 9)],
+      // Anywhere else it can be covered, or not quite the same size.
+      [plain(400, 40), secure(400, 40, { interactionBlocked: "covered" })],
+      [plain(400, 40), secure(408, 24)],
+    ]) {
+      const { controls } = parse(pair);
+      const text = controls.filter(({ element }) => element.bbox[3] - element.bbox[1] >= 60);
+      expect(text.length).toBeGreaterThan(0);
+      for (const { element, title, labels } of controls) expect([element.role, element.text, title, labels]).toEqual(["text_input", "", "", ""]);
+    }
+    // Listed twice at the same place and both labelled, they become one control without any text.
+    expect(parse([plain(400, 40), secure(400, 40)]).controls.map(({ element, title, labels }) => [element.text, title, labels])).toEqual([["", "", ""]]);
+    // The field next to a password is not one.
+    expect(brief(parse([node("TextField", [16, 340, 370, 44], { value: "alice" }), secure(384, 44)]))).toEqual([["text_input", "alice"], ["text_input", ""]]);
+  });
+
   it("keeps no text from a control inside a password field", () => {
     const screen = parse([
       navigation("Sign in", node("SecureTextField", [16, 70, 370, 40], {}, node("StaticText", [20, 75, 90, 20], { label: "s3cr3t" }))),
@@ -252,6 +277,96 @@ describe("parseIosSnapshot", () => {
     const screen = parse([list(cell(200, "Apple 계정", {}, node("Button", [16, 200, 370, 52], { label: "로그인하십시오.", identifier: "primaryAppleAccount" })))]);
     expect(brief(screen)).toEqual([["menu_item", "Apple 계정"]]);
     expect(screen.controls[0]!.labels).toContain("Apple Account");
+  });
+
+  it("keeps one box for a row and its only button, which leaves just the padding around it free", () => {
+    const row = (y: number, label: string, button: Rect, attrs: Tree["node"] = {}, ...more: Tree[]) =>
+      cell(y, label, {}, node("Button", button, { label: `Theme, ${label}`, ...attrs }), ...more);
+    const screen = parse([list(
+      row(200, "Automatic", [36, 209, 330, 34], { enabled: false }),
+      row(260, "Short", [36, 276, 330, 20], { kind: "popupbutton" }, node("Other", [36, 276, 330, 20])),
+      node("Cell", [16, 320, 370, 200], { label: "Overview" }, node("Other", [16, 320, 370, 200], {}, node("Button", [36, 335, 330, 170], { label: "Overview, with an introduction" }))),
+      // The screen cuts off the lower half of both, so only the space above them can be compared.
+      node("Cell", [16, 840, 370, 34], { label: "Cut" }, node("Button", [36, 849, 330, 25], { label: "Cut off" })),
+    )]);
+    expect(brief(screen)).toEqual([["menu_item", "Automatic", "disabled"], ["menu_item", "Short"], ["card", "Overview"], ["menu_item", "Cut"]]);
+    expect(screen.elements.map(({ bbox }) => bbox)).toEqual([[48, 600, 1158, 756], [48, 780, 1158, 936], [48, 960, 1158, 1560], [48, 2520, 1158, 2622]]);
+    // The explorer still sees what the button says.
+    expect(screen.controls[0]!.labels).toContain("Theme, Automatic");
+    expect(Object.keys(screen.controls[0]!).sort()).toEqual(["choice", "element", "hittable", "id", "labels", "title", "toggles"]);
+  });
+
+  it("keeps buttons that are only a part of their row", () => {
+    const button = (rect: Rect, label = "Button") => node("Button", rect, { label });
+    const roles = (row: Tree) => parse([list(row)]).elements.map(({ role }) => role);
+    // At the end of the row, or next to each other.
+    expect(roles(cell(200, "Row", {}, button([300, 209, 66, 34])))).toEqual(["menu_item", "button"]);
+    expect(roles(cell(200, "Row", {}, button([66, 209, 320, 34])))).toEqual(["menu_item", "button"]);
+    expect(roles(cell(200, "Row", {}, button([36, 209, 160, 34]), button([206, 209, 160, 34])))).toEqual(["menu_item", "button", "button"]);
+    // One that leaves room for more: below a text, or in the middle of a card.
+    expect(roles(node("Cell", [16, 200, 370, 80], { label: "Row" }, button([36, 240, 330, 34])))).toEqual(["menu_item", "button"]);
+    expect(roles(node("Cell", [16, 200, 370, 200], { label: "Row" }, button([36, 280, 330, 40])))).toEqual(["card", "button"]);
+    // In a row with a second control, both stay.
+    expect(roles(cell(200, "Row", {}, button([36, 209, 330, 34]), button([326, 211, 30, 30], "Info")))).toEqual(["menu_item", "button", "icon_button"]);
+    expect(roles(cell(200, "Row", {}, button([36, 209, 330, 34]), node("Link", [36, 215, 90, 20], { label: "More" })))).toEqual(["menu_item", "button", "link"]);
+    // Without a row around it, a button is just a button.
+    expect(roles(button([36, 209, 330, 34]))).toEqual(["button"]);
+  });
+
+  /** A bar at its height while the page is scrolled. */
+  const bar = (...children: Tree[]) => node("NavigationBar", [0, 62, 402, 54], { kind: "navigation-bar", identifier: "Page" }, node("Button", [16, 62, 44, 44], { label: "Back" }), ...children);
+  const title = node("StaticText", [170, 74, 60, 21], { label: "Page" });
+
+  it("leaves out rows behind the title of a navigation bar and cuts those that are halfway", () => {
+    const rows = list(cell(12, "Above"), cell(64, "Behind", {}, node("Switch", [320, 75, 51, 31], { label: "Hidden", value: "1" })), cell(82, "Mostly behind"), cell(100, "Halfway"), cell(160, "Below"));
+    // The order of the bar and the list does not matter.
+    for (const tree of [[bar(title), rows], [rows, bar(title)]]) {
+      const { elements } = parse(tree);
+      expect(elements.filter(({ role }) => role === "menu_item").map(({ text, bbox }) => [text, bbox])).toEqual([["Halfway", [48, 348, 1158, 456]], ["Below", [48, 480, 1158, 636]]]);
+      expect(elements.filter(({ role }) => role !== "menu_item").map(({ text }) => text)).toEqual(["Back"]);
+    }
+  });
+
+  it("only hides what a navigation bar is in front of, not the lists above a lower panel", () => {
+    const button = (y: number, label: string) => node("Button", [16, y, 370, 44], { label });
+    const upper = node("ScrollView", [0, 0, 402, 440], {}, button(66, "Behind"), button(200, "Upper"), button(400, "Last"));
+    const panel = [
+      node("NavigationBar", [0, 430, 402, 54], {}, node("StaticText", [170, 442, 60, 21], { label: "Panel" })),
+      node("ScrollView", [0, 430, 402, 444], {}, button(436, "Behind panel"), button(600, "Lower")),
+    ];
+    const shown = parse([bar(title), upper, ...panel]).elements.map(({ text, bbox }) => [text, bbox[1], bbox[3]]);
+    // The last one ends where the panel starts.
+    expect(shown).toEqual([["Back", 186, 318], ["Upper", 600, 732], ["Last", 1200, 1290], ["Lower", 1800, 1932]]);
+  });
+
+  it("keeps the role of a card that is partly behind a navigation bar", () => {
+    const { elements } = parse([bar(title), list(node("Cell", [16, 70, 370, 110], { label: "Card" }))]);
+    expect(elements.map(({ role, bbox }) => [role, bbox])).toEqual([["icon_button", [48, 186, 180, 318]], ["card", [48, 348, 1158, 540]]]);
+  });
+
+  it("keeps controls that can be seen through or beside a navigation bar", () => {
+    const page = list(node("Button", [65, 75, 62, 62], { label: "Call" }));
+    const texts = (...tree: Tree[]) => parse(tree).elements.map(({ text }) => text);
+    // Without a title there is nothing to blur the page for. Text in a button of the bar is no title.
+    expect(texts(bar(), page)).toEqual(["Back", "Call"]);
+    expect(texts(bar(node("Button", [300, 66, 80, 36], { label: "Edit" }, node("StaticText", [310, 74, 60, 21], { label: "Edit" }))), page)).toEqual(["Back", "Edit", "Call"]);
+    // A button that floats above the page does not scroll below the bar.
+    expect(texts(bar(title), node("Button", [65, 75, 62, 62], { label: "Float" }))).toEqual(["Back", "Float"]);
+    // The bar of one column in a split view, a container as large as the page, and a bar below a sheet.
+    const column = node("NavigationBar", [200, 62, 202, 54], {}, node("StaticText", [250, 74, 60, 21], { label: "Detail" }));
+    expect(texts(column, page)).toEqual(["Call"]);
+    expect(texts(node("NavigationBar", [0, 0, 402, 874], {}, title), page)).toEqual(["Call"]);
+    expect(texts(bar(title), node("Sheet", [0, 70, 402, 804], {}, page))).toContain("Call");
+  });
+
+  it("leaves out slivers of rows at the edge of the screen", () => {
+    // Snapshots cut rects off at the screen, so nothing in them says that a row is taller.
+    const row = (y: number, height: number, label: string) => node("Cell", [16, y, 370, height], { label });
+    expect(brief(parse([list(row(200, 52, "Whole"), row(869, 5, "Sliver"))]))).toEqual([["menu_item", "Whole"]]);
+    expect(brief(parse([list(row(861, 13, "Edge"))]))).toEqual([]);
+    expect(brief(parse([list(row(845, 29, "Half"))]))).toEqual([["menu_item", "Half"]]);
+    // The same when the rect is whole. Controls that are small by themselves stay, away from the edge.
+    expect(brief(parse([list(row(856, 52, "Whole rect"), node("Link", [36, 400, 90, 16], { label: "More" }))]))).toEqual([["link", "More"]]);
   });
 
   it("drops covered nodes, overlays, scroll bars, the status bar and tiny or off-screen boxes", () => {

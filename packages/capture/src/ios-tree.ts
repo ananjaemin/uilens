@@ -76,6 +76,15 @@ const MIN_CARD_HEIGHT = 84;
 const MAX_VALUE_HEIGHT = 24;
 /** Largest share of its row that a value takes up. Fields fill what the title leaves free. */
 const MAX_VALUE_WIDTH = 0.4;
+/** Most space between a row and a button that fills it. That is the padding of the row, with no room for anything else. */
+const MAX_ROW_PADDING = 20;
+/**
+ * Least height in view at the top or bottom of the screen. Snapshots can hold rects that are already
+ * cut off there, so how tall a control really is cannot be told. Rows are 44 points or more.
+ */
+const MIN_EDGE_HEIGHT = 20;
+/** A control with less than this share of its width or height in view is not labelled. */
+const MIN_VISIBLE = 0.4;
 
 const TOGGLE = /^(switch|checkbox|toggle|togglebutton|radiobutton)$/;
 /** Toggles that are on or off by themselves. A radio button is one value of a list. */
@@ -169,14 +178,20 @@ interface Item {
   node: IosNode;
   type: string;
   kind: string;
+  /** The part in view. */
   box: BBox;
+  /** All of it that the snapshot knows of. Agent-device cuts rects off at the edge of the screen. */
+  full: BBox;
   order: number;
   parent?: Item;
   visible: BBox;
   inSystem: boolean;
+  /** It moves with the content of a scrolling parent. */
+  inScroller: boolean;
+  inNavigationBar: boolean;
   inTabBar: boolean;
   inButton: boolean;
-  /** Its text may show a password: this is the field itself or anything inside it. */
+  /** Its text may show a password: this is the field itself, anything inside it, or the same field listed again. */
   inSecret: boolean;
   /** Outermost modal ancestor, excluding this node. */
   inModal?: Item;
@@ -201,14 +216,16 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
     const kind = name(node.kind);
     const type = name(node.type) || kind;
     const { x = 0, y = 0, width: w = 0, height: h = 0 } = node.rect ?? {};
-    let box: BBox = [Math.round(x * scale.x), Math.round(y * scale.y), Math.round((x + w) * scale.x), Math.round((y + h) * scale.y)];
-    if (!box.every(Number.isFinite)) box = [0, 0, 0, 0];
+    let full: BBox = [Math.round(x * scale.x), Math.round(y * scale.y), Math.round((x + w) * scale.x), Math.round((y + h) * scale.y)];
+    if (!full.every(Number.isFinite)) full = [0, 0, 0, 0];
     const visible = parent?.visible ?? screen;
-    box = clip(box, visible);
+    const box = clip(full, visible);
     const item: Item = {
-      node, type, kind, box, parent, order: items.length, children: [],
+      node, type, kind, box, full, parent, order: items.length, children: [],
       visible: SCROLLER.test(type) ? box : visible,
       inSystem: !!parent?.inSystem || type === "statusbar" || type === "keyboard" || type === "key",
+      inScroller: !!parent && (parent.inScroller || SCROLLER.test(parent.type)),
+      inNavigationBar: !!parent && (parent.inNavigationBar || isNavigationBar(parent)),
       inTabBar: !!parent?.inTabBar || parent?.type === "tabbar",
       inButton: !!parent && (parent.inButton || BUTTON.test(parent.type)),
       inSecret: !!parent?.inSecret || isSecret({ node, type, kind }),
@@ -229,7 +246,52 @@ function toItems(nodes: IosNode[], scale: { x: number; y: number }, screen: BBox
     else item.picksInside = picked !== undefined;
     item.picksInside ||= item.children.some((child) => child.picksInside);
   }
+  hideBehindNavigationBars(items, screen);
+  markSecrets(items);
   return items;
+}
+
+/**
+ * A password field can be listed a second time as a plain one that holds what was typed. This looks at
+ * every item, as the field that says it is a password may itself be too small, covered or cut off to be labelled.
+ */
+function markSecrets(items: Item[]): void {
+  const isSame = (a: BBox, b: BBox, item: Item) => {
+    if (overlap(a, b) > 0.5) return true;
+    // Cut off at an edge, the two can differ a lot in height. An input still lies mostly on the other.
+    return isA(item, TEXT_INPUT) && area(clip(a, b)) > Math.min(area(a), area(b)) * 0.5;
+  };
+  const secrets = items.filter((item) => item.inSecret);
+  for (const secret of secrets) {
+    // A row around the field has a title of its own, and already leaves out the text of what is inside it.
+    const around = new Set<Item>();
+    for (let item = secret.parent; item; item = item.parent) if (!isA(item, TEXT_INPUT)) around.add(item);
+    for (const item of items) {
+      if (item.inSecret || around.has(item) || !(isSame(item.full, secret.full, item) || isSame(item.box, secret.box, item))) continue;
+      item.inSecret = true;
+      if (isA(item, TEXT_INPUT)) for (const child of descendants(item)) child.inSecret = true;
+    }
+  }
+}
+
+/**
+ * Lists scroll on behind the navigation bar. Where the bar shows a title, iOS blurs them there so that
+ * it can be read. A bar without one can be see-through, with controls in plain sight below it.
+ */
+function hideBehindNavigationBars(items: Item[], screen: BBox): void {
+  // A bar is never this tall, but containers that are reported as one can fill the screen.
+  const bars = items.filter((item) => isNavigationBar(item) && area(item.box) > 0 && height(item.box) < height(screen) * 0.3 && !isCovered(item) && headingOf(item));
+  for (const { box: bar, inModal } of bars) {
+    for (const item of items) {
+      const center = (item.box[0] + item.box[2]) / 2;
+      if (!item.inScroller || item.inNavigationBar || item.inModal !== inModal || center < bar[0] || center > bar[2]) continue;
+      // The bar of a lower panel says nothing about the lists above it.
+      if (area(clip(item.box, bar)) === 0) continue;
+      const above = clip(item.box, [screen[0], screen[1], screen[2], bar[1]]);
+      const below = clip(item.box, [screen[0], bar[3], screen[2], screen[3]]);
+      item.box = height(above) > height(below) ? above : below;
+    }
+  }
 }
 
 /** Whether two buttons are choices next to each other, unlike a row and the info button at its end. */
@@ -261,6 +323,7 @@ const isA = ({ type, kind }: Pick<Item, "type" | "kind">, pattern: RegExp) => pa
 const isSecret = (item: Pick<Item, "node" | "type" | "kind">) => item.node.password === true || isA(item, SECRET);
 
 const isRow = (item: Item) => isA(item, ROW) && ![item.node.role, item.node.subrole].some((value) => SECTION_TEXT.test(value ?? ""));
+const isNavigationBar = (item: Pick<Item, "type" | "kind">) => isA(item, /^navigationbar$/);
 const isOn = ({ node }: Item) => node.checked === true || /^(on|true|1)$/i.test(str(node.value));
 
 const isCovered = ({ node }: Item) => node.interactionBlocked === "covered";
@@ -271,6 +334,29 @@ const union = (boxes: BBox[]): BBox | null =>
   boxes.length
     ? [Math.min(...boxes.map((b) => b[0])), Math.min(...boxes.map((b) => b[1])), Math.max(...boxes.map((b) => b[2])), Math.max(...boxes.map((b) => b[3]))]
     : null;
+
+/**
+ * The row that `button` is the only control of and that it fills up to the padding. The two are one
+ * control, unlike a row and a button at its end, or one of several buttons in it.
+ */
+function rowFilledBy(button: Item, scale: { x: number; y: number }, screen: BBox): Item | undefined {
+  let row = button.parent;
+  while (row && !isRow(row)) row = row.parent;
+  if (!row) return undefined;
+  let [left, top, right, bottom] = button.full.map((side, i) => Math.abs(side - row.full[i]!) / (i % 2 ? scale.y : scale.x)) as BBox;
+  // Where the screen cuts both off, only the other side shows the padding.
+  if (button.full[1] <= screen[1] && row.full[1] <= screen[1]) top = bottom;
+  if (button.full[3] >= screen[3] && row.full[3] >= screen[3]) bottom = top;
+  const fills = width(button.full) >= width(row.full) * 0.8 && Math.max(top, bottom) <= MAX_ROW_PADDING;
+  if (!fills || Math.abs(left - right) > 2 || Math.abs(top - bottom) > 2) return undefined;
+  const isPartOf = (item: Item, outer: Item) => {
+    for (let node: Item | undefined = item; node; node = node.parent) if (node === outer) return true;
+    return false;
+  };
+  const shared = descendants(row).some((item) =>
+    [BUTTON, TOGGLE, TEXT_INPUT, ADJUSTABLE, /^link$/].some((pattern) => isA(item, pattern)) && area(item.full) > 0 && !isPartOf(item, button) && !isPartOf(button, item));
+  return shared ? undefined : row;
+}
 
 /** The open alert or sheet. `root` is null when the snapshot holds only its content and not its container. */
 function findModal(items: Item[], screen: BBox, presented: boolean): { root: Item | null; box: BBox } | null {
@@ -289,19 +375,24 @@ function findModal(items: Item[], screen: BBox, presented: boolean): { root: Ite
   return box && share(box) < 0.85 ? { root: null, box } : null;
 }
 
+/** The title that a navigation bar shows. */
+const headingOf = (bar: Item) =>
+  descendants(bar).find(({ type, node, inButton, inSecret }) => /^(statictext|heading|text)$/.test(type) && str(node.label) && !inButton && !inSecret);
+
 function findTitle(items: Item[], modal: Item | null): string {
-  const bars = items.filter(({ type, kind }) => type === "navigationbar" || kind === "navigationbar");
+  const bars = items.filter(isNavigationBar);
   const bar = bars.filter((item) => modal && item.inModal === modal).at(-1) ?? bars.at(-1);
   if (!bar) return "";
-  const heading = descendants(bar).find(
-    ({ type, node, inButton, inSecret }) => /^(statictext|heading|text)$/.test(type) && str(node.label) && !inButton && !inSecret,
-  );
+  const heading = headingOf(bar);
   // Without a title UIKit falls back to a class name such as "Module.DetailView".
   const id = str(bar.node.identifier);
   return clean(str(heading?.node.label) || str(bar.node.label) || (/^[\w.]*(View|Controller|_)\w*$|^\w+(\.\w+)+$/.test(id) ? "" : id));
 }
 
 interface Found extends IosControl {
+  item: Item;
+  /** The row around it that is the same control. */
+  row?: Item;
   element: DatasetElement & { role: WebappRole };
   inModal: boolean;
   secret: boolean;
@@ -319,8 +410,11 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   const statusBar = barTops.length ? Math.min(...barTops, 62 * scale.y) : (size.height / size.width > 2 ? 44 : 20) * scale.y;
   const inModal = (item: Item) => modal !== null && (!modal.root || item.inModal === modal.root);
 
+  const isInView = ({ box, full }: Item) =>
+    width(box) >= Math.max(MIN_SIZE, width(full) * MIN_VISIBLE) && height(box) >= Math.max(MIN_SIZE, height(full) * MIN_VISIBLE) &&
+    ((box[1] > 0 && box[3] < size.height) || height(box) >= MIN_EDGE_HEIGHT * scale.y);
   const isLabelled = (item: Item) =>
-    width(item.box) >= MIN_SIZE && height(item.box) >= MIN_SIZE && !isCovered(item) && !isDecoration(item) && !item.inSystem && item.box[3] > statusBar;
+    isInView(item) && !isCovered(item) && !isDecoration(item) && !item.inSystem && item.box[3] > statusBar;
 
   /**
    * Text views and fields that only show text: explanations below a list, and titles and values of
@@ -357,10 +451,11 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   }
 
   function roleOf(item: Item): WebappRole | null {
-    const { node, type, box } = item;
+    const { node, type, box, full } = item;
     const is = (pattern: RegExp) => isA(item, pattern);
-    const w = width(box) / scale.x;
-    const h = height(box) / scale.y;
+    // A card stays one while a part of it is hidden.
+    const w = width(full) / scale.x;
+    const h = height(full) / scale.y;
     const squarish = w / h < 1.8 && h / w < 1.8;
 
     if (is(TOGGLE)) return "checkbox_toggle";
@@ -374,6 +469,8 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     if (area(box) > area(screen) * 0.6) return null;
     if (is(BUTTON)) {
       if (inModal(item) && CLOSE.test(node.label || node.identifier || "")) return "modal_close";
+      // Bar buttons such as "Edit" have no text child, and nothing else tells them from an icon: both
+      // have a label for VoiceOver, XCTest gives no role or image, and UIKit gives both the same role.
       const showsText = item.children.some((child) => child.type === "statictext" && str(child.node.label));
       return squarish && Math.max(w, h) <= MAX_ICON && !showsText ? "icon_button" : "button";
     }
@@ -442,6 +539,8 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
     lines = lines.filter(Boolean);
 
     found.push({
+      item,
+      row: role === "button" ? rowFilledBy(item, scale, screen) : undefined,
       element: { bbox: box, role, states, text: clean(lines.join(" ")) },
       title: clean(lines[0] ?? ""),
       toggles: role === "checkbox_toggle" || (opens && (item.picksInside || touchy.first(box) !== undefined)),
@@ -469,7 +568,7 @@ export function parseIosSnapshot(json: unknown, size: { width: number; height: n
   return {
     screen_states: modal ? ["modal_dimmed"] : [],
     elements: controls.map(({ element }) => element),
-    controls: controls.map(({ inModal: _, secret: __, ...control }) => control),
+    controls: controls.map(({ inModal: _, secret: __, item: ___, row: ____, ...control }) => control),
     package: (typeof system === "string" ? system : system && (system.bundleId ?? "system")) || (systemAlert ? "system" : snapshot.appBundleId) || "",
     title: findTitle(items, modal?.root ?? null),
     dialog: modal?.box ?? null,
@@ -531,14 +630,17 @@ class CenterIndex {
 function dedupe(found: Found[], screenHeight: number): Found[] {
   const kept: Found[] = [];
   const centers = new CenterIndex(screenHeight);
+  /** Where each row ended up in `kept`. */
+  const rows = new Map<Item, number>();
   const rank = ({ element }: Found) => PRIORITY[element.role] ?? 0;
   for (const item of found) {
     // IoU > 0.85 implies each box contains the other's centre. Several can match:
     // use the earliest kept slot, even when a higher-ranked winner moved strips.
-    const at = centers.first(item.element.bbox, (index) => {
+    const at = (item.row && rows.get(item.row)) ?? centers.first(item.element.bbox, (index) => {
       const { element, inModal } = kept[index]!;
       return inModal === item.inModal && (element.role === "spinner") === (item.element.role === "spinner") && overlap(element.bbox, item.element.bbox) > 0.85;
     });
+    if (isRow(item.item)) rows.set(item.item, at ?? kept.length);
     if (at === undefined) {
       centers.add(item.element.bbox, kept.length);
       kept.push(item);
@@ -546,21 +648,22 @@ function dedupe(found: Found[], screenHeight: number): Found[] {
     }
     const other = kept[at]!;
     const [winner, loser] = rank(item) > rank(other) ? [item, other] : [other, item];
+    // The other box can repeat what was typed into a password field.
+    const secret = winner.secret || loser.secret;
     if (winner === item) centers.add(item.element.bbox, at, other.element.bbox);
     kept[at] = {
       ...winner,
       element: {
         ...winner.element,
-        // The other box can repeat what was typed into a password field.
-        text: winner.secret || loser.secret ? "" : winner.element.text || loser.element.text,
+        text: secret ? "" : winner.element.text || loser.element.text,
         states: [...new Set([...winner.element.states, ...loser.element.states])],
       },
-      title: winner.title || loser.title,
+      title: secret ? "" : winner.title || loser.title,
       toggles: winner.toggles || loser.toggles,
       choice: winner.choice || loser.choice,
       hittable: winner.hittable && loser.hittable,
-      secret: winner.secret || loser.secret,
-      labels: `${winner.labels}\n${loser.labels}`,
+      secret,
+      labels: secret ? "" : `${winner.labels}\n${loser.labels}`,
     };
   }
   return kept;

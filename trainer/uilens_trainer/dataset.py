@@ -187,7 +187,7 @@ class UiLensDataset(Dataset):
             rng = random.Random(int(torch.randint(2**31, (1,))))
             if self.rare_aug:
                 img, elements, screen = rare_state_augment(
-                    img, elements, screen, rng, roles=self.roles
+                    img, elements, screen, rng, roles=self.roles, max_side=self.max_side
                 )
             img = photometric(img, rng)
         tensor, spec = preprocess_pil(img, self.max_side)

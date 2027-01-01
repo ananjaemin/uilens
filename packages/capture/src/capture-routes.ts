@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { Browser, BrowserContext, BrowserContextOptions, Page, Request } from "playwright";
 import { frameWarnings } from "./capture-generic.js";
-import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, scrollPage, withBrowser } from "./browser.js";
+import { PAGE_VARIANTS, httpUrl, maxPageScroll, openPublicPage, screenshot, scrollPage, withBrowser } from "./browser.js";
 import { createPlaywrightCollector, isNavigationAbort } from "./playwright-collector.js";
 import type { CaptureSummary, RoutesCaptureOptions } from "./types.js";
 import { redactInvalidUrl, redactUrl } from "./url.js";
@@ -133,6 +133,35 @@ async function waitForStory(page: Page): Promise<void> {
   if (await page.evaluate(() => /\bsb-show-(errordisplay|nopreview)\b/.test(document.body.className))) throw new Error("the story failed to render");
 }
 
+/**
+ * Whether a page opened in dark looks different in light. Undefined when that cannot be told: the page
+ * also changes by itself, or it may only look while it loads and `mayReload` does not allow to check that.
+ * Leaves the page in any state, so call this after its last capture.
+ */
+async function followsColorScheme(page: Page, { story }: Target, mayReload: () => boolean): Promise<boolean | undefined> {
+  const top = await page.evaluate(() => scrollY);
+  const dark = await screenshot(page);
+  const compare = async (reload: boolean): Promise<boolean | undefined> => {
+    const looksDark = async (colorScheme: "light" | "dark") => {
+      await page.emulateMedia({ colorScheme });
+      if (reload) {
+        await page.reload({ waitUntil: "load", timeout: 45_000 });
+        await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+        if (story) await waitForStory(page);
+        await scrollPage(page, top);
+      }
+      return dark.equals(await screenshot(page));
+    };
+    if (await looksDark("light")) return false;
+    // Something else than the theme changed when the first picture does not come back.
+    return (await looksDark("dark")) || undefined;
+  };
+  // Some pages read the colour scheme only while they load.
+  const live = await compare(false);
+  if (live !== false) return live;
+  return mayReload() ? compare(true) : undefined;
+}
+
 /** Pages that may be open at once: the one being captured and those loading behind it. */
 const PREFETCH_CONCURRENCY = 4;
 
@@ -212,15 +241,18 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
   }
 
   const empty: string[] = [];
-  let unreadable = 0;
-  const dark = { frames: 0, duplicates: 0 };
+  let hasDarkTheme = false;
+  /** A page looked the same in dark as in light, also after it was loaded again. */
+  let looksSame = false;
+  /**
+   * Sizes at which a page was loaded again to check its theme. That can take seconds, so it is done once
+   * for each, however many targets there are. Every size counts, as some styles are only for phones.
+   */
+  const reloadedAt = new Set<string>();
   const collector = createPlaywrightCollector({
     out, overwrite, roles, mergeCanvasHook, prefix: "routes", maxFrames: count,
     onFrame: ({ screenGroup, elements }) => void (elements || empty.push(screenGroup)),
-    log: (message) => {
-      unreadable++;
-      log(message);
-    },
+    log,
   });
   await collector.ready();
 
@@ -247,12 +279,18 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
           const stops = Math.min(quota, Math.ceil(maxScroll / (variant.viewport.height / 4)) + 1);
           for (let stop = 0; stop < stops; stop++) {
             await scrollPage(page, stops === 1 ? 0 : Math.round((maxScroll * stop) / (stops - 1)));
-            const failures = unreadable;
-            const added = await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
-            if (variant.colorScheme === "dark" && added) dark.frames++;
-            else if (variant.colorScheme === "dark" && unreadable === failures) dark.duplicates++;
+            await collector.capture(page, { screenGroup: target.group, settleMs: 0 });
           }
           if (collector.size > before) prefetcher.trust(target);
+          // Duplicates do not tell: with several targets, the dark frame of one is often its first at that size.
+          if (variant.colorScheme === "dark" && !hasDarkTheme) {
+            const size = `${variant.viewport.width}x${variant.viewport.height}`;
+            const mayReload = () => !reloadedAt.has(size) && !!reloadedAt.add(size);
+            // The frames are already taken, so a page that fails here only leaves the question open.
+            const follows = await followsColorScheme(page, target, mayReload).catch(() => undefined);
+            if (follows) hasDarkTheme = true;
+            else if (follows === false) looksSame = true;
+          }
         } catch (error) {
           const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? NAVIGATED_AWAY : undefined;
           if (reason === undefined) throw error;
@@ -270,6 +308,7 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
     throw error;
   });
   const summary = await collector.finish();
+  const dark = { frames: Number(hasDarkTheme), duplicates: Number(looksSame) };
   for (const warning of frameWarnings({ frames: summary.frames, empty: empty.length, dark, where: [...new Set(empty)] })) log(warning);
   return summary;
 }

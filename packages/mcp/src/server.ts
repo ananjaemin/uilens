@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile, stat } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
@@ -15,6 +16,9 @@ import {
   type TargetSelection,
 } from '@uilens/runtime';
 import { z } from 'zod';
+
+// The same path from src/ and from dist/.
+const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
 
 type Engine = Pick<UiLensEngine, 'manifest' | 'observe' | 'close'>;
 
@@ -201,7 +205,7 @@ export function createUiLensServer(options: UiLensServerOptions = {}): McpServer
     }
   }
 
-  const server = new McpServer({ name: 'uilens', version: '0.2.1' });
+  const server = new McpServer({ name: 'uilens', version });
 
   server.registerTool(
     'observe_screen',

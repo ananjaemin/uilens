@@ -194,3 +194,50 @@ describe("classes with a prefix", () => {
     ["a page that is loading", `<body class="app-loading"><div ${size(40)}></div>`, []],
   ])("does not take %s for a spinner", async (_, html, expected) => expect(await roles(html)).toEqual(expected));
 });
+
+describe("turned spinners", () => {
+  const at = "position:absolute;left:100px;top:100px;margin:0";
+  const square = `${at};width:88px;height:88px`;
+  const svg = (style: string) => `<svg class="spinner" viewBox="0 0 24 24" style="${square};${style}"><circle cx="12" cy="12" r="10"/></svg>`;
+  /** Centre, width and height. Halves of a pixel may round either way. */
+  const spinner = async (html: string) => {
+    const { elements } = await label(html);
+    expect(elements.map(({ role }) => role)).toEqual(["spinner"]);
+    const [x1, y1, x2, y2] = elements[0]!.bbox;
+    return [(x1 + x2) / 2, (y1 + y2) / 2, x2 - x1, y2 - y1];
+  };
+  const near = (actual: number[], expected: number[]) => actual.forEach((value, i) => expect(Math.abs(value - expected[i]!), `${actual} is not ${expected}`).toBeLessThanOrEqual(1));
+
+  it.each<[string, string, number[]]>([
+    ["a CSS spinner at 45 degrees", `<div class="spinner" style="${square};transform:rotate(45deg)"></div>`, [144, 144, 88, 88]],
+    ["an SVG spinner at 45 degrees", svg("transform:rotate(45deg)"), [144, 144, 88, 88]],
+    ["a turned and scaled spinner", `<div class="spinner" style="${square};transform:rotate(30deg) scale(0.5)"></div>`, [144, 144, 44, 44]],
+    ["the rotate and scale properties", `<div class="spinner" style="${square};rotate:30deg;scale:.5"></div>`, [144, 144, 44, 44]],
+    ["a rotation around the z axis in 3D", `<div class="spinner" style="${square};rotate:0 0 1 45deg;transform:translateZ(0)"></div>`, [144, 144, 88, 88]],
+    ["a turned parent", `<div style="${square};transform:rotate(45deg)"><div class="spinner" style="width:88px;height:88px"></div></div>`, [144, 144, 88, 88]],
+    ["a parent that turns it back", `<div style="${square};transform:rotate(45deg)"><div class="spinner" style="width:88px;height:88px;transform:rotate(-45deg)"></div></div>`, [144, 144, 88, 88]],
+    ["a turned one in a parent that stretches it", `<div style="${at};width:80px;height:80px;transform-origin:0 0;transform:scale(2,1)"><div class="spinner" style="width:80px;height:80px;transform:rotate(45deg)"></div></div>`, [180, 140, 160, 80]],
+    ["the same with the scale property on itself", `<div class="spinner" style="${at};width:80px;height:80px;transform-origin:0 0;scale:2 1;transform:translate(40px,40px) rotate(45deg) translate(-40px,-40px)"></div>`, [180, 140, 160, 80]],
+    ["an oblong one in a parent on its side", `<div style="${at};width:80px;height:40px;transform:rotate(90deg)"><div class="spinner" style="width:80px;height:40px;transform:rotate(30deg)"></div></div>`, [140, 120, 40, 80]],
+    ["zoom", `<div style="zoom:2"><div class="spinner" style="position:absolute;left:50px;top:50px;width:44px;height:44px;transform:rotate(45deg)"></div></div>`, [144, 144, 88, 88]],
+    ["an oblong one", `<div class="spinner" style="${at};width:80px;height:40px;transform:rotate(30deg)"></div>`, [140, 120, 80, 40]],
+    ["a shape in an SVG", `<svg viewBox="0 0 24 24" style="${square}"><rect class="spinner" x="6" y="6" width="12" height="12" style="transform-origin:12px 12px;transform:rotate(45deg)"/></svg>`, [144, 144, 44, 44]],
+    ["no rotation", `<div class="spinner" style="${square};transform:scale(.5)"></div>`, [144, 144, 44, 44]],
+    ["an inline box, which transforms do not touch", `<span class="spinner" style="font:40px/40px monospace;transform:rotate(45deg)">...</span>`, []],
+  ])("labels %s at its real size", async (_, html, expected) => {
+    near(await spinner(html), expected.length ? expected : await spinner(html.replace("transform:rotate(45deg)", "")));
+  });
+
+  it("measures how much of it is in view without its rotation", async () => {
+    // At -54, 39% of its width is in view, which is too little. Of the turned box it would be 42%.
+    const clipped = (left: number) => `<div class="spinner" style="${square};left:${left}px;transform:rotate(45deg)"></div>`;
+    expect((await label(clipped(-48))).elements.map(({ bbox }) => bbox)).toEqual([[0, 100, 40, 188]]);
+    expect((await label(clipped(-54))).elements).toEqual([]);
+  });
+
+  it("leaves other turned elements and hidden spinners alone", async () => {
+    const [[, , box]] = (await boxes(`<button style="${square};transform:rotate(45deg)">Go</button>`)) as [[string, string, number[]]];
+    expect(box[2]! - box[0]!).toBeGreaterThan(120);
+    expect(await boxes(`<div class="spinner" style="display:none;transform:translate(-50%) rotate(45deg)"></div>`)).toEqual([]);
+  });
+});

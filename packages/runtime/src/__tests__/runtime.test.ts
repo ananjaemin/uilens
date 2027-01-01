@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import * as ort from 'onnxruntime-node';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +14,7 @@ import {
   formatJson,
   parseManifest,
   preprocessImage,
+  readManifest,
   selectTarget,
   unmapBox,
   type EngineOptions,
@@ -715,6 +717,9 @@ describe('parseManifest', () => {
   it.each([
     [{ schemaVersion: 2 }, /schemaVersion/],
     [{ roles: [] }, /roles/],
+    [{ roles: ['button', 'link', 'button'] }, /"roles" must be unique, got "button" twice/],
+    [{ elemStates: ['disabled', 'disabled'] }, /"elemStates" must be unique/],
+    [{ screenStates: ['toast_visible', 'toast_visible'] }, /"screenStates" must be unique/],
     [{ defaultThreshold: 35 }, /defaultThreshold/],
     [{ subLenses: [{ triggerScreenState: 'typo', lensDir: '../x' }] }, /typo/],
     [{ subLenses: [{ triggerScreenState: 'toast_visible', lensDir: '../x', roiMinSize: [960] }] }, /roiMinSize/],
@@ -724,6 +729,88 @@ describe('parseManifest', () => {
     [{ quantization: { mode: 'int8', calibrationFrames: '64' } }, /quantization/],
   ])('rejects %j', (override, message) => {
     expect(() => parseManifest({ ...WEBAPP, ...override })).toThrow(message);
+  });
+});
+
+describe('readManifest', () => {
+  let dir: string;
+  const file = () => path.join(dir, 'lens.json');
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'uilens-manifest-'));
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  it('accepts a leading byte order mark', async () => {
+    await writeFile(file(), `\uFEFF${JSON.stringify(WEBAPP)}`);
+    expect(await readManifest(dir)).toEqual(manifest);
+  });
+
+  it.each(['', '{"name": ', `\uFEFF\uFEFF${JSON.stringify(WEBAPP)}`])(
+    'names the file when it is not JSON: %j',
+    async (text) => {
+      await writeFile(file(), text);
+      const error = await readManifest(dir).catch((reason: Error) => reason);
+      expect(error).toMatchObject({ cause: expect.any(SyntaxError) });
+      const { message } = error as Error;
+      expect(message.startsWith(`Invalid lens manifest ${file()}: not valid JSON (`)).toBe(true);
+    },
+  );
+
+  it('keeps the error of a missing file', async () => {
+    await expect(readManifest(dir)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+});
+
+describe('ONNX Runtime log level', () => {
+  let dir: string;
+  const initial = ort.env.logLevel;
+
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'uilens-log-level-'));
+    await writeFile(path.join(dir, 'lens.json'), JSON.stringify(TINY_LENS_MANIFEST));
+    await writeFile(path.join(dir, 'model.onnx'), Buffer.from(TINY_LENS_ONNX_BASE64, 'base64'));
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.resetModules();
+    ort.env.logLevel = initial;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  /** The level in effect when the engine creates its session, which is when ONNX Runtime reads it. */
+  async function levelAtCreate(Engine: typeof UiLensEngine) {
+    const create = ort.InferenceSession.create.bind(ort.InferenceSession) as (
+      ...args: unknown[]
+    ) => Promise<ort.InferenceSession>;
+    let level: typeof ort.env.logLevel;
+    vi.spyOn(ort.InferenceSession, 'create').mockImplementation((async (...args: unknown[]) => {
+      level = ort.env.logLevel;
+      return create(...args);
+    }) as typeof ort.InferenceSession.create);
+    await (await Engine.load(dir, { threads: 1 })).close();
+    return level;
+  }
+
+  async function importFresh() {
+    vi.resetModules();
+    return (await import('../engine.js')).UiLensEngine;
+  }
+
+  it('raises the default to error before the first session', async () => {
+    ort.env.logLevel = 'warning';
+    expect(await levelAtCreate(await importFresh())).toBe('error');
+  });
+
+  it.each(['verbose', 'fatal'] as const)('keeps %s set before the import', async (level) => {
+    ort.env.logLevel = level;
+    expect(await levelAtCreate(await importFresh())).toBe(level);
+  });
+
+  it('keeps any level set after the import, even the default', async () => {
+    const Engine = await importFresh();
+    ort.env.logLevel = 'warning';
+    expect(await levelAtCreate(Engine)).toBe('warning');
   });
 });
 

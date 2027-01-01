@@ -155,7 +155,7 @@ Every control in this demo is a real `@rive-app/canvas` state machine. Results o
 Measured on Apple Silicon with 4 CPU threads. [Tables and caveats](./docs/BENCHMARKS.md#v021-upgrades) · [Changelog](./CHANGELOG.md)
 
 - **Embedded `<canvas>`:** `subLensRoi` points the sub-lens at the canvas, and `subLensRoiMinSize` keeps it at its training scale. Together they find `134/148` nodes (`90.5%`, `0.41 px` median center error) on 24 unseen `PulseBoard` seeds, up from `70/148`. On seed `9009`, `subLensRoi` alone goes from `2/30` to `30/30`; with the minimum size it is `27/30`.
-- **INT8 export:** `--quantize int8 --quantize-level balanced` shrinks a lens from `6.46` to `2.24 MB` (`-65%`). The model runs about `1.5×` faster on the CPU (`18.7 → 12.2 ms` web, `19.9 → 13.3 ms` Rive), with test F1 within `±0.004`. INT8 lenses always run on the CPU, even when you ask for CoreML.
+- **INT8 export:** `--quantize int8 --quantize-level balanced` shrinks a lens from `6.46` to `2.24 MB` (`-65%`). The model runs about `1.5×` faster on the CPU (`18.7 → 12.2 ms` web, `19.9 → 13.3 ms` Rive), with test F1 within `±0.004` on the two demo lenses measured (`webapp` and `rive`, 40 test frames each). Check the export report for your own lens. INT8 lenses always run on the CPU, even when you ask for CoreML.
 - **Raw pixels:** if your frames are already decoded, passing raw RGB makes a 4K `observe()` `2.01×` faster than PNG (RGBA: `1.17×`).
 - **Repeated frames:** with `skipIdentical`, a repeated `1024×640` frame returns in under `0.2 ms` (median), and 8 identical frames at once finish `6.74×` faster.
 - **Long sessions:** `uilens observe` takes several images or `--batch` and loads the lens once. The MCP server reloads a lens when you recompile it.

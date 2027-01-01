@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { PassThrough, type Transform } from 'node:stream';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { STDIO_DEFAULT_MAX_BUFFER_SIZE } from '@modelcontextprotocol/sdk/shared/stdio.js';
@@ -7,6 +8,13 @@ import { parseManifest } from '@uilens/runtime';
 import { describe, expect, it, vi } from 'vitest';
 import { createUiLensServer } from '../server.js';
 import { createLineCoalescingStream, createStdioTransport } from '../stdio.js';
+
+const { version } = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+) as { version: string };
+
+/** For tests that push megabytes through streams, which is slow while other suites run. */
+const HEAVY_TEST_TIMEOUT_MS = 15_000;
 
 const ping = (id: number) => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' });
 
@@ -62,7 +70,7 @@ describe('stdio line coalescing', () => {
       await once(input, 'close');
     }
     expect(onData.mock.calls).toEqual([[Buffer.from(`${'a'.repeat(totalBytes)}\n`)]]);
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it('allows a custom pending-byte limit', async () => {
     const input = createLineCoalescingStream({ maxBufferBytes: 4 });
@@ -137,7 +145,7 @@ describe('coalescing stdio transport', () => {
       expect(source.eventNames()).toEqual(initialListeners);
       source.destroy();
     }
-  });
+  }, HEAVY_TEST_TIMEOUT_MS);
 
   it.each(['source close', 'source error', 'server close', 'server close during source error'] as const)(
     'releases pending buffers and listeners on %s', async (mode) => {
@@ -208,7 +216,7 @@ describe('coalescing stdio transport', () => {
       const initialized = once(stdout, 'data');
       writeChunks(source, Buffer.from(`${initialize}\n`), 7);
       const [reply] = await initialized;
-      expect(JSON.parse(reply.toString())).toMatchObject({ id: 1, result: { serverInfo: { name: 'uilens' } } });
+      expect(JSON.parse(reply.toString())).toMatchObject({ id: 1, result: { serverInfo: { name: 'uilens', version } } });
 
       const observed = once(stdout, 'data');
       writeChunks(source, Buffer.from(`{"jsonrpc":"2.0","method":"notifications/initialized"}\n${call}\n`), 7);
