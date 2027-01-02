@@ -13,6 +13,9 @@ uv run uilens-train --dataset data/my-app --out runs/my-app --preset webapp
 # Continue from a checkpoint. --steps is the total, including the steps already done.
 uv run uilens-train --dataset data/my-app --out runs/my-app --resume runs/my-app/last.pt --steps 2400
 
+# Start from weights pretrained on other apps instead of ImageNet. See "Pretraining" below.
+uv run uilens-train --dataset data/my-app --out runs/my-app --init-from runs/ui-base.pt
+
 # Export INT8, calibrated on the training split and compared with FP32 on the val split.
 uv run uilens-export --checkpoint runs/my-app/best.pt --out lenses/my-app-int8 \
   --quantize int8 --calib-dataset data/my-app
@@ -56,6 +59,54 @@ To route canvas frames to a second lens, add `--sub-lens embedded_canvas=../canv
   do not fail the export, so check them. `lens.json` records the mode, level and frame count.
 - **Learning rate:** the default is `3e-4`. On the synthetic data in `tests/synth.py`, it reached
   control F1 0.99 on the test split in 1200 steps, and `--lr 1e-3` matched that in 600.
+
+## Pretraining on other apps
+
+`uilens-pretrain` trains the backbone, FPN and box heads on several apps at once. It learns where
+controls are and how large they are, not their roles or states. `uilens-train --init-from` then starts
+a lens from that file, `UI-Base`, in place of ImageNet weights. The `best.pt` or `last.pt` of another
+lens works too, even with other roles.
+
+No `UI-Base` file is published. This builds the one from the benchmarks with the six demos in this
+repo. Run it from the repo root. The training part took 79.3 s on an M1 Max with MPS.
+
+```bash
+node packages/capture/dist/cli.js canvas --out data/canvas --count 400
+node packages/capture/dist/cli.js studio --out data/studio --count 540
+node packages/capture/dist/cli.js webapp --out data/webapp --count 400
+node benchmarks/capture-map-booking.mjs --mode clean      # data/map-booking-clean
+node benchmarks/capture-mobile-canvas.mjs                 # data/mobile-canvas
+npm install --prefix demos/rive-demo
+node benchmarks/capture-rive-demo.mjs                     # data/rive-demo
+
+uv run --project trainer uilens-pretrain --out runs/ui-base.pt --datasets \
+  data/canvas data/studio data/map-booking-clean data/mobile-canvas data/rive-demo data/webapp
+
+uv run --project trainer uilens-train --dataset data/my-app --out runs/my-app --preset webapp \
+  --init-from runs/ui-base.pt --batch-size 8 --steps 300
+```
+
+**When to use it.** ImageNet stays the default, because `UI-Base` does not help everywhere. These are
+mean strict F1 scores over 3 seeds, ImageNet against `UI-Base`:
+
+- **Try it** with few labeled frames and a short run on native mobile screens. Android Settings with 20
+  frames and 300 steps went from 0.3732 to 0.5295, and iOS Settings with 30 frames and 300 steps from
+  0.2790 to 0.7925.
+- **Expect little** once there are enough frames and steps. On 45 iOS frames and 600 steps the two are
+  level (0.8467 and 0.8514). Excalidraw gained 1.11 points with 20 frames and nothing with 40.
+- **Stay with ImageNet** for galleries of isolated components. Carbon Storybook got worse on its full
+  112 frames, from 0.2050 to 0.1365.
+
+Train both ways and compare them on your own `val` split if you can. All results and caveats are in
+[the benchmarks](../docs/BENCHMARKS.md#ui-base).
+
+**`--init-scope`** sets what is loaded. `geometry`, the default, takes the backbone, FPN and the box
+heads. `trunk` leaves out the box heads. Use it when your `--max-side` differs from the pretraining, or
+when your labels draw boxes differently, for example around the text instead of the whole button. The
+role and state heads always start fresh.
+
+`--init-from` is for a new lens. To continue the same lens, use `--resume`. They cannot be combined.
+The file format is in [`docs/SPEC.md`](../docs/SPEC.md).
 
 ## Metrics
 

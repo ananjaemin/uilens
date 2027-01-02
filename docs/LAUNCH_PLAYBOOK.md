@@ -61,7 +61,7 @@ Two separate launches. **Track 1 is US / global and English only. Track 2 is Kor
 
 Each one comes with the caveat to say next to it. Details are in the [full benchmarks](./BENCHMARKS.md).
 
-**`v0.2.1` is prepared, not released.** The package versions and [changelog](../CHANGELOG.md) are ready. The npm publish and the GitHub release tag are still to do, so do not post the `v0.2.1` rows until both are live.
+**`v0.2.1` is released.** `@uilens/runtime`, `@uilens/mcp` and `@uilens/capture` are on npm at `0.2.1`, and the GitHub release is [`v0.2.1`](https://github.com/ananjaemin/uilens/releases/tag/v0.2.1). The [changelog](../CHANGELOG.md) lists what is in it. The `v0.2.1` rows below can be posted.
 
 | Topic | Say this | And this |
 |---|---|---|

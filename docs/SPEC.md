@@ -19,7 +19,7 @@
 | Package | Job | Contract |
 | --- | --- | --- |
 | `@uilens/capture` | Turns web pages, Android apps and iOS Simulator apps into labelled datasets | Section 2 |
-| `uilens-trainer` | Trains, quantizes and exports a lens | Sections 3 and 4 |
+| `uilens-trainer` | Pretrains, trains, quantizes and exports a lens | Sections 3 and 4 |
 | `@uilens/runtime` | Runs a lens from Node.js or the `uilens` CLI | Sections 3 to 5 |
 | `@uilens/mcp` | Serves lenses to agents over stdio | Section 5 |
 
@@ -271,6 +271,34 @@ Post-training quantization writes a mixed-precision QDQ model with per-channel `
 | `--adapt-schedule global` (default) | One learning rate schedule over all `--steps`, continued at the current step |
 | `--adapt-schedule local` | A new warm-up and cosine schedule over the resumed steps only. Use it to adapt to a changed UI |
 | `--reset-optimizer` | Fresh AdamW moments instead of those in the checkpoint |
+
+### Pretraining (`uilens-pretrain`) and `--init-from`
+
+`uilens-pretrain --datasets <dir> <dir> ... --out ui-base.pt` trains on the `train` split of every dataset. All roles are merged into one "control" heatmap, and every batch comes from one dataset, in even turns. Elements behind a modal are left out, and the state heads are not trained. A summary goes to `ui-base.json`.
+
+The `.pt` file is a dictionary that loads with `weights_only=True`:
+
+| Key | Value |
+| --- | --- |
+| `format`, `format_version` | `"uilens-ui-base"`, `1` |
+| `backbone` | `timm` name of the backbone |
+| `fpn_channels`, `max_side` | The values used for pretraining |
+| `step`, `seed` | Steps trained and the random seed |
+| `sources` | One `{ name, frames, dataset_sha256 }` per dataset: folder name, training frames and the first 16 hex digits of the SHA-256 of `dataset.jsonl`. No paths and no other keys |
+| `model` | Exactly the weights under `backbone.`, `lateral.`, `smooth.`, `wh.` and `reg.`. No role or state heads |
+
+`uilens-train --init-from <checkpoint>` takes such a file, or the `best.pt` or `last.pt` of any lens. It copies weights into a new network, and the optimizer, schedule and step count start fresh. ImageNet weights are not downloaded.
+
+| `--init-scope` | Loaded | Random |
+| --- | --- | --- |
+| `geometry` (default) | Backbone, FPN, `wh` and `reg` | `hm`, `elem_state` and `screen_state` |
+| `trunk` | Backbone and FPN | Every head |
+
+- **Roles** do not have to match, because `hm` is never loaded.
+- **Checks that stop the run** before `--out` is created: an unreadable file, an unknown `format` or `format_version`, a different backbone or `fpn_channels`, invalid `step` or `sources` metadata, missing or unexpected weights, wrong shapes or dtypes, quantized or sparse tensors, and NaN or infinite values.
+- **`max_side` is not checked.** Boxes are learned in stride-4 units of the resized image, so use `trunk` when `--max-side` or the way boxes are drawn differs from the source.
+- `--init-from` and `--resume` cannot be combined, and `--init-scope` needs `--init-from`.
+- **Provenance:** `metrics.json` records `init_from`: the format, scope, backbone, `fpn_channels`, step, sources and number of loaded tensors, or `null`. `sources` is `null` when the weights come from a lens. `best.pt` and `last.pt` keep the same record in `config.init_from`, so it survives `--resume`. Without `--init-from` that key is absent.
 
 ### CoreML (`execution: "coreml"`)
 

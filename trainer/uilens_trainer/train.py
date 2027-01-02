@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
-import tempfile
 import time
 from collections import defaultdict
 from collections.abc import Iterator
@@ -16,16 +14,17 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from .dataset import CanvasBucketSampler, UiLensDataset, check_images, load_image
 from .decode import decode
 from .export_onnx import export_lens, parse_sub_lens
+from .loop import check_run_args, lr_at, make_loader, optimizer_step, pick_device, write_checkpoint
 from .losses import FOCAL_DENOMS, UiLensLoss
 from .metrics import MetricAccumulator
 from .model import UiLensNet, activate, count_parameters
 from .preprocess import CanvasSpec, preprocess_pil
+from .pretrain import INIT_SCOPES, load_init_weights
 from .presets import ELEM_STATES, PRESETS, SCREEN_STATES, build_manifest
 
 # A checkpoint can only be resumed or compared when these config entries match.
@@ -38,46 +37,15 @@ CALIBRATION_MIN_FRAMES = 10
 CALIBRATION_MIN_ELEMENTS = 30
 
 
-def pick_device(name: str) -> torch.device:
-    if name != "auto":
-        return torch.device(name)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-
-
 def check_args(args: argparse.Namespace) -> None:
     """Reject settings that would only fail, or be silently replaced, once training is running."""
-    positive = ("steps", "batch_size", "lr", "eval_every", "eval_limit", "max_side", "fpn_channels")
-    for key in positive:
-        value = getattr(args, key)
-        if key == "eval_every" and value is None:
-            continue  # derived from --steps
-        if not (math.isfinite(value) and value > 0):
-            raise ValueError(f"--{key.replace('_', '-')} must be positive, got {value}")
-    for key in ("workers", "fpn_channels"):
-        value = getattr(args, key)
-        if not isinstance(value, int) or value < 0:
-            raise ValueError(f"--{key.replace('_', '-')} must be a whole number, got {value}")
-    if not (math.isfinite(args.giou_weight) and args.giou_weight >= 0):
-        raise ValueError(f"--giou-weight must not be negative, got {args.giou_weight}")
-    # At 32, the stride-32 features are 1x1, and BatchNorm cannot train on one value per channel.
-    if args.max_side < 64:
-        raise ValueError(f"--max-side must be at least 64, got {args.max_side}")
-    available = {"cuda": torch.cuda.is_available, "mps": torch.backends.mps.is_available}
-    if args.device in available and not available[args.device]():
-        raise ValueError(
-            f"--device {args.device} is not available on this machine, use --device auto or cpu"
-        )
-
-
-def lr_at(step: int, total: int, base: float) -> float:
-    """Linear warmup over 5% of the run (at most 100 steps), then cosine to 2% of the base rate."""
-    warmup = max(1, min(100, total // 20))
-    if step < warmup:
-        return base * (step + 1) / warmup
-    t = (step - warmup) / max(1, total - warmup)
-    return base * (0.02 + 0.98 * 0.5 * (1 + math.cos(math.pi * min(t, 1.0))))
+    check_run_args(args, ("steps", "batch_size", "lr", "eval_every", "eval_limit"))
+    if args.init_from is not None and not str(args.init_from).strip():
+        raise ValueError("--init-from needs a checkpoint path")
+    if args.init_scope is not None and not args.init_from:
+        raise ValueError("--init-scope requires --init-from")
+    if args.init_from and args.resume:
+        raise ValueError("--init-from and --resume cannot be used together")
 
 
 class ValidationBatches:
@@ -187,13 +155,6 @@ def calibrate_threshold(
     return result
 
 
-def write_checkpoint(path: Path, checkpoint: dict[str, Any]) -> None:
-    with tempfile.TemporaryDirectory(prefix=".uilens-checkpoint-", dir=path.parent) as tmp:
-        staged = Path(tmp) / path.name
-        torch.save(checkpoint, staged)
-        staged.replace(path)
-
-
 def selection_score(metrics: dict[str, Any]) -> float:
     """Controls dominate. Screen states break near ties."""
     return metrics["control_f1"] + 0.25 * (metrics["screen_state_f1"] or 0.0)
@@ -202,22 +163,6 @@ def selection_score(metrics: dict[str, Any]) -> float:
 def strict_selection_score(metrics: dict[str, Any]) -> float:
     """Strict F1 (box and role), plus ``0.005 * screen_state_accuracy`` to break near ties."""
     return metrics["strict_control_f1"] + 0.005 * (metrics["screen_state_accuracy"] or 0.0)
-
-
-def optimizer_step(
-    net: torch.nn.Module, optimizer: torch.optim.Optimizer, loss: torch.Tensor, step: int
-) -> None:
-    """Backpropagate ``loss`` and update ``net``, or raise before a non-finite value reaches it."""
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 10.0)
-    # Both in one check, because reading a value back from the GPU makes the CPU wait for it.
-    if not torch.isfinite(loss.detach() + norm):
-        raise RuntimeError(
-            f"non-finite loss or gradient at step {step} (loss {loss.item()}, gradient norm "
-            f"{norm.item()}). The weights were not updated. Try a lower --lr"
-        )
-    optimizer.step()
 
 
 def train(args: argparse.Namespace) -> dict[str, Any]:
@@ -249,7 +194,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "max_side": args.max_side,
         "sub_lenses": args.sub_lens or [],
     }
-    ckpt = None
+    ckpt = init_meta = None
     if args.resume:
         ckpt = torch.load(args.resume, map_location="cpu", weights_only=True)
         for key in ARCHITECTURE_KEYS:
@@ -262,6 +207,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             config["name"] = ckpt["config"]["name"]
         if args.sub_lens is None:
             config["sub_lenses"] = ckpt["config"].get("sub_lenses") or []
+        init_meta = ckpt["config"].get("init_from")
     manifest = build_manifest(config["name"], roles, max_side=args.max_side)
 
     train_set = UiLensDataset(
@@ -278,13 +224,22 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
     check_images(train_set.root, train_set.records)
     if val_split == "val":
         check_images(val_set.root, val_set.records)
-    out.mkdir(parents=True, exist_ok=True)
 
     val_batches = ValidationBatches(val_set, args.eval_limit)
 
     net = UiLensNet(
-        len(roles), fpn_channels=args.fpn_channels, pretrained=args.pretrained and not args.resume
+        len(roles),
+        fpn_channels=args.fpn_channels,
+        pretrained=args.pretrained and not args.resume and not args.init_from,
     )
+    if args.init_from:
+        init_meta = load_init_weights(
+            net, args.init_from, scope=args.init_scope or "geometry",
+            expected_fpn_channels=args.fpn_channels,
+        )
+    if init_meta is not None:
+        config["init_from"] = init_meta
+    out.mkdir(parents=True, exist_ok=True)
     start, best = 0, -1.0
     best_written = False
     history: list[dict[str, Any]] = []
@@ -322,14 +277,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         optimizer.load_state_dict(ckpt["optimizer"])
 
     sampler = CanvasBucketSampler(train_set, args.batch_size, args.steps - start, args.seed + start)
-    workers = 0 if os.name == "nt" else args.workers
-    loader = DataLoader(
-        train_set,
-        batch_sampler=sampler,
-        num_workers=workers,
-        # macOS "spawn" workers take 5 s each to join when the loader closes; Windows lacks forkserver.
-        multiprocessing_context="forkserver" if workers and os.name != "nt" else None,
-    )
+    loader = make_loader(train_set, sampler, args.workers)
     print(
         f"device={device} params={count_parameters(net):,} train={len(train_set)} "
         f"{val_split}={len(val_set)} canvases={[*sampler.buckets]} rare_aug={rare_aug}"
@@ -413,6 +361,7 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         "steps": args.steps,
         "batch_size": args.batch_size,
         "lr": args.lr,
+        "init_from": init_meta,
         "adapt_schedule": adapt_schedule,
         "reset_optimizer": reset_optimizer,
         "rare_aug": rare_aug,
@@ -457,6 +406,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-side", type=int, default=640)
     p.add_argument("--fpn-channels", type=int, default=64)
     p.add_argument("--resume", help="checkpoint to continue from, usually last.pt")
+    p.add_argument(
+        "--init-from", help="ui-base.pt or lens checkpoint to take the first weights from"
+    )
+    p.add_argument(
+        "--init-scope", choices=INIT_SCOPES,
+        help="what --init-from loads: backbone, FPN and box heads, or without the box heads "
+        "(default with --init-from: geometry)",
+    )
     p.add_argument(
         "--adapt-schedule", choices=["global", "local"], default="global",
         help="learning rate schedule over all steps or just the resumed run (default: global)",

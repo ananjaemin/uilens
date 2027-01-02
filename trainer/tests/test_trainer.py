@@ -21,6 +21,8 @@ from torchvision.ops import generalized_box_iou_loss
 
 from uilens_trainer import dataset as dataset_module
 from uilens_trainer import export_onnx as export_module
+from uilens_trainer import model as model_module
+from uilens_trainer import pretrain as pretrain_module
 from uilens_trainer import quantize as quantize_module
 from uilens_trainer import train as train_module
 from uilens_trainer.augment import add_button_spinner, add_modal, add_toast, rare_state_augment
@@ -33,7 +35,7 @@ from uilens_trainer.export_onnx import PARITY_SHAPES, check_parity, export_lens,
 from uilens_trainer.export_onnx import make_session, run_session
 from uilens_trainer.losses import UiLensLoss, focal_loss, masked_giou_loss
 from uilens_trainer.metrics import IOU_MATCH, MetricAccumulator, match
-from uilens_trainer.model import OUTPUT_NAMES, UiLensNet, activate, count_parameters
+from uilens_trainer.model import BACKBONE, OUTPUT_NAMES, UiLensNet, activate, count_parameters
 from uilens_trainer.preprocess import (
     MEAN,
     PAD_COLOR,
@@ -43,7 +45,10 @@ from uilens_trainer.preprocess import (
     preprocess_pil,
     unmap_box,
 )
-from uilens_trainer.presets import ELEM_STATES, SCREEN_STATES, WEBAPP_ROLES, build_manifest
+from uilens_trainer.presets import CANVAS_NODETRAIL_ROLES, ELEM_STATES, SCREEN_STATES
+from uilens_trainer.presets import WEBAPP_ROLES, build_manifest
+from uilens_trainer.pretrain import GEOMETRY_PREFIXES, TRUNK_PREFIXES, MultiSourceBatchSampler
+from uilens_trainer.pretrain import SourceDataset, load_init_weights, pretrain_ui_base
 from uilens_trainer.quantize import _stratified_sample, quantize_onnx_model
 from uilens_trainer.train import (
     ValidationBatches,
@@ -2036,3 +2041,487 @@ def test_interrupted_resume_preserves_calibrated_threshold(tmp_path, monkeypatch
     with pytest.raises(KeyboardInterrupt):
         small_run(root, fresh, "--steps", 2, "--resume", out / "best.pt")
     assert torch.load(fresh / "best.pt", weights_only=True)["config"]["default_threshold"] == 0.25
+
+
+# --- UI-Base pretraining -----------------------------------------------------------------------
+
+
+def rewrite_records(root, change):
+    path = root / "dataset.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for rec in records:
+        change(rec)
+    path.write_text("".join(json.dumps(rec) + "\n" for rec in records))
+
+
+def write_sources(root):
+    """A webapp with modals, and a smaller canvas app that shares none of its roles."""
+    web = write_dataset(root / "web", {"train": 9, "val": 1})
+    canvas = write_dataset(root / "canvas", {"train": 2}, seed=1, viewports=[(960, 640)])
+
+    def to_nodes(rec):
+        for i, el in enumerate(rec["elements"]):
+            el["role"] = CANVAS_NODETRAIL_ROLES[i % 3]
+
+    rewrite_records(canvas, to_nodes)
+    return [web, canvas]
+
+
+def pretrain_args(sources, out, *extra):
+    argv = ["--datasets", *sources, "--out", out, "--steps", 4, "--batch-size", 2]
+    argv += ["--max-side", 128, "--device", "cpu", "--workers", 0, "--no-pretrained", *extra]
+    return pretrain_module.build_parser().parse_args([str(a) for a in argv])
+
+
+@pytest.fixture(scope="module")
+def sources(tmp_path_factory):
+    return write_sources(tmp_path_factory.mktemp("sources"))
+
+
+@pytest.fixture(scope="module")
+def ui_base(sources, tmp_path_factory):
+    path = tmp_path_factory.mktemp("ui-base") / "ui-base.pt"
+    pretrain_ui_base(pretrain_args(sources, path))
+    return path
+
+
+def test_sources_take_even_turns_with_one_canvas_per_batch(sources):
+    data = [SourceDataset(root, 640) for root in sources]
+    sampler = MultiSourceBatchSampler(data, batch_size=3, num_batches=11, seed=3)
+    batches = list(sampler)
+    assert len(batches) == len(sampler) == 11
+    assert all(len(batch) == 3 for batch in batches)
+    assert all(
+        len({(s, data[s].canvas_size(i)) for s, i in batch}) == 1 for batch in batches
+    )
+    turns = [batch[0][0] for batch in batches]
+    assert all({*turns[i : i + 2]} == {0, 1} for i in range(0, 10, 2))  # 9 frames against 2
+    assert len({tuple(turns[i : i + 2]) for i in range(0, 10, 2)}) == 2  # in a changing order
+    assert {i for batch in batches for s, i in batch if s == 0} == set(range(9))
+    assert list(sampler) == batches
+    assert list(MultiSourceBatchSampler(data, 3, 11, seed=4)) != batches
+    with pytest.raises(ValueError, match="sources must not be empty"):
+        MultiSourceBatchSampler([], batch_size=3, num_batches=11)
+
+
+def test_pretraining_targets_merge_roles_and_leave_out_occluded_elements(sources):
+    everything = load_records(sources[0], "train", WEBAPP_ROLES)
+    data = SourceDataset(sources[0], 640)
+    assert data.roles == sorted(data.roles) and len(data.roles) > 1
+    assert SourceDataset(sources[1]).roles == ["node_1", "node_2", "node_3"]
+    occluded = 0
+    for i, rec in enumerate(everything):
+        visible = [el for el in rec["elements"] if "occluded_behind_modal" not in el["states"]]
+        occluded += len(rec["elements"]) - len(visible)
+        spec = compute_dynamic_canvas(rec["width"], rec["height"], 640)
+        controls = [{**el, "role": "control"} for el in visible]
+        sample, expected = data[i], build_targets(controls, [], spec, ["control"])
+        for key in ("hm", "wh", "reg", "mask"):
+            np.testing.assert_array_equal(sample[key].numpy(), expected[key])
+    assert occluded > 0
+
+
+def test_pretraining_still_protects_roles_from_geometry(tmp_path, monkeypatch):
+    root = write_sources(tmp_path)[0]
+    seen = set()
+
+    def record(img, elements, *args):
+        seen.update(el["role"] for el in elements)
+        return img, elements
+
+    monkeypatch.setattr(dataset_module, "geometry_fixed_size", record)
+    data = SourceDataset(root, 128, geom_aug=True)
+    assert data[1]["hm"].shape[0] == 1
+    assert "modal_close" in seen and "control" not in seen
+
+
+def test_pretrain_end_to_end(sources, tmp_path, monkeypatch):
+    shapes = []
+
+    class RecordingLoss(UiLensLoss):
+        def forward(self, out, target):
+            assert out["hm"].shape == target["hm"].shape
+            shapes.append(out["hm"].shape[1])
+            return super().forward(out, target)
+
+    monkeypatch.setattr(pretrain_module, "UiLensLoss", RecordingLoss)
+    path = tmp_path / "new/dir/ui-base.pt"
+    report = pretrain_ui_base(pretrain_args(sources, path))
+    assert shapes == [1] * 4  # one shared heatmap, whatever roles a source has
+
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    assert (ckpt["format"], ckpt["format_version"]) == ("uilens-ui-base", 1)
+    assert (ckpt["backbone"], ckpt["fpn_channels"], ckpt["max_side"]) == (BACKBONE, 64, 128)
+    assert set(ckpt) == {"format", "format_version", "backbone", "fpn_channels", "max_side",
+                         "step", "seed", "sources", "model"}
+    assert (ckpt["step"], ckpt["seed"]) == (4, 0)
+    assert [(s["name"], s["frames"]) for s in ckpt["sources"]] == [("web", 9), ("canvas", 2)]
+    assert all(len(s["dataset_sha256"]) == 16 for s in ckpt["sources"])
+    shapes = {k: v.shape for k, v in UiLensNet(1, pretrained=False).state_dict().items()}
+    prefixes = TRUNK_PREFIXES + GEOMETRY_PREFIXES
+    assert {k: v.shape for k, v in ckpt["model"].items()} == {
+        k: shape for k, shape in shapes.items() if k.startswith(prefixes)
+    }
+
+    summary = path.with_suffix(".json").read_text()
+    assert json.loads(summary) == report
+    assert str(sources[0].parent) not in summary + repr(ckpt["sources"])
+    assert str(tmp_path) not in summary
+    assert [s["steps"] for s in report["sources"]] == [2, 2]
+    assert report["history"][-1]["step"] == 4
+    assert set(report["history"][-1]["loss"]) == {"hm", "wh", "reg", "giou", "total"}
+    assert {p.name for p in path.parent.iterdir()} == {"ui-base.pt", "ui-base.json"}
+
+
+@pytest.mark.parametrize(("option", "message"), [
+    (("--steps", "0"), "--steps must be positive"),
+    (("--batch-size", "0"), "--batch-size must be positive"),
+    (("--lr", "nan"), "--lr must be positive"),
+    (("--max-side", "32"), "--max-side must be at least 64"),
+    (("--fpn-channels", "0"), "--fpn-channels must be positive"),
+    (("--giou-weight", "-1"), "--giou-weight must not be negative"),
+    (("--workers", "-1"), "--workers must be a whole number"),
+    (("--out", "ui-base"), "--out must be a .pt file"),
+])
+def test_pretrain_preflight_rejects_options(sources, capsys, option, message):
+    argv = ["--datasets", str(sources[0]), "--out", "missing/ui-base.pt", "--device", "cpu"]
+    with pytest.raises(SystemExit) as error:
+        pretrain_module.main([*argv, *option])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_pretrain_preflight_rejects_unusable_sources(tmp_path, monkeypatch):
+    web, canvas = write_sources(tmp_path)
+    monkeypatch.setattr(pretrain_module, "UiLensNet", None)  # must fail before building the model
+    out = tmp_path / "out/ui-base.pt"
+
+    def rejects(message, *roots, extra=()):
+        with pytest.raises(ValueError, match=message):
+            pretrain_ui_base(pretrain_args(roots, out, *extra))
+        assert not out.parent.exists()
+
+    rejects("has no dataset.jsonl", web, tmp_path / "missing")
+    rejects("twice", web, canvas, tmp_path / "canvas/../web")
+    (tmp_path / "link").symlink_to(web, target_is_directory=True)
+    rejects("twice", web, canvas, tmp_path / "link")
+    if (tmp_path / "WEB").exists():  # macOS and Windows ignore case
+        rejects("twice", web, canvas, tmp_path / "WEB")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    rejects("--device cuda is not available", web, extra=("--device", "cuda"))
+    (canvas / "images/train_0001.png").unlink()
+    rejects("1 unusable image", web, canvas)
+    rewrite_records(canvas, lambda rec: rec["elements"][0].update(bbox=[0, 0, 5000, 10]))
+    rejects("outside 960x640", web, canvas)
+    rewrite_records(canvas, lambda rec: rec.update(elements=[]))
+    rejects("no visible elements", web, canvas)
+    rewrite_records(canvas, lambda rec: rec.update(split="test"))
+    rejects("training split is empty", web, canvas)
+
+
+def test_pretrain_stops_at_the_first_non_finite_step(sources, tmp_path, monkeypatch):
+    class BrokenLoss(UiLensLoss):
+        def forward(self, out, target):
+            losses = super().forward(out, target)
+            return {**losses, "total": losses["total"] * math.nan}
+
+    monkeypatch.setattr(pretrain_module, "UiLensLoss", BrokenLoss)
+    with pytest.raises(RuntimeError, match="non-finite loss or gradient at step 1 "):
+        pretrain_ui_base(pretrain_args(sources, tmp_path / "ui-base.pt"))
+    assert not list(tmp_path.iterdir())
+
+
+# --- transfer initialization -------------------------------------------------------------------
+
+
+def assert_only_loaded(before, after, source, prefixes):
+    """``after`` has the ``source`` weights under ``prefixes`` and is ``before`` elsewhere."""
+    for name, value in after.items():
+        assert torch.equal(value, (source if name.startswith(prefixes) else before)[name]), name
+    weight = "lateral.0.0.weight"  # random, unlike biases and BatchNorm
+    assert not torch.equal(before[weight], source[weight])
+
+
+@pytest.mark.parametrize(("scope", "prefixes"), [
+    ("trunk", TRUNK_PREFIXES), ("geometry", TRUNK_PREFIXES + GEOMETRY_PREFIXES),
+])
+def test_init_scope_loads_only_its_weights(ui_base, scope, prefixes):
+    source = torch.load(ui_base, map_location="cpu", weights_only=True)
+    torch.manual_seed(1)
+    fresh = UiLensNet(3, pretrained=False)
+    before = copy.deepcopy(fresh.state_dict())
+    meta = load_init_weights(fresh, ui_base, scope, expected_fpn_channels=64)
+    assert_only_loaded(before, fresh.state_dict(), source["model"], prefixes)
+    assert not torch.equal(before["wh.1.weight"], source["model"]["wh.1.weight"])
+    assert meta == {
+        "format": "uilens-ui-base", "scope": scope, "backbone": BACKBONE, "fpn_channels": 64,
+        "step": 4, "sources": source["sources"],
+        "loaded_tensors": sum(name.startswith(prefixes) for name in before),
+    }
+
+
+def test_init_scope_defaults_to_geometry(net, ui_base):
+    assert load_init_weights(copy.deepcopy(net), ui_base)["scope"] == "geometry"
+    args = build_parser().parse_args(["--dataset", "data", "--out", "lens"])
+    assert (args.init_from, args.init_scope) == (None, None)
+
+
+def record_starts(monkeypatch):
+    """The weights and the optimizer of every run, from just before its first step."""
+    starts = []
+
+    def record(net, optimizer, loss, step):
+        if step == 1:
+            starts.append((copy.deepcopy(net.state_dict()), copy.deepcopy(optimizer.state_dict())))
+        optimizer_step(net, optimizer, loss, step)
+
+    monkeypatch.setattr(train_module, "optimizer_step", record)
+    return starts
+
+
+@pytest.mark.parametrize("scope", [None, "trunk"])
+def test_train_from_ui_base_works_offline(ui_base, tmp_path, monkeypatch, scope):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    downloads, create_model = [], model_module.timm.create_model
+
+    def offline(name, pretrained=False, **kwargs):
+        downloads.append(pretrained)
+        return create_model(name, pretrained=False, **kwargs)
+
+    monkeypatch.setattr(model_module.timm, "create_model", offline)
+    starts = record_starts(monkeypatch)
+    out = tmp_path / "lens"
+    options = ["--init-scope", scope] if scope else []
+    small_run(root, out, "--steps", 1, "--pretrained", "--init-from", ui_base, *options)
+    assert downloads and not any(downloads)  # for training, and again for the export
+    source = torch.load(ui_base, map_location="cpu", weights_only=True)["model"]
+    # The first forward pass has already moved the BatchNorm statistics.
+    weights = [name for name in source if name.endswith((".weight", ".bias"))]
+    start, optimizer = starts[0]
+    assert all(torch.equal(start[k], source[k]) for k in weights if k.startswith(TRUNK_PREFIXES))
+    assert torch.equal(start["wh.1.weight"], source["wh.1.weight"]) == (scope is None)
+    assert not optimizer["state"]  # starts fresh
+
+    metrics = (out / "metrics.json").read_text()
+    assert str(ui_base.parent) not in metrics
+    report = json.loads(metrics)
+    assert report["init_from"]["format"] == "uilens-ui-base"
+    assert report["init_from"]["scope"] == (scope or "geometry")
+
+
+def test_training_without_init_from_is_unchanged(tmp_path, monkeypatch):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    monkeypatch.setattr(train_module, "load_init_weights", None)  # must not be called
+    starts = record_starts(monkeypatch)
+    report = small_run(root, tmp_path / "lens", "--steps", 1, "--seed", 5)
+    assert report["init_from"] is None
+    assert "init_from" not in report["config"]
+    for name in ("best.pt", "last.pt"):
+        config = torch.load(tmp_path / "lens" / name, weights_only=True)["config"]
+        assert "init_from" not in config
+    torch.manual_seed(5)
+    expected = UiLensNet(len(WEBAPP_ROLES), pretrained=False)
+    start, optimizer = starts[0]
+    for name, value in expected.named_parameters():
+        assert torch.equal(start[name], value), name
+    (group,) = optimizer["param_groups"]
+    assert len(group["params"]) == len([*expected.parameters()])
+    assert (group["lr"], group["weight_decay"]) == (lr_at(0, 1, report["lr"]), 1e-4)
+
+
+@pytest.mark.parametrize("winner", ["resumed", "new"])
+def test_resume_keeps_the_init_from_provenance(ui_base, tmp_path, monkeypatch, winner):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    first, second = tmp_path / "first", tmp_path / "second"
+    init_from = small_run(root, first, "--steps", 1, "--init-from", ui_base)["init_from"]
+    assert init_from["sources"]
+
+    def assert_recorded(out):
+        report = json.loads((out / "metrics.json").read_text())
+        assert report["init_from"] == report["config"]["init_from"] == init_from
+        for name in ("best.pt", "last.pt"):
+            config = torch.load(out / name, weights_only=True)["config"]
+            assert config["init_from"] == init_from, name
+
+    assert_recorded(first)
+    scores = iter([0.9, 0.2] if winner == "resumed" else [0.2, 0.9])
+    monkeypatch.setattr(train_module, "strict_selection_score", lambda _: next(scores))
+    report = small_run(root, second, "--steps", 2, "--resume", first / "last.pt")
+    assert report["exported_step"] == (1 if winner == "resumed" else 2)
+    assert_recorded(second)
+
+
+def test_a_lens_checkpoint_starts_one_with_other_roles(tmp_path):
+    root = write_dataset(tmp_path / "data", {"train": 2, "val": 1})
+    first = small_run(root, tmp_path / "first", "--steps", 1)
+    assert first["init_from"] is None
+    roles = ["slider", "knob"]
+
+    def rename(rec):
+        for i, el in enumerate(rec["elements"]):
+            el["role"] = roles[i % 2]
+
+    rewrite_records(root, rename)
+    best = tmp_path / "first/best.pt"
+    report = small_run(root, tmp_path / "second", "--steps", 1, "--roles", "slider,knob",
+                       "--init-from", best)
+    assert (report["init_from"]["format"], report["init_from"]["step"]) == ("uilens-train", 1)
+    assert json.loads((tmp_path / "second/lens.json").read_text())["roles"] == roles
+
+    torch.manual_seed(1)
+    fresh = UiLensNet(2, pretrained=False)
+    before = copy.deepcopy(fresh.state_dict())
+    load_init_weights(fresh, best)
+    source = torch.load(best, map_location="cpu", weights_only=True)["model"]
+    assert_only_loaded(before, fresh.state_dict(), source, TRUNK_PREFIXES + GEOMETRY_PREFIXES)
+
+
+def damage_model(name, change):
+    def damage(ckpt):
+        ckpt["model"][name] = change(ckpt["model"][name])
+    return damage
+
+
+def as_train_checkpoint(**config):
+    def damage(ckpt):
+        model = ckpt["model"]
+        ckpt.clear()
+        ckpt.update(model=model, config={"fpn_channels": 64, **config})
+    return damage
+
+
+def damage_source(**change):
+    return lambda ckpt: ckpt["sources"][0].update(change)
+
+
+BAD_SOURCES = [
+    (lambda ckpt: ckpt.pop("sources"), "sources must be a non-empty list"),
+    (lambda ckpt: ckpt.update(sources=[]), "sources must be a non-empty list"),
+    (lambda ckpt: ckpt.update(sources={"name": "web"}), "sources must be a non-empty list"),
+    (lambda ckpt: ckpt.update(sources=["web"]), "must have exactly the keys"),
+    (lambda ckpt: ckpt["sources"][1].pop("frames"), "must have exactly the keys"),
+    (damage_source(path="/Users/me/web"), "must have exactly the keys"),
+    *[
+        (damage_source(name=name), "name must be a folder name")
+        for name in ("/Users/me/web", "a\\b", "..", ".", "", "a\0b", 3)
+    ],
+    *[
+        (damage_source(frames=frames), "frames must be a positive")
+        for frames in (0, True, 2.0, torch.tensor(9))
+    ],
+    *[
+        (damage_source(dataset_sha256=digest), "dataset_sha256 must be 16")
+        for digest in ("0" * 15, "A" * 16, "0" * 64, 16, None)
+    ],
+]
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    (lambda ckpt: ckpt.update(format="other"), "unknown checkpoint format"),
+    (lambda ckpt: ckpt.update(format_version=2), "format_version 2"),
+    (lambda ckpt: ckpt.update(format_version=True), "format_version True"),
+    (lambda ckpt: ckpt.update(backbone="resnet18"), "backbone 'resnet18'"),
+    (lambda ckpt: ckpt.update(fpn_channels=32), "fpn_channels 32, expected 64"),
+    (lambda ckpt: ckpt.update(fpn_channels=torch.tensor(64)), "fpn_channels 64, expected 64"),
+    (lambda ckpt: ckpt.update(step=torch.tensor(35)), r"step tensor\(35\)"),
+    (lambda ckpt: ckpt.update(step=True), "step True"),
+    (lambda ckpt: ckpt.update(step=-1), "step -1"),
+    (lambda ckpt: ckpt.update(step="35"), "step '35'"),
+    *BAD_SOURCES,
+    (lambda ckpt: ckpt.pop("fpn_channels"), "does not record its fpn_channels"),
+    (lambda ckpt: ckpt.pop("format"), "not a UI-Base or uilens-train checkpoint"),
+    (lambda ckpt: ckpt.pop("model"), "not a UI-Base or uilens-train checkpoint"),
+    (as_train_checkpoint(fpn_channels=32), "fpn_channels 32, expected 64"),
+    (as_train_checkpoint(backbone="resnet18"), "backbone 'resnet18'"),
+    (lambda ckpt: ckpt["model"].pop("smooth.0.0.0.weight"), "missing .*smooth.0.0.0.weight"),
+    (lambda ckpt: ckpt["model"].update({"lateral.9.x": torch.ones(1)}), "unexpected .*lateral.9.x"),
+    (lambda ckpt: ckpt["model"].update({"junk.foo": torch.ones(1)}), "unexpected .*junk.foo"),
+    (lambda ckpt: ckpt["model"].update({7: torch.ones(1)}), "weights without a name"),
+    (damage_model("lateral.0.0.weight", lambda t: t[:, :1]), "lateral.0.0.weight has shape"),
+    (damage_model("lateral.0.0.weight", lambda t: t.tolist()), "is a list, expected a tensor"),
+    (
+        damage_model(
+            "lateral.0.0.weight", lambda t: torch.quantize_per_tensor(t, 0.1, 0, torch.qint8)
+        ),
+        "is quantized",
+    ),
+    (damage_model("lateral.0.1.num_batches_tracked", torch.Tensor.to_sparse), "torch.sparse_coo"),
+    (damage_model("lateral.0.1.num_batches_tracked", lambda t: t.to("meta")), "has no data"),
+    (
+        damage_model("lateral.0.0.weight", lambda t: torch.full_like(t.double(), 1e100)),
+        "has dtype torch.float64",
+    ),
+    (
+        damage_model("lateral.0.0.weight", lambda t: t.to(torch.complex64) * math.nan),
+        "has dtype torch.complex64",
+    ),
+    (damage_model("lateral.0.0.weight", lambda t: t * math.nan), "non-finite values"),
+    (damage_model("lateral.3.1.running_var", lambda t: t + math.inf), "non-finite values"),
+])
+def test_init_rejects_unfit_checkpoints_before_any_change(net, ui_base, tmp_path, damage, message):
+    ckpt = torch.load(ui_base, map_location="cpu", weights_only=True)
+    damage(ckpt)
+    path = tmp_path / "damaged.pt"
+    torch.save(ckpt, path)
+    target = copy.deepcopy(net)
+    with pytest.raises(ValueError, match=message):
+        load_init_weights(target, path, expected_fpn_channels=64)
+    for name, value in net.state_dict().items():
+        assert torch.equal(value, target.state_dict()[name]), name
+
+
+def test_init_always_checks_the_network_width(net, ui_base, tmp_path):
+    ckpt = torch.load(ui_base, map_location="cpu", weights_only=True)
+    path = tmp_path / "damaged.pt"
+    torch.save({**ckpt, "fpn_channels": 13}, path)
+    for expected in (None, 64):
+        with pytest.raises(ValueError, match="has fpn_channels 13, expected 64"):
+            load_init_weights(net, path, expected_fpn_channels=expected)
+    with pytest.raises(ValueError, match="the network has fpn_channels 64, expected 13"):
+        load_init_weights(net, path, expected_fpn_channels=13)
+
+
+def test_trunk_scope_still_checks_all_names_in_a_ui_base_file(net, ui_base, tmp_path):
+    path = tmp_path / "damaged.pt"
+    for name, message in (("junk.foo", "unexpected .*junk.foo"), ("wh.1.bias", "missing .*wh.1")):
+        ckpt = torch.load(ui_base, map_location="cpu", weights_only=True)
+        if ckpt["model"].pop(name, None) is None:
+            ckpt["model"][name] = torch.ones(1)
+        torch.save(ckpt, path)
+        with pytest.raises(ValueError, match=message):
+            load_init_weights(net, path, "trunk")
+
+
+def test_init_rejects_damaged_files_and_unknown_scopes(net, ui_base, tmp_path):
+    path = tmp_path / "damaged.pt"
+    for content in (b"", b"not a checkpoint", ui_base.read_bytes()[:-1000]):
+        path.write_bytes(content)
+        with pytest.raises(ValueError, match="not a readable checkpoint"):
+            load_init_weights(net, path)
+    with pytest.raises(FileNotFoundError):
+        load_init_weights(net, tmp_path / "missing.pt")
+    with pytest.raises(ValueError, match="unknown init scope: heads"):
+        load_init_weights(net, ui_base, "heads")
+
+
+def test_failed_init_leaves_no_output(ui_base, tmp_path):
+    root = write_dataset(tmp_path / "data", {"train": 1, "val": 1})
+    with pytest.raises(ValueError, match="fpn_channels 64, expected 32"):
+        small_run(root, tmp_path / "lens", "--init-from", ui_base, "--fpn-channels", 32)
+    assert not (tmp_path / "lens").exists()
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    (("--init-from", "a.pt", "--resume", "b.pt"), "--init-from and --resume cannot be used"),
+    (("--init-scope", "trunk"), "--init-scope requires --init-from"),
+    (("--init-scope", "geometry"), "--init-scope requires --init-from"),
+    (("--resume", "b.pt", "--init-scope", "trunk"), "--init-scope requires --init-from"),
+    (("--init-from", ""), "--init-from needs a checkpoint path"),
+    (("--init-from", " ", "--init-scope", "trunk"), "--init-from needs a checkpoint path"),
+])
+def test_preflight_rejects_misleading_init_options(capsys, options, message):
+    argv = ["--dataset", "missing", "--out", "lens", "--device", "cpu", *options]
+    with pytest.raises(SystemExit) as error:
+        train_module.main(argv)
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err

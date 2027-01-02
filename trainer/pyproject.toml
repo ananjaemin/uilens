@@ -22,6 +22,7 @@ dev = ["pytest>=8"]
 
 [project.scripts]
 uilens-train = "uilens_trainer.train:main"
+uilens-pretrain = "uilens_trainer.pretrain:main"
 uilens-export = "uilens_trainer.export_onnx:main"
 uilens-eval = "uilens_trainer.eval:main"
 

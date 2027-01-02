@@ -13,6 +13,7 @@ Every measurement, caveat and command behind the [README](../README.md) ([한국
 | [24-step multi-flow QA](#multiflow-qa) | How do tokens and time add up over one long session? |
 | [Redesign drift and `--resume`](#drift-resume) | What does a full redesign cost, and how fast does the lens recover? |
 | [`v0.2.1` upgrades](#v021-upgrades) | What do ROI routing, INT8, raw pixels, `skipIdentical` and the local resume schedule change? |
+| [Cross-app pretraining (`UI-Base`)](#ui-base) | Does a lens need fewer frames or steps when it starts from other apps instead of ImageNet? |
 | [`Harborlight`](#rive-harborlight) | Can the lens read and operate Rive state machines? |
 | [Native Android](#native-android) | Stock Settings against `uiautomator`, `Maestro`, `agent-device` and a VLM |
 | [Native iOS](#native-ios) | Stock Settings and a live Safari `<canvas>` ride on iOS 27.3 |
@@ -434,6 +435,87 @@ The same redesign and the same 60 `v2` + 24 `v1` frames as [above](#drift-resume
 - **It is a trade, not a free win.** `local` with the higher learning rate gains `0.036` on the new design and loses `0.030` on the old one. Its `v1` screen-state F1 also drops, to `0.956–0.985`. Use it when the old design is going away. Keep `global` or `--lr 3e-4` when both must keep working.
 - **The schedule does not make training faster.** The [`v0.2.0` run](#drift-resume) took `51.5 s`. Both schedules now take `43–44 s`, because `v0.2.1` runs `validate()` in batches on MPS.
 - **Still one redesign.** The three seeds show training noise, not how other redesigns behave.
+
+<a id="ui-base"></a>
+
+## Cross-app pretraining (UI-Base)
+
+`uilens-pretrain` trains the backbone, FPN and box heads on several apps. `uilens-train --init-from` then starts a lens from those weights instead of ImageNet. This section compares the two starts on four apps that the pretraining never saw. Unreleased: it is on the development branch, not in `v0.2.1`.
+
+- **Pretraining:** the `train` splits of six demos in this repo (`canvas`, `studio`, `map-booking-clean`, `mobile-canvas`, `rive-demo`, `webapp`), 900 steps at batch 4, `79.3 s` of training on an M1 Max with MPS. It starts from ImageNet itself. The demos are Apache-2.0, except for three MIT `.riv` files in `rive-demo` ([licenses](../demos/rive-demo/NOTICE.md)).
+- **Splits:** training frames that share a `screenGroup`, an identical image (SHA-256) or a near-duplicate screen with a `val` or `test` frame were removed. After that, no test image and no test screen group is left in `train`.
+- **Runs:** 3 paired seeds (`17`, `29`, `43`) at batch 8 and `--lr 3e-4`. In the few-shot runs the seed also picks the frames. Both starts get the same frames, steps and seed, and each run keeps the checkpoint with the best `val` score.
+- **Scores:** strict F1 (IoU ≥ 0.50 and the right role) at a fixed threshold of `0.35`, on the test split. "Calibrated" uses the threshold picked on `val`. Android has only 2 `val` frames, too few to calibrate, so both columns are the same there.
+
+### Few labeled frames
+
+Means of 3 seeds, ImageNet → `UI-Base`. "Seeds" counts the seeds where `UI-Base` has the higher strict F1.
+
+| App, training frames / steps | Strict F1 | Change | Seeds | F1 at IoU ≥ 0.75 | Calibrated strict F1 |
+|---|---:|---:|---:|---:|---:|
+| iOS Settings v2, 30 / 300 | `0.2790 → 0.7925` | **`+51.35 pp`** | `3/3` | `0.2704 → 0.7340` | `0.2842 → 0.7755` |
+| Android Settings, 20 / 300 | `0.3732 → 0.5295` | **`+15.63 pp`** | `3/3` | `0.2680 → 0.3457` | `0.3732 → 0.5295` |
+| Excalidraw, 20 / 400 | `0.5899 → 0.6010` | `+1.11 pp` | `3/3` | `0.4982 → 0.5243` | `0.5838 → 0.6041` |
+| Excalidraw, 40 / 400 | `0.6852 → 0.6848` | `-0.05 pp` | `2/3` | `0.6246 → 0.6211` | `0.6963 → 0.6862` |
+| Carbon Storybook, 40 / 600 | `0.1484 → 0.1369` | `-1.15 pp` | `1/3` | `0.0000 → 0.0258` | `0.1792 → 0.1844` |
+
+### All training frames
+
+| App, training frames / steps | Strict F1 | Change | Seeds | F1 at IoU ≥ 0.75 | Calibrated strict F1 |
+|---|---:|---:|---:|---:|---:|
+| Excalidraw, 70 / 400 | `0.7050 → 0.7180` | `+1.29 pp` | `2/3` | `0.6437 → 0.6738` | `0.7326 → 0.7305` |
+| Android Settings, 43 / 450 | `0.7304 → 0.7939` | `+6.36 pp` | `1/3` | `0.4881 → 0.5401` | `0.7304 → 0.7939` |
+| iOS Settings v2, 45 / 600 | `0.8467 → 0.8514` | `+0.47 pp` | `1/3` | `0.8063 → 0.8039` | `0.8596 → 0.8432` |
+| Carbon Storybook, 112 / 600 | `0.2050 → 0.1365` | **`-6.85 pp`** | `1/3` | `0.0636 → 0.0395` | `0.2286 → 0.1787` |
+
+- **It helps most on native mobile with few frames and a short run.** Both Settings apps improve on every seed there.
+- **The big iOS gain is mostly a faster start.** With 45 frames and 600 steps, ImageNet catches up: `0.8467` against `0.8514`, and it wins 2 of 3 seeds. That run has both more frames (30 → 45) and more steps (300 → 600), and the two effects were not measured separately. Read `+51.35 pp` as what you save on a small budget, not as a better final lens.
+- **The full Android gain comes from one seed.** Seed 17 goes from `0.6258` to `0.8325`. The other two are slightly lower with `UI-Base`.
+- **Excalidraw barely changes,** and the calibrated score is slightly lower on 40 and 70 frames.
+- **Carbon Storybook gets worse** on all its frames. Each story shows one isolated component, unlike the full screens in the demos. Both starts score low here, and seeds vary a lot: with 40 frames `UI-Base` scores `0.2857`, `0.1250` and `0.0000`. The test split has only 41 boxes.
+
+**So `--init-from` is opt-in, and ImageNet stays the default.**
+
+### What was tried and dropped
+
+One seed (`17`), strict F1 at `0.35`. The first table uses the frames and steps of the few-shot table, at batch 8:
+
+| Start | iOS v2, 30 | Android, 20 | Excalidraw, 40 | Carbon, 40 |
+|---|---:|---:|---:|---:|
+| ImageNet | `0.3014` | `0.2714` | `0.6922` | `0.1509` |
+| `webapp` demo only (900 steps), `geometry` | `0.7931` | `0.5658` | `0.6791` | **`0.3448`** |
+| Six demos, `trunk` | `0.8108` | `0.4865` | `0.7054` | `0.1132` |
+| **Six demos, `geometry`** (`UI-Base`) | **`0.8571`** | **`0.6211`** | **`0.7055`** | `0.2857` |
+
+- **`geometry` is the default scope.** Loading the box heads as well as the trunk adds `17.25 pp` on Carbon, `13.46 pp` on Android and `4.63 pp` on iOS. On Excalidraw strict F1 is level, and F1 at IoU ≥ 0.75 rises by `0.87 pp`. A likely reason is that box sizes carry over between apps, so a few frames do not have to teach them again.
+- **Six demos beat `webapp` alone** on iOS, Android and Excalidraw. On Carbon `webapp` alone is better at `0.35`, and six demos are better with calibrated thresholds (`0.3279` against `0.3175`).
+
+Three more ideas lost in an earlier, shorter round: batch 4, 400 steps on Excalidraw and Carbon, 250 on Android and iOS. Its scores cannot be compared with the tables above.
+
+- **A separate role head per demo**, instead of one shared "control" heatmap. With `geometry` it was worse on all four apps: `0.7544 → 0.2778` on iOS, `0.4571 → 0.2857` on Android, `0.6651 → 0.6245` on Excalidraw and `0.0400 → 0.0000` on Carbon.
+- **A lower learning rate (`0.3×`) for the pretrained backbone and FPN.** With `trunk`, Excalidraw fell from `0.6690` to `0.4628`, below ImageNet at `0.6420`. Carbon fell from `0.0400` to `0.0000`, where ImageNet also scored `0.0000`.
+- **Only the five `<canvas>` demos, without `webapp`.** With `trunk` it never beat ImageNet: `0.2308` against `0.2466` on iOS, `0.6147` against `0.6420` on Excalidraw, and equal on Android and Carbon.
+
+### ONNX check
+
+Two seed 17 pairs from the few-shot table, exported to FP32 and INT8 and scored on the same test frames with ONNX Runtime on the CPU:
+
+| Lens | Strict F1, FP32 → INT8 | F1 at IoU ≥ 0.75, FP32 → INT8 | ONNX median, FP32 → INT8 |
+|---|---:|---:|---:|
+| Excalidraw 40, ImageNet | `0.6922 → 0.6805` | `0.6487 → 0.6389` | `21.12 → 12.29 ms` |
+| Excalidraw 40, `UI-Base` | `0.7055 → 0.6931` | `0.6571 → 0.6601` | `21.21 → 13.07 ms` |
+| iOS v2 30, ImageNet | `0.3014 → 0.3014` | `0.3014 → 0.2466` | `17.65 → 9.78 ms` |
+| iOS v2 30, `UI-Base` | `0.8571 → 0.8403` | `0.8235 → 0.7899` | `16.75 → 10.40 ms` |
+
+Every lens is `6.46 MB` in FP32 and `2.24 MB` in INT8, because the start changes the weights and not the network. The FP32 scores match PyTorch. INT8 costs up to `1.68 pp` of strict F1 and up to `5.48 pp` at IoU ≥ 0.75.
+
+> [!NOTE]
+> - **Small tests.** The test splits have 9 iOS, 15 Android, 20 Excalidraw and 19 Carbon frames. Three seeds show training noise, not how other apps behave.
+> - **The choice of `geometry` and the few-shot table share data.** The batch 8 comparison used the same test frames, and its seed 17 runs are also the seed 17 runs of the few-shot table, except for Excalidraw with 20 frames. On the other two seeds alone, Android gains `8.62` and `3.29 pp`, and iOS gains `51.77` and `46.70 pp`.
+> - **One pretraining run,** with seed 0. How much `UI-Base` itself varies was not measured.
+> - **These are short runs,** made to compare two starts. Do not compare them with the lenses in other sections.
+> - iOS Settings ran in the Simulator and Android Settings in an emulator.
+> - The captured target apps and the comparison scripts are not in the repo. The [pretraining commands](../trainer/README.md#pretraining-on-other-apps) are.
 
 <a id="rive-harborlight"></a>
 

@@ -5,6 +5,30 @@ All notable changes to uilens are listed here. The format follows
 `@uilens/capture` and `uilens-trainer` share one version. The full contracts are in
 [`docs/SPEC.md`](docs/SPEC.md).
 
+## [Unreleased]
+
+### Added
+
+**Trainer**
+
+- `uilens-pretrain` trains one shared set of starting weights, `UI-Base`, on the datasets of several
+  apps.
+- `uilens-train --init-from` starts a new lens from a `UI-Base` file, or from the `best.pt` or
+  `last.pt` of another lens, whatever its roles. `--init-scope geometry` (default) loads the
+  backbone, the FPN and the box heads. `trunk` leaves out the box heads. `metrics.json` and
+  the checkpoints record the source in `init_from`, also after `--resume`.
+
+`--init-from` is opt-in, and ImageNet weights stay the default. Mean strict F1 over 3 paired seeds on
+apps the pretraining never saw:
+
+- Android Settings, 20 frames and 300 steps: `0.3732` to `0.5295`.
+- iOS Settings, 30 frames and 300 steps: `0.2790` to `0.7925`. With 45 frames and 600 steps ImageNet
+  catches up: `0.8467` against `0.8514`.
+- Excalidraw: between `-0.05` and `+1.29` points, which is close to no change.
+- Carbon Storybook, 112 frames: worse, `0.2050` to `0.1365`.
+
+See [Cross-app pretraining](docs/BENCHMARKS.md#ui-base) for every table and caveat.
+
 ## [0.2.1] - 2027-01-02
 
 ### Added

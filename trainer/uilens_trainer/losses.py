@@ -66,19 +66,24 @@ def masked_giou_loss(
 
 
 class UiLensLoss(nn.Module):
-    """The ``giou`` loss is computed and reported only when ``giou_weight`` is positive."""
+    """The ``giou`` loss is computed and reported only when ``giou_weight`` is positive.
+
+    ``state_losses=False`` leaves out both state heads, for data whose states are not labeled.
+    """
 
     def __init__(
         self,
         elem_states: list[str] = ELEM_STATES,
         giou_weight: float = 1.0,
         focal_denom: str = "batch",
+        state_losses: bool = True,
     ) -> None:
         super().__init__()
         if focal_denom not in FOCAL_DENOMS:
             raise ValueError(f"unknown focal denominator: {focal_denom}")
         self.giou_weight = giou_weight
         self.focal_denom = focal_denom
+        self.state_losses = state_losses
         weight = torch.tensor([RARE_POS_WEIGHT.get(s, 2.0) for s in elem_states])
         self.register_buffer("elem_pos_weight", weight.view(1, -1, 1, 1))
 
@@ -96,18 +101,19 @@ class UiLensLoss(nn.Module):
             "hm": focal_loss(out["hm"], target["hm"], denom=self.focal_denom),
             "wh": at_centers((wh - target["wh"]).abs()),
             "reg": at_centers((reg - target["reg"]).abs()),
-            "elem_state": at_centers(
+        }
+        if self.state_losses:
+            losses["elem_state"] = at_centers(
                 F.binary_cross_entropy_with_logits(
                     out["elem_state"],
                     target["elem_state"],
                     pos_weight=self.elem_pos_weight,
                     reduction="none",
                 )
-            ),
-            "screen_state": F.binary_cross_entropy_with_logits(
+            )
+            losses["screen_state"] = F.binary_cross_entropy_with_logits(
                 out["screen_state"], target["screen_state"]
-            ),
-        }
+            )
         total = sum(LOSS_WEIGHTS[k] * v for k, v in losses.items())
         if self.giou_weight > 0:
             losses["giou"] = masked_giou_loss(
