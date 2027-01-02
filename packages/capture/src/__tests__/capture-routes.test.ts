@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { chromium, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { scrollPage, withBrowser } from "../browser.js";
 import { captureGeneric } from "../capture-generic.js";
@@ -385,6 +385,23 @@ describe("captureRoutes prefetching", () => {
     expect((await readFrames(out)).map(({ meta }) => meta!.screenGroup)).toEqual(Array(6).fill("/a"));
     expect(contexts).toMatchObject({ opened: 4 + 6, live: 0 });
     expect(contexts.peak).toBeLessThanOrEqual(4);
+  });
+
+  it("leaves out only the page whose screenshot the browser refuses", async ({ expect, onTestFinished }) => {
+    const { dir, out, messages, log } = await setUp();
+    onTestFinished(dir.remove);
+    await withBrowser(async (browser) => {
+      const proto = Object.getPrototypeOf(await browser.newPage()) as Page;
+      const original = proto.screenshot;
+      vi.spyOn(proto, "screenshot").mockImplementation(function (this: Page, options) {
+        // What Chromium on Linux sometimes answers when the page is replaced at that moment.
+        if (this.url().endsWith("/b")) return Promise.reject(new Error("page.screenshot: Protocol error (Page.captureScreenshot): Unable to capture screenshot\nCall log:\n  - taking page screenshot"));
+        return original.call(this, options);
+      });
+    });
+    await captureRoutes({ out, url, routes: ["/b", "/a"], log });
+    expect(messages).toEqual(["Left out /b: the browser could not take its screenshot"]);
+    expect(groupsOf(await readFrames(out))).toEqual(["/a"]);
   });
 
   it("captures pages behind redirects, even when the clock lags behind the browser", async ({ expect, onTestFinished }) => {

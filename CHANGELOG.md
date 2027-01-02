@@ -29,6 +29,13 @@ apps the pretraining never saw:
 
 See [Cross-app pretraining](docs/BENCHMARKS.md#ui-base) for every table and caveat.
 
+### Fixed
+
+**Capture**
+
+- `--routes` and `--storybook` no longer stop the whole run when Chromium answers `Unable to capture
+  screenshot`, for example because a page is replaced at that moment. The page is reported and left out.
+
 ## [0.2.1] - 2027-01-02
 
 ### Added

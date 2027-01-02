@@ -107,6 +107,12 @@ class PageError extends Error {}
 
 const NAVIGATED_AWAY = "it navigated away during the capture";
 
+/**
+ * Chromium gives this error, among others, when a page is replaced while its picture is taken. It does
+ * not say so, so the page is left out without naming a cause.
+ */
+const isScreenshotFailure = (error: unknown) => /unable to capture screenshot/i.test(String(error));
+
 async function openTarget(page: Page, { url, story }: Target): Promise<void> {
   const navigations: number[] = [];
   const onRequest = (request: Request) => {
@@ -299,7 +305,10 @@ export async function captureRoutes(options: RoutesCaptureOptions): Promise<Capt
             else if (follows === false) looksSame = true;
           }
         } catch (error) {
-          const reason = error instanceof PageError ? error.message : isNavigationAbort(error) ? NAVIGATED_AWAY : undefined;
+          const reason = error instanceof PageError ? error.message
+            : isNavigationAbort(error) ? NAVIGATED_AWAY
+            : isScreenshotFailure(error) ? "the browser could not take its screenshot"
+            : undefined;
           if (reason === undefined) throw error;
           log(`Left out ${target.name}: ${reason}`);
           dropped = jobs.filter((other) => other.target === target);
