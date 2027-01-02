@@ -273,7 +273,7 @@ else console.log(reason ?? seen.fallbackReasons);                     // "missin
 
 기본은 CPU 실행입니다. Apple Silicon에서 같은 화면을 오래 반복해서 읽는다면 `UiLensEngine.load(dir, { execution: "coreml" })`로 모델 실행을 약 `4–5×` 빠르게 할 수 있습니다. 처음에 약 `0.5초`가 더 걸려 31–43프레임은 돌려야 이득입니다. [언제 쓰면 좋은지](./docs/BENCHMARKS.md#coreml)
 
-실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM 라벨](./examples/recipes/playwright-dom-labels.mjs) · [Playwright 픽스처](./examples/recipes/playwright-fixture.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
+실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM 라벨](./examples/recipes/playwright-dom-labels.mjs) · [Playwright 픽스처](./examples/recipes/playwright-fixture.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [캔버스 버튼을 글자로 찾아 누르는 iOS 앱](./examples/ios-text/README.md) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
 
 <details>
 <summary><b>에이전트가 MCP로 받는 결과: 실제 모달 화면의 압축 텍스트</b></summary>

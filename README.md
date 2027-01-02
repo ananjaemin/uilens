@@ -273,7 +273,7 @@ Check both. `selectTarget()` judges only the target. `needsFallback` covers the 
 
 It runs on the CPU. In long loops on Apple Silicon, `UiLensEngine.load(dir, { execution: "coreml" })` runs the model about `4–5×` faster after `0.5 s` of setup, which takes 31–43 frames to earn back. [When it helps](./docs/BENCHMARKS.md#coreml).
 
-Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM labels](./examples/recipes/playwright-dom-labels.mjs) · [Playwright fixture](./examples/recipes/playwright-fixture.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
+Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM labels](./examples/recipes/playwright-dom-labels.mjs) · [Playwright fixture](./examples/recipes/playwright-fixture.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [iOS app that presses canvas buttons by their text](./examples/ios-text/README.md) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
 
 <details>
 <summary><b>What your agent sees over MCP: a real modal screen in compact text</b></summary>

@@ -200,7 +200,7 @@ The lens returns roles, states and positions. It does not read text. Get the tex
 | `<canvas>`, custom views, or what a modal hides | `uilens` MCP |
 | A visible element you can only tell apart by its name | `uilens` MCP for the element, then the other tool for its label |
 
-**3. No DOM or accessibility tree: `<canvas>`, Rive, or a lens embedded in your app.** Run OCR in the host app, after the lens, when a label is needed.
+**3. No DOM or accessibility tree: `<canvas>`, Rive, or a lens embedded in your app.** Run OCR in the host app, after the lens, when a label is needed. The [iOS demo app](../ios-text/README.md) does this with Apple Vision, all on the device.
 
 | Platform | OCR |
 |---|---|
