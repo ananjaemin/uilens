@@ -40,8 +40,8 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
-      - name: Test benchmark helpers
-        run: node --test benchmarks/lib/android-stream.test.mjs benchmarks/bench-perf-helpers.test.mjs
+      - name: Test benchmark helpers and recipes
+        run: node --test benchmarks/lib/android-stream.test.mjs benchmarks/bench-perf-helpers.test.mjs examples/recipes/playwright-dom-labels.test.mjs
 
   python-trainer:
     name: Python trainer

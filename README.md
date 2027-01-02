@@ -273,7 +273,7 @@ Check both. `selectTarget()` judges only the target. `needsFallback` covers the 
 
 It runs on the CPU. In long loops on Apple Silicon, `UiLensEngine.load(dir, { execution: "coreml" })` runs the model about `4–5×` faster after `0.5 s` of setup, which takes 31–43 frames to earn back. [When it helps](./docs/BENCHMARKS.md#coreml).
 
-Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [Playwright fixture](./examples/recipes/playwright-fixture.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
+Working code: [Playwright auto-capture](./examples/recipes/playwright-auto-capture.mjs) · [Playwright hybrid](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM labels](./examples/recipes/playwright-dom-labels.mjs) · [Playwright fixture](./examples/recipes/playwright-fixture.mjs) · [`agent-device` loop](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP config](./examples/recipes/mcp-config.json) · [4-layer QA loop](./examples/hybrid-qa-loop/run.mjs) · [all recipes](./examples/recipes/README.md)
 
 <details>
 <summary><b>What your agent sees over MCP: a real modal screen in compact text</b></summary>
@@ -330,7 +330,7 @@ The model is `MobileNetV4-Small + FPN + CenterNet` with extra heads for element 
 - **Apps you did not train on:** use [AetherUI](https://github.com/minpeter/aether) or a frontier VLM.
 - **Full redesigns:** recapture and warm-start with `--resume`. In our [redesign test](./docs/BENCHMARKS.md#drift-resume) F1 came back to `0.880`, or `0.916` with the [`v0.2.1` options](./docs/BENCHMARKS.md#v021-resume), not to the original `0.963`.
 - **Tiny look-alike map pins:** `Wayfare Clean` finishes `19/45` rides and falls back safely on the rest. Let a VLM take those steps.
-- **Reading text:** there is no OCR. Pair it with the DOM, `agent-device` or OCR.
+- **Reading text:** there is no OCR. [Pair it with the DOM, `agent-device` or OCR](./examples/recipes/README.md#reading-text-and-pairing-with-other-tools).
 - **Business-logic judgment:** whether the copy or the price is right is still a job for a frontier LLM.
 
 ---

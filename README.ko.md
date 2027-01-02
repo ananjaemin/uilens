@@ -273,7 +273,7 @@ else console.log(reason ?? seen.fallbackReasons);                     // "missin
 
 기본은 CPU 실행입니다. Apple Silicon에서 같은 화면을 오래 반복해서 읽는다면 `UiLensEngine.load(dir, { execution: "coreml" })`로 모델 실행을 약 `4–5×` 빠르게 할 수 있습니다. 처음에 약 `0.5초`가 더 걸려 31–43프레임은 돌려야 이득입니다. [언제 쓰면 좋은지](./docs/BENCHMARKS.md#coreml)
 
-실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [Playwright 픽스처](./examples/recipes/playwright-fixture.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
+실행 예제: [Playwright 자동 캡처](./examples/recipes/playwright-auto-capture.mjs) · [Playwright 하이브리드](./examples/recipes/playwright-hybrid.mjs) · [Playwright DOM 라벨](./examples/recipes/playwright-dom-labels.mjs) · [Playwright 픽스처](./examples/recipes/playwright-fixture.mjs) · [`agent-device` 루프](./examples/recipes/agent-device-loop.sh) · [Playwright + uilens MCP 설정](./examples/recipes/mcp-config.json) · [4-Layer QA 루프](./examples/hybrid-qa-loop/run.mjs) · [전체 레시피](./examples/recipes/README.md)
 
 <details>
 <summary><b>에이전트가 MCP로 받는 결과: 실제 모달 화면의 압축 텍스트</b></summary>
@@ -332,7 +332,7 @@ elements:
 - **학습하지 않은 앱:** [AetherUI](https://github.com/minpeter/aether)나 Frontier VLM을 쓰세요.
 - **전면 리뉴얼:** 다시 캡처해 `--resume`으로 증분 학습하세요. [리뉴얼 테스트](./docs/BENCHMARKS.md#drift-resume)에서 F1은 `0.880`까지, [`v0.2.1` 옵션](./docs/BENCHMARKS.md#v021-resume)을 쓰면 `0.916`까지 회복됐고, 원래의 `0.963`에는 미치지 못했습니다.
 - **작고 비슷한 지도 핀:** `Wayfare Clean`에서 `19/45`만 완주하고 나머지는 안전하게 폴백합니다. 그 스텝은 VLM에 맡기세요.
-- **텍스트 읽기:** OCR이 없습니다. DOM, `agent-device`, OCR과 함께 쓰세요.
+- **텍스트 읽기:** OCR이 없습니다. [DOM, `agent-device`, OCR과 함께 쓰세요](./examples/recipes/README.md#reading-text-and-pairing-with-other-tools).
 - **비즈니스 로직 판단:** 카피나 가격이 맞는지는 여전히 프론티어 LLM의 몫입니다.
 
 ---

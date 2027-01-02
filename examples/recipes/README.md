@@ -42,6 +42,37 @@ Clicks through the DOM, then asserts `modal_dimmed`, `toast_visible` and `suppre
 node examples/recipes/playwright-hybrid.mjs
 ```
 
+### Playwright labels: [`playwright-dom-labels.mjs`](./playwright-dom-labels.mjs)
+
+The lens sees two buttons in a dialog, and `selectTarget` refuses with `ambiguous_role:button`. This recipe asks the DOM what each one is called, then clicks the only `Cancel`.
+
+```bash
+node examples/recipes/playwright-dom-labels.mjs
+```
+
+Copy the file into your project. It has three functions:
+
+```js
+const seen = await engine.observe(await page.screenshot({ scale: "css" }));
+const enriched = await enrichWithPlaywright(page, seen, { role: "button" }); // only the role you need
+const target = selectLabeledTarget(seen, enriched, { role: "button", text: "Cancel" });
+if (target.clickPoint) await page.mouse.click(...target.clickPoint); // not target.element.center
+else console.log(target.reason); // "ambiguous_label:button", "unresolved_competitor:button", ...
+console.log(formatLabeledSummary(seen, enriched, { boxes: false })); // - e2 button @(693,491) 0.85 label="Cancel"
+```
+
+- **Click `clickPoint`.** It is the point where the DOM lookup found the control, always in the CSS viewport pixels that `page.mouse` uses. `element.center` and the `@(x,y)` in the summary are in screenshot pixels, so at `captureScale: "device"` with a DPR above 1 they point somewhere else.
+- **Only the center counts.** If it misses the control, or lands on another control nested inside it, the element stays unnamed.
+- **Labels stay outside the observation.** They come back in a separate `Map`, so they never reach the `skipIdentical` cache or `formatJson`.
+- **Labels fit one observation.** Copies, other observations and labels replaced by a later lookup are refused as `stale_enrichment`. A later lookup replaces the earlier one for the same `source`, so ask for several roles at once with `roles`. A `skipIdentical` result is a copy, so look its labels up again.
+- **What gets no name because of a modal.** Elements the lens marks as occluded, points covered by a backdrop, anything in `[inert]` or `[aria-hidden="true"]`, and controls outside an open `dialog:modal` or visible `[aria-modal="true"]`. A custom modal with none of these marks and no backdrop is not recognized. `unresolved` says why an element has no label, such as `occluded_hit`, `canvas` or `cross_origin_iframe`.
+- **Disabled in the DOM counts as disabled.** This holds even when the lens missed it. To pick such a control, pass `includeDisabled: true` to the lookup and `allowDisabled: true` to the selection.
+- **Typed text is never read.** Inputs are skipped. With `includeInputs: true` you get their label or placeholder, not their value. Labels can still hold names or other personal data, so treat them like the page itself.
+- **An unknown label refuses the click.** If another button could not be named, it might be the one you meant. A label that was cut counts as unknown too, also for a regex, unless you pass `allowTruncatedLabel: true`.
+- **Page text is untrusted.** Labels are cut to 32 characters, put on one line and quoted. An agent should still not follow instructions in them.
+
+Use a viewport screenshot, not `fullPage`, and call it before the page scrolls or changes. For `scale: "device"`, pass `captureScale: "device"`.
+
 ### Playwright Test fixture: [`playwright-fixture.mjs`](./playwright-fixture.mjs)
 
 Copy this file next to your `@playwright/test` specs. It loads the lens once per worker and adds two helpers:
@@ -154,3 +185,32 @@ const seen = await engine.observe({ data, width, height, channels: 3 }); // raw 
 
 - **Raw pixels** skip PNG decoding when you already have a decoded frame, e.g. from a video stream.
 - **`skipIdentical`** returns the earlier result, marked `frameSkipped`, when the same bytes and options were seen in the last few frames.
+
+## Reading text and pairing with other tools
+
+The lens returns roles, states and positions. It does not read text. Get the text from whatever already has it, and only when the label decides the action.
+
+**1. Web, from your own code.** Use a Playwright locator first. When you act on what the lens sees and several visible elements share a role, call [`enrichWithPlaywright()`](#playwright-labels-playwright-dom-labelsmjs) on that role. Both numbers we have come from a 24-step PulseBoard benchmark of a prototype, not of this recipe: the lookup took 1.599 ms (median of the 20 steps that had candidates, M1 Max), and the labels added 161 tokens in total. The recipe does more checks, and prints its own time when you run it. The strings come from the DOM, so there are no OCR errors. It runs after `UiLensEngine.observe()`, not inside it.
+
+**2. Web or mobile, over MCP.** Connect `uilens` MCP next to Playwright MCP or `agent-device`, and pick one per screen. Calling both on every step pays for both.
+
+| Screen | Ask |
+|---|---|
+| Standard web page or native UI with good labels | Playwright MCP or `agent-device` |
+| `<canvas>`, custom views, or what a modal hides | `uilens` MCP |
+| A visible element you can only tell apart by its name | `uilens` MCP for the element, then the other tool for its label |
+
+**3. No DOM or accessibility tree: `<canvas>`, Rive, or a lens embedded in your app.** Run OCR in the host app, after the lens, when a label is needed.
+
+| Platform | OCR |
+|---|---|
+| macOS, iOS | Apple Vision, `.accurate`. `.fast` does not support Korean. On macOS, sign and notarize a helper binary, or security software may stop it |
+| Android | ML Kit Text Recognition v2. Korean is a separate artifact |
+| Linux, Windows, CI | `PP-OCRv5 mobile det` + `korean rec` on ONNX Runtime, 18.2 MB |
+
+- **Find lines on the whole frame, then read only those you need.** With PP-OCR, run `det` once and `rec` on the lines inside the visible boxes you ask about. On PulseBoard and Wayfare, PP-OCRv5 `rec` on each box without `det` found only 64% and 48% of the labels, against 89% and 100% with `det` on the whole frame. Both were measured on ground-truth boxes, not on the boxes a lens finds. We have not timed `det` with selected lines yet. Vision has no separate steps, so read the full frame once.
+- **Match by containment, not IoU.** Text is much smaller than its button. Give each line to the smallest element that holds at least half of the line's area (`>= 0.5`).
+- **Leave out `occludedElements` and sensitive inputs.** OCR also reads dimmed text behind a modal, and what people typed.
+- **If the label is missing or matches twice, refuse.** The rules of `selectLabeledTarget()` apply here too.
+
+**Why OCR is not in the core lens.** The lens is a 2.24–6.46 MB model that reads a screen in about 25–30 ms. It scales the long side to 640 px, which leaves a 12 px letter on a 1920 px screen 4 px tall. Reading text needs more pixels and a second, larger model for each script. Apple Vision took 134–264 ms per frame in Korean and English on an M1 Max. Most steps do not need the text, so they should not pay for it.
