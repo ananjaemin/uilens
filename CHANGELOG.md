@@ -33,8 +33,9 @@ See [Cross-app pretraining](docs/BENCHMARKS.md#ui-base) for every table and cave
 
 **Capture**
 
-- `--routes` and `--storybook` no longer stop the whole run when Chromium answers `Unable to capture
-  screenshot`, for example because a page is replaced at that moment. The page is reported and left out.
+- `--routes` and `--storybook` no longer stop the whole run when Chromium refuses or never finishes a
+  screenshot, which happens on Linux when a page is replaced at that moment. The page is reported and
+  left out, after 2 seconds instead of 30 when it is navigating.
 
 ## [0.2.1] - 2027-01-02
 

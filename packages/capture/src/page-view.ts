@@ -9,6 +9,8 @@ import { redactUrl } from "./url.js";
 /** Largest shift, in pixels, between the labels before and after a screenshot. */
 const MAX_SHIFT = 4;
 const ATTEMPTS = 3;
+/** How long a screenshot may still take once the page has started to navigate. */
+const NAVIGATION_GRACE_MS = 2_000;
 /** Two boxes that overlap by more than this describe one control. The HTML labeller uses the same limit. */
 const SAME_BOX = 0.85;
 
@@ -66,8 +68,29 @@ async function look(page: Page, { hook: mode, merge = false }: HookOptions): Pro
 /** A picture and labels that belong together, or null when the page keeps moving or is zoomed. */
 export async function readStable(page: Page, options: HookOptions): Promise<(View & { png: Buffer }) | null> {
   let navigated = false;
+  let onNavigation = () => {};
   const onRequest = (request: Request) => {
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigated = true;
+    if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+    navigated = true;
+    onNavigation();
+  };
+  // Chromium on Linux can refuse the screenshot of a page that is replaced meanwhile, or never finish it.
+  const shoot = async (): Promise<Buffer> => {
+    let timer: NodeJS.Timeout | undefined;
+    const replaced = () => new Error("The screenshot was given up because of a navigation");
+    try {
+      return await Promise.race([
+        screenshot(page).catch((error: unknown) => {
+          throw navigated ? replaced() : error;
+        }),
+        new Promise<never>((_, reject) => {
+          onNavigation = () => void (timer ??= setTimeout(() => reject(replaced()), NAVIGATION_GRACE_MS));
+        }),
+      ]);
+    } finally {
+      onNavigation = () => {};
+      clearTimeout(timer);
+    }
   };
   page.on("request", onRequest);
   try {
@@ -76,7 +99,7 @@ export async function readStable(page: Page, options: HookOptions): Promise<(Vie
       navigated = false;
       const before = await look(page, options);
       if (navigated) continue;
-      const png = await screenshot(page);
+      const png = await shoot();
       if (navigated) continue;
       const { width, height } = pngSize(png);
       if (width === before.viewport.width && height === before.viewport.height && sameView(before, await look(page, options)) && !navigated) return { ...before, png };

@@ -387,20 +387,41 @@ describe("captureRoutes prefetching", () => {
     expect(contexts.peak).toBeLessThanOrEqual(4);
   });
 
-  it("leaves out only the page whose screenshot the browser refuses", async ({ expect, onTestFinished }) => {
+  /** Replace the screenshots of `/b`. Chromium on Linux does these things, but only now and then. */
+  const breakScreenshot = (shoot: (page: Page) => Promise<Buffer>) => withBrowser(async (browser) => {
+    const proto = Object.getPrototypeOf(await browser.newPage()) as Page;
+    const original = proto.screenshot;
+    vi.spyOn(proto, "screenshot").mockImplementation(function (this: Page, options) {
+      return this.url().endsWith("/b") ? shoot(this) : original.call(this, options);
+    });
+  });
+
+  it.each([
+    "Protocol error (Page.captureScreenshot): Unable to capture screenshot",
+    "Timeout 30000ms exceeded.",
+  ])("leaves out only the page whose screenshot fails with: %s", async (reason) => {
+    const { dir, out, messages, log } = await setUp();
+    try {
+      await breakScreenshot(() => Promise.reject(new Error(`page.screenshot: ${reason}\nCall log:\n  - taking page screenshot`)));
+      await captureRoutes({ out, url, routes: ["/b", "/a"], log });
+      expect(messages).toEqual(["Left out /b: the browser could not take its screenshot"]);
+      expect(groupsOf(await readFrames(out))).toEqual(["/a"]);
+    } finally {
+      await dir.remove();
+    }
+  });
+
+  it("does not wait for a screenshot that hangs because the page is replaced", async ({ expect, onTestFinished }) => {
     const { dir, out, messages, log } = await setUp();
     onTestFinished(dir.remove);
-    await withBrowser(async (browser) => {
-      const proto = Object.getPrototypeOf(await browser.newPage()) as Page;
-      const original = proto.screenshot;
-      vi.spyOn(proto, "screenshot").mockImplementation(function (this: Page, options) {
-        // What Chromium on Linux sometimes answers when the page is replaced at that moment.
-        if (this.url().endsWith("/b")) return Promise.reject(new Error("page.screenshot: Protocol error (Page.captureScreenshot): Unable to capture screenshot\nCall log:\n  - taking page screenshot"));
-        return original.call(this, options);
-      });
+    await breakScreenshot(async (page) => {
+      await page.evaluate(() => location.replace("/slow/100"));
+      return new Promise<never>(() => {});
     });
+    const started = performance.now();
     await captureRoutes({ out, url, routes: ["/b", "/a"], log });
-    expect(messages).toEqual(["Left out /b: the browser could not take its screenshot"]);
+    expect(performance.now() - started).toBeLessThan(15_000);
+    expect(messages).toEqual(["Left out /b: it navigated away during the capture"]);
     expect(groupsOf(await readFrames(out))).toEqual(["/a"]);
   });
 
