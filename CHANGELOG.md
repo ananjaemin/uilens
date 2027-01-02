@@ -5,7 +5,7 @@ All notable changes to uilens are listed here. The format follows
 `@uilens/capture` and `uilens-trainer` share one version. The full contracts are in
 [`docs/SPEC.md`](docs/SPEC.md).
 
-## [0.2.1] - Unreleased
+## [0.2.1] - 2027-01-02
 
 ### Added
 
